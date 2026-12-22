@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.alksv1.campaignlink.stats.mapper.ClickEventMapper">
+    <resultMap id="clickEventMap" type="com.alksv1.campaignlink.stats.entity.ClickEvent">
+        <id column="id" property="id"/>
+        <result column="campaign_id" property="campaignId"/>
+        <result column="tracking_link_id" property="trackingLinkId"/>
+        <result column="short_code" property="shortCode"/>
+        <result column="channel" property="channel"/>
+        <result column="referer" property="referer"/>
+        <result column="user_agent" property="userAgent"/>
+        <result column="client_ip" property="clientIp"/>
+        <result column="clicked_at" property="clickedAt"/>
+    </resultMap>
+
+    <resultMap id="channelClickStatsMap" type="com.alksv1.campaignlink.stats.dto.ChannelClickStats">
+        <constructor>
+            <arg column="channel" javaType="java.lang.String"/>
+            <arg column="clicks" javaType="_long"/>
+        </constructor>
+    </resultMap>
+
+    <sql id="clickEventColumns">
+        id, campaign_id, tracking_link_id, short_code, channel, referer, user_agent, client_ip, clicked_at
+    </sql>
+
+    <insert id="insert" useGeneratedKeys="true" keyProperty="id">
+        INSERT INTO click_event (
+            campaign_id, tracking_link_id, short_code, channel, referer, user_agent, client_ip<if test="clickedAt != null">, clicked_at</if>
+        )
+        VALUES (
+            #{campaignId}, #{trackingLinkId}, #{shortCode}, #{channel}, #{referer}, #{userAgent}, #{clientIp}<if test="clickedAt != null">, #{clickedAt}</if>
+        )
+    </insert>
+
+    <select id="selectById" resultMap="clickEventMap">
+        SELECT <include refid="clickEventColumns"/>
+        FROM click_event
+        WHERE id = #{id}
+    </select>
+
+    <select id="countByCampaignId" resultType="long">
+        SELECT COUNT(*)
+        FROM click_event
+        WHERE campaign_id = #{campaignId}
+    </select>
+
+    <select id="countGroupByChannel" resultMap="channelClickStatsMap">
+        SELECT channel, COUNT(*) AS clicks
+        FROM click_event
+        WHERE campaign_id = #{campaignId}
+        GROUP BY channel
+        ORDER BY clicks DESC, channel ASC
+    </select>
+</mapper>
