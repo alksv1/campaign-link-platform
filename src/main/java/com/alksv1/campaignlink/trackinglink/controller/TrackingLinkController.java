@@ -1,11 +1,8 @@
 package com.alksv1.campaignlink.trackinglink.controller;
 
-import com.alksv1.campaignlink.campaign.exception.CampaignNotFoundException;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkCreateRequest;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkResponse;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkStatusUpdateRequest;
-import com.alksv1.campaignlink.trackinglink.exception.ShortCodeGenerationException;
-import com.alksv1.campaignlink.trackinglink.exception.TrackingLinkNotFoundException;
 import com.alksv1.campaignlink.trackinglink.service.TrackingLinkService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.headers.Header;
@@ -18,11 +15,9 @@ import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Positive;
 import jakarta.validation.constraints.Size;
-import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
-import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -170,26 +165,5 @@ public class TrackingLinkController {
             @Valid @RequestBody TrackingLinkStatusUpdateRequest request
     ) {
         return service.updateStatus(id, request);
-    }
-
-    @ExceptionHandler(CampaignNotFoundException.class)
-    public ProblemDetail handleCampaignNotFound(CampaignNotFoundException exception) {
-        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, exception.getMessage());
-        problem.setProperty("code", "CAMPAIGN_NOT_FOUND");
-        return problem;
-    }
-
-    @ExceptionHandler(TrackingLinkNotFoundException.class)
-    public ProblemDetail handleTrackingLinkNotFound(TrackingLinkNotFoundException exception) {
-        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, exception.getMessage());
-        problem.setProperty("code", "TRACKING_LINK_NOT_FOUND");
-        return problem;
-    }
-
-    @ExceptionHandler(ShortCodeGenerationException.class)
-    public ProblemDetail handleShortCodeGenerationFailed(ShortCodeGenerationException exception) {
-        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.SERVICE_UNAVAILABLE, exception.getMessage());
-        problem.setProperty("code", "SHORT_CODE_GENERATION_FAILED");
-        return problem;
     }
 }
