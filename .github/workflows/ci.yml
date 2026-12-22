@@ -1,0 +1,183 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: build-and-test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: Make Maven Wrapper executable
+        run: chmod +x ./mvnw
+
+      - name: Build and verify
+        run: ./mvnw -B verify
+
+      - name: Upload application JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-jar
+          path: |
+            target/*.jar
+            !target/*.original
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload Surefire reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: surefire-reports
+          path: target/surefire-reports/**
+          retention-days: 7
+          if-no-files-found: ignore
+
+  integration-smoke:
+    name: integration-smoke
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_DATABASE: campaign_link
+          MYSQL_USER: campaign
+          MYSQL_PASSWORD: ci_campaign_password
+          MYSQL_ROOT_PASSWORD: ci_root_password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -u campaign -pci_campaign_password --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=24
+
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+
+    steps:
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Download application JAR
+        uses: actions/download-artifact@v4
+        with:
+          name: app-jar
+          path: dist
+
+      - name: Run integration smoke test
+        env:
+          SPRING_DATASOURCE_URL: jdbc:mysql://127.0.0.1:3306/campaign_link?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
+          MYSQL_PASSWORD: ci_campaign_password
+          SPRING_DATA_REDIS_HOST: 127.0.0.1
+          SPRING_DATA_REDIS_PORT: "6379"
+          SPRING_FLYWAY_ENABLED: "true"
+        run: |
+          set -euo pipefail
+
+          JAR_FILES=(dist/*.jar)
+          if [ "${#JAR_FILES[@]}" -ne 1 ] || [ ! -f "${JAR_FILES[0]}" ]; then
+            echo "Expected exactly one JAR in dist/, found:"
+            ls -la dist/
+            exit 1
+          fi
+          JAR_PATH="${JAR_FILES[0]}"
+          echo "Starting application JAR: ${JAR_PATH}"
+
+          APP_LOG="app.log"
+          APP_PID=""
+          cleanup() {
+            local exit_code=$?
+            if [ -n "${APP_PID}" ] && kill -0 "${APP_PID}" 2>/dev/null; then
+              echo "Stopping application (PID ${APP_PID})..."
+              kill "${APP_PID}" 2>/dev/null || true
+              wait "${APP_PID}" 2>/dev/null || true
+            fi
+            if [ "${exit_code}" -ne 0 ] && [ -f "${APP_LOG}" ]; then
+              echo "===== Application Logs (failure) ====="
+              cat "${APP_LOG}"
+            fi
+          }
+          trap cleanup EXIT
+
+          java -jar "${JAR_PATH}" > "${APP_LOG}" 2>&1 &
+          APP_PID=$!
+
+          HEALTH_URL="http://127.0.0.1:8080/actuator/health"
+          HEALTH_JSON=""
+          READY=false
+          for _ in $(seq 1 60); do
+            if ! kill -0 "${APP_PID}" 2>/dev/null; then
+              echo "Application process exited prematurely!"
+              exit 1
+            fi
+            if HEALTH_JSON=$(curl -fsS "${HEALTH_URL}" 2>/dev/null); then
+              STATUS=$(printf '%s' "${HEALTH_JSON}" | jq -r '.status // empty')
+              if [ "${STATUS}" = "UP" ]; then
+                READY=true
+                break
+              fi
+            fi
+            sleep 1
+          done
+
+          if [ "${READY}" != "true" ]; then
+            echo "Timed out waiting for ${HEALTH_URL} to become UP."
+            curl -sS "${HEALTH_URL}" || true
+            exit 1
+          fi
+
+          echo "Health response: ${HEALTH_JSON}"
+          printf '%s' "${HEALTH_JSON}" | jq -e '.status == "UP"' > /dev/null
+          printf '%s' "${HEALTH_JSON}" | jq -e '.components.db.status == "UP"' > /dev/null
+          printf '%s' "${HEALTH_JSON}" | jq -e '.components.redis.status == "UP"' > /dev/null
+
+          echo "Flyway migration log lines:"
+          grep -E "Flyway|DbMigrate" "${APP_LOG}" || true
+
+          CREATE_BODY=$(curl -fsS -X POST "http://127.0.0.1:8080/api/campaigns" \
+            -H "Content-Type: application/json" \
+            -d '{"name":"CI Smoke Campaign","status":"ACTIVE","startAt":"2026-03-01T09:00:00","endAt":"2026-03-08T09:00:00"}')
+          echo "POST /api/campaigns response: ${CREATE_BODY}"
+          CREATED_ID=$(printf '%s' "${CREATE_BODY}" | jq -er '.id | numbers')
+          printf '%s' "${CREATE_BODY}" | jq -e '.name == "CI Smoke Campaign" and .status == "ACTIVE"' > /dev/null
+
+          LIST_BODY=$(curl -fsS "http://127.0.0.1:8080/api/campaigns")
+          echo "GET /api/campaigns response: ${LIST_BODY}"
+          printf '%s' "${LIST_BODY}" | jq -e --argjson id "${CREATED_ID}" 'any(.[]; .id == $id and .name == "CI Smoke Campaign" and .status == "ACTIVE")' > /dev/null
+
+          echo "Integration smoke test passed."
