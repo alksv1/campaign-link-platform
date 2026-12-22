@@ -40,4 +40,11 @@
         WHERE campaign_id = #{campaignId}
         ORDER BY id DESC
     </select>
+
+    <update id="updateStatusById">
+        UPDATE tracking_link
+        SET status = #{status},
+            updated_at = CURRENT_TIMESTAMP(3)
+        WHERE id = #{id}
+    </update>
 </mapper>

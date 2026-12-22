@@ -9,8 +9,10 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.LocalDateTime;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -30,6 +32,9 @@ class TrackingLinkMapperTest {
 
     @Autowired
     private TrackingLinkMapper trackingLinkMapper;
+
+    @Autowired
+    private JdbcTemplate jdbc;
 
     @Test
     void insertsAndQueriesByIdShortCodeAndCampaignId() {
@@ -110,6 +115,30 @@ class TrackingLinkMapperTest {
         assertThatThrownBy(() -> trackingLinkMapper.insert(orphan))
                 .isInstanceOf(DataIntegrityViolationException.class)
                 .isNotInstanceOf(DuplicateKeyException.class);
+    }
+
+    @Test
+    void updatesStatusAndUpdatedAtById() {
+        long campaignId = createCampaign("状态更新校验");
+
+        TrackingLink link = new TrackingLink();
+        link.setCampaignId(campaignId);
+        link.setChannel("wechat");
+        link.setShortCode("StatUp01");
+        link.setTargetUrl("https://example.com/status-update");
+        assertThat(trackingLinkMapper.insert(link)).isEqualTo(1);
+
+        LocalDateTime earlier = LocalDateTime.of(2020, 1, 1, 0, 0, 0);
+        jdbc.update("UPDATE tracking_link SET updated_at = ? WHERE id = ?", earlier, link.getId());
+
+        assertThat(trackingLinkMapper.updateStatusById(link.getId(), "ACTIVE")).isEqualTo(1);
+
+        TrackingLink updated = trackingLinkMapper.selectById(link.getId());
+        assertThat(updated).isNotNull();
+        assertThat(updated.getStatus()).isEqualTo("ACTIVE");
+        assertThat(updated.getUpdatedAt()).isAfter(earlier);
+
+        assertThat(trackingLinkMapper.updateStatusById(999_999L, "PAUSED")).isEqualTo(0);
     }
 
     private long createCampaign(String name) {

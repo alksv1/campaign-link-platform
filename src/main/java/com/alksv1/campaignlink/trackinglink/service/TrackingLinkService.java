@@ -2,6 +2,7 @@ package com.alksv1.campaignlink.trackinglink.service;
 
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkCreateRequest;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkResponse;
+import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkStatusUpdateRequest;
 
 import java.util.List;
 
@@ -14,4 +15,6 @@ public interface TrackingLinkService {
     TrackingLinkResponse getByShortCode(String shortCode);
 
     List<TrackingLinkResponse> listByCampaignId(long campaignId);
+
+    TrackingLinkResponse updateStatus(long id, TrackingLinkStatusUpdateRequest request);
 }

@@ -3,6 +3,7 @@ package com.alksv1.campaignlink.trackinglink.service.impl;
 import com.alksv1.campaignlink.campaign.service.CampaignService;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkCreateRequest;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkResponse;
+import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkStatusUpdateRequest;
 import com.alksv1.campaignlink.trackinglink.entity.TrackingLink;
 import com.alksv1.campaignlink.trackinglink.exception.ShortCodeGenerationException;
 import com.alksv1.campaignlink.trackinglink.exception.TrackingLinkNotFoundException;
@@ -13,6 +14,7 @@ import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.List;
@@ -91,5 +93,12 @@ public class TrackingLinkServiceImpl implements TrackingLinkService {
         return trackingLinkMapper.selectByCampaignId(campaignId).stream()
                 .map(TrackingLinkResponse::from)
                 .toList();
+    }
+
+    @Override
+    @Transactional
+    public TrackingLinkResponse updateStatus(long id, TrackingLinkStatusUpdateRequest request) {
+        trackingLinkMapper.updateStatusById(id, request.status());
+        return getById(id);
     }
 }
