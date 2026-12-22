@@ -1,0 +1,41 @@
+# Version control & CI
+.git
+.gitignore
+.gitattributes
+.github
+
+# Maven build outputs
+target/
+
+# Local secrets & runtime data
+.env
+.env.*
+docker/
+
+# Docker & docs
+Dockerfile
+Dockerfile.*
+.dockerignore
+docker-compose.yaml
+docker-compose.*.yaml
+docker-compose.*.yml
+README.md
+HELP.md
+mvnw.cmd
+
+# IDE & editor files
+.idea/
+*.iml
+*.iws
+*.ipr
+.vscode/
+.classpath
+.project
+.settings/
+.factorypath
+.springBeans
+.sts4-cache
+.apt_generated
+
+# Logs
+*.log

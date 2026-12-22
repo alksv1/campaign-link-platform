@@ -1,19 +1,21 @@
-services:
-  mysql:
-    image: mysql:8.4
-    container_name: campaign-mysql
-    environment:
-      MYSQL_DATABASE: campaign_link
-      MYSQL_USER: campaign
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env}
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env}
-    ports:
-      - "3306:3306"
-    volumes:
-      - ./docker/mysql:/var/lib/mysql
+include:
+  - docker-compose.infra.yaml
 
-  redis:
-    image: redis:7.4-alpine
-    container_name: campaign-redis
+services:
+  app:
+    build: .
+    container_name: campaign-app
     ports:
-      - "6379:6379"
+      - "8080:8080"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/${MYSQL_DATABASE:-campaign_link}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
+      SPRING_DATASOURCE_USERNAME: ${MYSQL_USER:-campaign}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-campaign_pass}
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_DATA_REDIS_PORT: "6379"
+      SPRING_FLYWAY_ENABLED: "true"
