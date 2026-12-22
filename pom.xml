@@ -9,10 +9,10 @@
         <relativePath/> <!-- lookup parent from repository -->
     </parent>
     <groupId>com.alksv1</groupId>
-    <artifactId>campain-link-platform</artifactId>
+    <artifactId>campaign-link-platform</artifactId>
     <version>0.0.1-SNAPSHOT</version>
-    <name>campain-link-platform</name>
-    <description>campain-link-platform</description>
+    <name>campaign-link-platform</name>
+    <description>campaign-link-platform</description>
     <url/>
     <licenses>
         <license/>

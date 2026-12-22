@@ -1,10 +1,10 @@
-package com.alksv1.campainlink;
+package com.alksv1.campaignlink;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.SpringBootTest;
 
 @SpringBootTest(properties = "spring.flyway.enabled=false")
-class CampainLinkPlatformApplicationTests {
+class CampaignLinkPlatformApplicationTests {
 
     @Test
     void contextLoads() {

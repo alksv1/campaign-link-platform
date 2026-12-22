@@ -1,13 +1,13 @@
-package com.alksv1.campainlink;
+package com.alksv1.campaignlink;
 
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 
 @SpringBootApplication
-public class CampainLinkPlatformApplication {
+public class CampaignLinkPlatformApplication {
 
     public static void main(String[] args) {
-        SpringApplication.run(CampainLinkPlatformApplication.class, args);
+        SpringApplication.run(CampaignLinkPlatformApplication.class, args);
     }
 
 }
