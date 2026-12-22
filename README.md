@@ -253,3 +253,5 @@ curl -sS http://localhost:8080/api/campaigns/1/stats
 - [ ] **v0.3.0（异常保护）**：引入 Singleflight 请求合并防缓存击穿、布隆过滤器（Bloom Filter）防缓存穿透、Redis 异常熔断与降级回源。
 - [ ] **v0.4.0（异步统计与热点治理）**：引入 RocketMQ 异步解耦点击事件上报与批量消费落库；引入 HeavyKeeper 实时热点短链发现与热点保护。
 - [ ] **v0.5.0（平台化与边缘加速增强）**：引入 Coordinator 协调治理能力、Nginx 边缘缓存加速，并补齐可观测性指标与压测基准报告。
+
+> 性能压测方案与跨版本演进数据详见 [docs/benchmarks/README.md](docs/benchmarks/README.md)（已归档 [v0.1.0 基线报告](docs/benchmarks/v0.1.0-baseline.md)）。
