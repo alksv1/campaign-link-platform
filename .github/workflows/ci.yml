@@ -137,7 +137,8 @@ jobs:
           java -jar "${JAR_PATH}" > "${APP_LOG}" 2>&1 &
           APP_PID=$!
 
-          HEALTH_URL="http://127.0.0.1:8080/actuator/health"
+          BASE_URL="http://127.0.0.1:8080"
+          HEALTH_URL="${BASE_URL}/actuator/health"
           HEALTH_JSON=""
           READY=false
           for _ in $(seq 1 60); do
@@ -169,15 +170,58 @@ jobs:
           echo "Flyway migration log lines:"
           grep -E "Flyway|DbMigrate" "${APP_LOG}" || true
 
-          CREATE_BODY=$(curl -fsS -X POST "http://127.0.0.1:8080/api/campaigns" \
+          CREATE_BODY=$(curl -fsS -X POST "${BASE_URL}/api/campaigns" \
             -H "Content-Type: application/json" \
-            -d '{"name":"CI Smoke Campaign","status":"ACTIVE","startAt":"2026-03-01T09:00:00","endAt":"2026-03-08T09:00:00"}')
+            -d '{"name":"CI Smoke Campaign"}')
           echo "POST /api/campaigns response: ${CREATE_BODY}"
           CREATED_ID=$(printf '%s' "${CREATE_BODY}" | jq -er '.id | numbers')
-          printf '%s' "${CREATE_BODY}" | jq -e '.name == "CI Smoke Campaign" and .status == "ACTIVE"' > /dev/null
+          printf '%s' "${CREATE_BODY}" | jq -e '.name == "CI Smoke Campaign" and .status == "DRAFT"' > /dev/null
 
-          LIST_BODY=$(curl -fsS "http://127.0.0.1:8080/api/campaigns")
+          ACTIVATE_CAMPAIGN_BODY=$(curl -fsS -X PUT "${BASE_URL}/api/campaigns/${CREATED_ID}" \
+            -H "Content-Type: application/json" \
+            -d '{"name":"CI Smoke Campaign","status":"ACTIVE"}')
+          echo "PUT /api/campaigns/${CREATED_ID} response: ${ACTIVATE_CAMPAIGN_BODY}"
+          printf '%s' "${ACTIVATE_CAMPAIGN_BODY}" | jq -e --argjson id "${CREATED_ID}" '.id == $id and .status == "ACTIVE"' > /dev/null
+
+          LIST_BODY=$(curl -fsS "${BASE_URL}/api/campaigns")
           echo "GET /api/campaigns response: ${LIST_BODY}"
           printf '%s' "${LIST_BODY}" | jq -e --argjson id "${CREATED_ID}" 'any(.[]; .id == $id and .name == "CI Smoke Campaign" and .status == "ACTIVE")' > /dev/null
+
+          TARGET_URL="https://example.com/ci-smoke-landing?utm_source=douyin"
+          LINK_BODY=$(curl -fsS -X POST "${BASE_URL}/api/campaigns/${CREATED_ID}/tracking-links" \
+            -H "Content-Type: application/json" \
+            -d "{\"channel\":\"douyin\",\"targetUrl\":\"${TARGET_URL}\"}")
+          echo "POST /api/campaigns/${CREATED_ID}/tracking-links response: ${LINK_BODY}"
+          LINK_ID=$(printf '%s' "${LINK_BODY}" | jq -er '.id | numbers')
+          SHORT_CODE=$(printf '%s' "${LINK_BODY}" | jq -er '.shortCode | strings')
+          printf '%s' "${LINK_BODY}" | jq -e --argjson cid "${CREATED_ID}" --arg url "${TARGET_URL}" \
+            '.campaignId == $cid and .channel == "douyin" and .targetUrl == $url and .status == "DRAFT"' > /dev/null
+
+          ACTIVATE_LINK_BODY=$(curl -fsS -X PATCH "${BASE_URL}/api/tracking-links/${LINK_ID}/status" \
+            -H "Content-Type: application/json" \
+            -d '{"status":"ACTIVE"}')
+          echo "PATCH /api/tracking-links/${LINK_ID}/status response: ${ACTIVATE_LINK_BODY}"
+          printf '%s' "${ACTIVATE_LINK_BODY}" | jq -e --argjson lid "${LINK_ID}" '.id == $lid and .status == "ACTIVE"' > /dev/null
+
+          REDIRECT_RESPONSE=$(curl -sS -i \
+            -H "Referer: https://smoke.example.com/feed" \
+            -H "User-Agent: CI-Smoke-Test/1.0" \
+            -H "X-Forwarded-For: 203.0.113.10, 10.0.0.1" \
+            "${BASE_URL}/r/${SHORT_CODE}" | tr -d '\r')
+          echo "GET /r/${SHORT_CODE} response:"
+          printf '%s\n' "${REDIRECT_RESPONSE}"
+
+          STATUS_LINE=$(printf '%s\n' "${REDIRECT_RESPONSE}" | head -n 1)
+          printf '%s' "${STATUS_LINE}" | grep -Eq '^HTTP/[0-9.]+ 302([[:space:]]|$)'
+
+          LOCATION_HEADER=$(printf '%s\n' "${REDIRECT_RESPONSE}" | awk 'tolower($0) ~ /^location:/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')
+          CACHE_CONTROL_HEADER=$(printf '%s\n' "${REDIRECT_RESPONSE}" | awk 'tolower($0) ~ /^cache-control:/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')
+          test "${LOCATION_HEADER}" = "${TARGET_URL}"
+          printf '%s' "${CACHE_CONTROL_HEADER}" | grep -iq "no-store"
+
+          STATS_BODY=$(curl -fsS "${BASE_URL}/api/campaigns/${CREATED_ID}/stats")
+          echo "GET /api/campaigns/${CREATED_ID}/stats response: ${STATS_BODY}"
+          printf '%s' "${STATS_BODY}" | jq -e --argjson id "${CREATED_ID}" \
+            '.campaignId == $id and .totalClicks == 1 and (.channelStats | length == 1) and .channelStats[0].channel == "douyin" and .channelStats[0].clicks == 1' > /dev/null
 
           echo "Integration smoke test passed."
