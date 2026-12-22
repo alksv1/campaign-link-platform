@@ -10,7 +10,7 @@
     </parent>
     <groupId>com.alksv1</groupId>
     <artifactId>campaign-link-platform</artifactId>
-    <version>0.0.1-SNAPSHOT</version>
+    <version>0.1.0</version>
     <name>campaign-link-platform</name>
     <description>campaign-link-platform</description>
     <url/>
