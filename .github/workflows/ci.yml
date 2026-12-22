@@ -170,6 +170,10 @@ jobs:
           echo "Flyway migration log lines:"
           grep -E "Flyway|DbMigrate" "${APP_LOG}" || true
 
+          API_DOCS_BODY=$(curl -fsS "${BASE_URL}/v3/api-docs")
+          printf '%s' "${API_DOCS_BODY}" | jq -e '.openapi != null and .info.title == "CampaignLink Platform API"' > /dev/null
+          echo "GET /v3/api-docs verified."
+
           CREATE_BODY=$(curl -fsS -X POST "${BASE_URL}/api/campaigns" \
             -H "Content-Type: application/json" \
             -d '{"name":"CI Smoke Campaign"}')

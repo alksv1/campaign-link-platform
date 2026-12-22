@@ -60,6 +60,7 @@ flowchart LR
 | --- | --- |
 | 语言与运行时 | Java 21 |
 | 应用框架 | Spring Boot 4.1（Spring Web MVC、Validation、Actuator） |
+| API 文档 | springdoc-openapi 3.3（OpenAPI 3）+ Scalar 交互式文档 |
 | 数据访问与迁移 | MyBatis（Spring Boot Starter 4.1）、Flyway |
 | 存储与基础设施 | MySQL 8.4、Redis 7.4、Docker Compose |
 | 测试与 CI | JUnit 5、Mockito、MockMvc、H2（`MODE=MySQL`）、GitHub Actions |
@@ -67,6 +68,17 @@ flowchart LR
 ---
 
 ## API 列表
+
+### 交互式 API 文档（OpenAPI 3 + Scalar）
+
+服务启动后可直接访问交互式文档与 OpenAPI 规范：
+
+- **Scalar 交互式文档**：`http://localhost:8080/scalar`
+- **OpenAPI 3 JSON**：`http://localhost:8080/v3/api-docs`
+
+> 提示：
+> - 调试短链跳转接口 `GET /r/{shortCode}` 时，浏览器端调试器会自动跟随 302 跳转并可能受目标站 CORS 限制；如需查看原始 `302 Found` 状态码与 `Location` / `Cache-Control: no-store` 响应头，建议使用 `curl -i http://localhost:8080/r/{shortCode}`。
+> - 生产环境可通过环境变量关闭文档入口：`SPRINGDOC_ENABLED=false`（对应 `springdoc.api-docs.enabled`）与 `SCALAR_ENABLED=false`（对应 `scalar.enabled`）。
 
 ### 健康检查
 

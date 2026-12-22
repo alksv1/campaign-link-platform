@@ -5,9 +5,17 @@ import com.alksv1.campaignlink.campaign.dto.CampaignResponse;
 import com.alksv1.campaignlink.campaign.dto.CampaignUpdateRequest;
 import com.alksv1.campaignlink.campaign.exception.CampaignNotFoundException;
 import com.alksv1.campaignlink.campaign.service.CampaignService;
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.headers.Header;
+import io.swagger.v3.oas.annotations.media.Content;
+import io.swagger.v3.oas.annotations.media.Schema;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
+import io.swagger.v3.oas.annotations.responses.ApiResponses;
+import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Positive;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -22,6 +30,7 @@ import org.springframework.web.bind.annotation.RestController;
 import java.net.URI;
 import java.util.List;
 
+@Tag(name = "Campaigns", description = "营销活动管理：创建、查询与更新活动及其状态与有效时间窗口")
 @RestController
 @RequestMapping("/api/campaigns")
 public class CampaignController {
@@ -32,22 +41,79 @@ public class CampaignController {
         this.service = service;
     }
 
+    @Operation(
+            summary = "创建营销活动",
+            description = "创建新的营销活动；status 可选且默认 DRAFT，支持设置起止时间窗口（endAt 须晚于 startAt）。"
+    )
+    @ApiResponses({
+            @ApiResponse(
+                    responseCode = "201",
+                    description = "创建成功",
+                    headers = @Header(name = "Location", description = "新建活动资源路径", schema = @Schema(type = "string")),
+                    content = @Content(mediaType = MediaType.APPLICATION_JSON_VALUE, schema = @Schema(implementation = CampaignResponse.class))
+            ),
+            @ApiResponse(
+                    responseCode = "400",
+                    description = "请求参数校验失败",
+                    content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class))
+            )
+    })
     @PostMapping
     public ResponseEntity<CampaignResponse> create(@Valid @RequestBody CampaignCreateRequest request) {
         CampaignResponse created = service.create(request);
         return ResponseEntity.created(URI.create("/api/campaigns/" + created.id())).body(created);
     }
 
+    @Operation(summary = "按 ID 查询活动详情", description = "根据活动 ID 查询单个营销活动详情。")
+    @ApiResponses({
+            @ApiResponse(
+                    responseCode = "200",
+                    description = "查询成功",
+                    content = @Content(mediaType = MediaType.APPLICATION_JSON_VALUE, schema = @Schema(implementation = CampaignResponse.class))
+            ),
+            @ApiResponse(
+                    responseCode = "400",
+                    description = "活动 ID 非法（须为正整数）",
+                    content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class))
+            ),
+            @ApiResponse(
+                    responseCode = "404",
+                    description = "活动不存在（code: CAMPAIGN_NOT_FOUND）",
+                    content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class))
+            )
+    })
     @GetMapping("/{id}")
     public CampaignResponse getById(@PathVariable @Positive long id) {
         return service.getById(id);
     }
 
+    @Operation(summary = "查询活动列表", description = "查询全部营销活动列表，按 ID 降序排列。")
+    @ApiResponses({
+            @ApiResponse(responseCode = "200", description = "查询成功")
+    })
     @GetMapping
     public List<CampaignResponse> list() {
         return service.list();
     }
 
+    @Operation(summary = "更新营销活动", description = "更新活动名称、状态及有效时间窗口。")
+    @ApiResponses({
+            @ApiResponse(
+                    responseCode = "200",
+                    description = "更新成功",
+                    content = @Content(mediaType = MediaType.APPLICATION_JSON_VALUE, schema = @Schema(implementation = CampaignResponse.class))
+            ),
+            @ApiResponse(
+                    responseCode = "400",
+                    description = "路径参数或请求体校验失败",
+                    content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class))
+            ),
+            @ApiResponse(
+                    responseCode = "404",
+                    description = "活动不存在（code: CAMPAIGN_NOT_FOUND）",
+                    content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class))
+            )
+    })
     @PutMapping("/{id}")
     public CampaignResponse update(@PathVariable @Positive long id, @Valid @RequestBody CampaignUpdateRequest request) {
         return service.update(id, request);
