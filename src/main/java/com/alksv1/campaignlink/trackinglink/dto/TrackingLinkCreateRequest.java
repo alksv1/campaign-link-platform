@@ -1,0 +1,37 @@
+package com.alksv1.campaignlink.trackinglink.dto;
+
+import jakarta.validation.constraints.AssertTrue;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Pattern;
+import jakarta.validation.constraints.Size;
+
+import java.net.MalformedURLException;
+import java.net.URI;
+
+public record TrackingLinkCreateRequest(
+        @NotBlank @Size(max = 64) String channel,
+        @NotBlank @Size(max = 2048) String targetUrl,
+        @Pattern(regexp = "DRAFT|ACTIVE|PAUSED|DISABLED") String status
+) {
+    @AssertTrue(message = "目标地址必须是合法的 http 或 https URL")
+    public boolean isTargetUrlValid() {
+        if (targetUrl == null || targetUrl.isBlank()) {
+            return true;
+        }
+        try {
+            URI uri = URI.create(targetUrl);
+            String scheme = uri.getScheme();
+            boolean validScheme = "http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme);
+            boolean validHost = uri.getHost() != null && !uri.getHost().isBlank();
+            int port = uri.getPort();
+            boolean validPort = port == -1 || (port >= 1 && port <= 65535);
+            if (!validScheme || !validHost || !validPort) {
+                return false;
+            }
+            uri.toURL();
+            return true;
+        } catch (IllegalArgumentException | MalformedURLException exception) {
+            return false;
+        }
+    }
+}

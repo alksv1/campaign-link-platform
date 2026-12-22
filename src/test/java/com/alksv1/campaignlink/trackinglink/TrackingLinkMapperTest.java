@@ -1,0 +1,121 @@
+package com.alksv1.campaignlink.trackinglink;
+
+import com.alksv1.campaignlink.campaign.entity.Campaign;
+import com.alksv1.campaignlink.campaign.mapper.CampaignMapper;
+import com.alksv1.campaignlink.trackinglink.entity.TrackingLink;
+import com.alksv1.campaignlink.trackinglink.mapper.TrackingLinkMapper;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE, properties = {
+        "spring.datasource.url=jdbc:h2:mem:tracking_link_mapper;MODE=MySQL",
+        "spring.datasource.driver-class-name=org.h2.Driver",
+        "spring.datasource.username=sa",
+        "spring.datasource.password="
+})
+@Transactional
+class TrackingLinkMapperTest {
+
+    @Autowired
+    private CampaignMapper campaignMapper;
+
+    @Autowired
+    private TrackingLinkMapper trackingLinkMapper;
+
+    @Test
+    void insertsAndQueriesByIdShortCodeAndCampaignId() {
+        long campaignId = createCampaign("春季投放");
+
+        TrackingLink activeLink = new TrackingLink();
+        activeLink.setCampaignId(campaignId);
+        activeLink.setChannel("wechat");
+        activeLink.setShortCode("AbCd1234");
+        activeLink.setTargetUrl("https://example.com/spring/wechat");
+        activeLink.setStatus("ACTIVE");
+
+        assertThat(trackingLinkMapper.insert(activeLink)).isEqualTo(1);
+        assertThat(activeLink.getId()).isPositive();
+
+        TrackingLink draftLink = new TrackingLink();
+        draftLink.setCampaignId(campaignId);
+        draftLink.setChannel("wechat");
+        draftLink.setShortCode("abcd1234");
+        draftLink.setTargetUrl("https://example.com/spring/wechat-2");
+
+        assertThat(trackingLinkMapper.insert(draftLink)).isEqualTo(1);
+        assertThat(draftLink.getId()).isPositive().isNotEqualTo(activeLink.getId());
+
+        TrackingLink byId = trackingLinkMapper.selectById(activeLink.getId());
+        assertThat(byId).isNotNull();
+        assertThat(byId.getCampaignId()).isEqualTo(campaignId);
+        assertThat(byId.getChannel()).isEqualTo("wechat");
+        assertThat(byId.getShortCode()).isEqualTo("AbCd1234");
+        assertThat(byId.getTargetUrl()).isEqualTo("https://example.com/spring/wechat");
+        assertThat(byId.getStatus()).isEqualTo("ACTIVE");
+        assertThat(byId.getCreatedAt()).isNotNull();
+        assertThat(byId.getUpdatedAt()).isNotNull();
+
+        TrackingLink byShortCode = trackingLinkMapper.selectByShortCode("abcd1234");
+        assertThat(byShortCode).isNotNull();
+        assertThat(byShortCode.getId()).isEqualTo(draftLink.getId());
+        assertThat(byShortCode.getStatus()).isEqualTo("DRAFT");
+
+        assertThat(trackingLinkMapper.selectById(-1L)).isNull();
+        assertThat(trackingLinkMapper.selectByShortCode("Missing1")).isNull();
+
+        List<TrackingLink> byCampaign = trackingLinkMapper.selectByCampaignId(campaignId);
+        assertThat(byCampaign)
+                .extracting(TrackingLink::getId)
+                .containsExactly(draftLink.getId(), activeLink.getId());
+    }
+
+    @Test
+    void enforcesUniqueShortCodeConstraint() {
+        long campaignId = createCampaign("唯一短码校验");
+
+        TrackingLink first = new TrackingLink();
+        first.setCampaignId(campaignId);
+        first.setChannel("douyin");
+        first.setShortCode("DupCode1");
+        first.setTargetUrl("https://example.com/first");
+        assertThat(trackingLinkMapper.insert(first)).isEqualTo(1);
+
+        TrackingLink duplicate = new TrackingLink();
+        duplicate.setCampaignId(campaignId);
+        duplicate.setChannel("weibo");
+        duplicate.setShortCode("DupCode1");
+        duplicate.setTargetUrl("https://example.com/second");
+
+        assertThatThrownBy(() -> trackingLinkMapper.insert(duplicate))
+                .isInstanceOf(DuplicateKeyException.class);
+    }
+
+    @Test
+    void enforcesCampaignForeignKeyConstraint() {
+        TrackingLink orphan = new TrackingLink();
+        orphan.setCampaignId(999_999L);
+        orphan.setChannel("wechat");
+        orphan.setShortCode("FkTest01");
+        orphan.setTargetUrl("https://example.com/orphan");
+
+        assertThatThrownBy(() -> trackingLinkMapper.insert(orphan))
+                .isInstanceOf(DataIntegrityViolationException.class)
+                .isNotInstanceOf(DuplicateKeyException.class);
+    }
+
+    private long createCampaign(String name) {
+        Campaign campaign = new Campaign();
+        campaign.setName(name);
+        campaignMapper.insert(campaign);
+        return campaign.getId();
+    }
+}
