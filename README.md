@@ -133,45 +133,71 @@ flowchart LR
 mvnw.cmd clean verify
 ```
 
-### 2. 配置环境变量并启动依赖服务
+### 2. 启动应用（两种方式）
 
-将 `.env.example` 复制为项目根目录下的 `.env`，填写数据库密码：
+#### 方式一：Docker Compose 一键完整启动（含 App + MySQL + Redis）
+
+无需本机预装 JDK、MySQL 或 Redis，`docker-compose.yaml` 通过原生 `include` 自动引入 `docker-compose.infra.yaml`，一条命令即可构建并拉起完整服务栈：
+
+```bash
+# 可选：复制环境变量模板以自定义数据库名称与密码（不复制将使用本地开发默认值）
+cp .env.example .env
+
+# 构建应用镜像并后台启动 App、MySQL 8.4 与 Redis 7.4
+docker compose up --build -d
+```
+
+服务就绪后可直接访问：
+
+- **Scalar 交互式 API 文档**：`http://localhost:8080/scalar`
+- **健康检查**：`http://localhost:8080/actuator/health`（确认 `status`、`components.db.status`、`components.redis.status` 均为 `UP`）
+
+查看日志或停止服务：
+
+```bash
+docker compose logs -f app
+docker compose down
+```
+
+#### 方式二：仅启动基础中间件供本地 IDE / Maven 开发
+
+1. 将 `.env.example` 复制为项目根目录下的 `.env`（`src/main/resources/application.yaml` 会自动读取其中的 `MYSQL_PASSWORD`）：
 
 ```bash
 cp .env.example .env
 ```
 
-`.env` 示例：
-
-```properties
-MYSQL_PASSWORD=campaign_dev_password
-MYSQL_ROOT_PASSWORD=root_dev_password
-```
-
-启动本地 MySQL 8.4 与 Redis 7.4：
+2. 若仅需通过 Docker 启动基础中间件（MySQL 8.4 映射宿主机 **`3306`** 端口，Redis 7.4 映射 **`6379`** 端口），使用基础设施编排文件 `docker-compose.infra.yaml`：
 
 ```bash
-docker compose up -d
+docker compose -f docker-compose.infra.yaml up -d
 ```
 
-> **端口说明**：
-> - `docker-compose.yaml` 默认将容器内 MySQL 映射到宿主机 **`3306`** 端口，Redis 映射到 **`6379`** 端口；
-> - `src/main/resources/application.yaml` 本地默认数据源地址为 **`jdbc:mysql://localhost:3307/campaign_link`**（预留给本机已存在 3306 MySQL 实例的场景），并自动读取根目录 `.env` 中的 `MYSQL_PASSWORD`；
-> - 若直接使用默认 `docker-compose.yaml` 暴露的 `3306` 端口启动应用，请通过环境变量覆盖数据源地址：
+然后在本地 IDE 或命令行通过环境变量覆盖数据源地址启动应用：
 
 ```bash
-# Linux / macOS（连接 docker-compose 默认 3306 端口）
+# Linux / macOS（连接 docker-compose.infra.yaml 暴露的 3306 端口）
 SPRING_DATASOURCE_URL="jdbc:mysql://localhost:3306/campaign_link?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true" \
   ./mvnw spring-boot:run
 ```
 
 ```powershell
-# Windows PowerShell（连接 docker-compose 默认 3306 端口）
+# Windows PowerShell（连接 docker-compose.infra.yaml 暴露的 3306 端口）
 $env:SPRING_DATASOURCE_URL="jdbc:mysql://localhost:3306/campaign_link?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true"
 .\mvnw.cmd spring-boot:run
 ```
 
-如果本机 MySQL 监听在 `3307` 端口，可直接运行 `./mvnw spring-boot:run`（或 `.\mvnw.cmd spring-boot:run`）。启动后访问 `http://localhost:8080/actuator/health` 可确认 `status`、`components.db.status`、`components.redis.status` 均为 `UP`。
+3. 如果本机已有监听在 **`3307`** 端口的 MySQL（及 `6379` 端口的 Redis），无需启动 Docker 容器，可直接运行应用：
+
+```bash
+# Linux / macOS
+./mvnw spring-boot:run
+
+# Windows (PowerShell / CMD)
+.\mvnw.cmd spring-boot:run
+```
+
+启动后同样可访问 `http://localhost:8080/actuator/health` 与 `http://localhost:8080/scalar` 验证服务状态；停止仅基础设施容器可执行 `docker compose -f docker-compose.infra.yaml down`。
 
 ---
 
