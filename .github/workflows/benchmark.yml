@@ -1,0 +1,238 @@
+name: Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: 'GHCR image tag (e.g. 0.1.0), or "local" to build from current branch Dockerfile'
+        required: true
+        default: '0.1.0'
+        type: string
+      scenario:
+        description: 'Benchmark scenario preset to run'
+        required: true
+        default: 'baseline'
+        type: choice
+        options:
+          - baseline
+          - uniform
+          - hotkey
+          - penetration
+          - all
+      connections:
+        description: 'Number of concurrent HTTP connections for wrk'
+        required: true
+        default: '100'
+        type: string
+      threads:
+        description: 'Number of wrk worker threads'
+        required: true
+        default: '4'
+        type: string
+      warmup_seconds:
+        description: 'Warmup duration in seconds per scenario'
+        required: true
+        default: '10'
+        type: string
+      duration_seconds:
+        description: 'Formal measurement duration in seconds per scenario'
+        required: true
+        default: '30'
+        type: string
+      link_count:
+        description: 'Number of ACTIVE tracking links to seed'
+        required: true
+        default: '1000'
+        type: string
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  benchmark:
+    name: benchmark
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate inputs and resolve benchmark configuration
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag }}
+          SCENARIO_PRESET: ${{ inputs.scenario }}
+          CONNECTIONS: ${{ inputs.connections }}
+          THREADS: ${{ inputs.threads }}
+          WARMUP_SECONDS: ${{ inputs.warmup_seconds }}
+          DURATION_SECONDS: ${{ inputs.duration_seconds }}
+          LINK_COUNT: ${{ inputs.link_count }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${IMAGE_TAG}" ] || [[ ! "${IMAGE_TAG}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Invalid image_tag: ${IMAGE_TAG}" >&2
+            exit 1
+          fi
+
+          for pair in \
+            "connections:${CONNECTIONS}:1" \
+            "threads:${THREADS}:1" \
+            "warmup_seconds:${WARMUP_SECONDS}:0" \
+            "duration_seconds:${DURATION_SECONDS}:1" \
+            "link_count:${LINK_COUNT}:1"; do
+            IFS=':' read -r name val min_val <<< "${pair}"
+            if [[ ! "${val}" =~ ^[0-9]+$ ]] || [ "${val}" -lt "${min_val}" ]; then
+              echo "Invalid ${name}: ${val} (must be an integer >= ${min_val})" >&2
+              exit 1
+            fi
+          done
+
+          case "${SCENARIO_PRESET}" in
+            baseline)
+              SCENARIOS="uniform,hotkey"
+              ;;
+            all)
+              SCENARIOS="uniform,hotkey,penetration"
+              ;;
+            uniform|hotkey|penetration)
+              SCENARIOS="${SCENARIO_PRESET}"
+              ;;
+            *)
+              echo "Unsupported scenario preset: ${SCENARIO_PRESET}" >&2
+              exit 1
+              ;;
+          esac
+
+          if [ "${IMAGE_TAG}" = "local" ]; then
+            APP_IMAGE="campaign-link-platform:local"
+          else
+            REPO_LOWER="$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+            APP_IMAGE="ghcr.io/${REPO_LOWER}:${IMAGE_TAG}"
+          fi
+
+          SAFE_IMAGE_TAG="$(printf '%s' "${IMAGE_TAG}" | tr -c 'A-Za-z0-9._-' '-')"
+
+          {
+            printf 'APP_IMAGE=%s\n' "${APP_IMAGE}"
+            printf 'SCENARIOS=%s\n' "${SCENARIOS}"
+            printf 'SAFE_IMAGE_TAG=%s\n' "${SAFE_IMAGE_TAG}"
+          } >> "${GITHUB_ENV}"
+
+          echo "Resolved APP_IMAGE=${APP_IMAGE}"
+          echo "Resolved SCENARIOS=${SCENARIOS}"
+
+      - name: Install wrk
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y wrk
+          wrk --version || true
+
+      - name: Log in to GitHub Container Registry
+        if: inputs.image_tag != 'local'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull target image from GHCR
+        if: inputs.image_tag != 'local'
+        run: |
+          set -euo pipefail
+          docker pull "${APP_IMAGE}"
+
+      - name: Build local Docker image
+        if: inputs.image_tag == 'local'
+        run: |
+          set -euo pipefail
+          docker build -t campaign-link-platform:local .
+
+      - name: Start benchmark stack and wait for app health
+        run: |
+          set -euo pipefail
+          docker compose -f scripts/bench/docker-compose.bench.yaml up -d
+
+          HEALTH_URL="http://127.0.0.1:8080/actuator/health"
+          READY=false
+          for _ in $(seq 1 90); do
+            if HEALTH_JSON="$(curl -fsS "${HEALTH_URL}" 2>/dev/null)"; then
+              STATUS="$(printf '%s' "${HEALTH_JSON}" | jq -r '.status // empty')"
+              if [ "${STATUS}" = "UP" ]; then
+                echo "Health check UP: ${HEALTH_JSON}"
+                READY=true
+                break
+              fi
+            fi
+            sleep 2
+          done
+
+          if [ "${READY}" != "true" ]; then
+            echo "Timed out waiting for ${HEALTH_URL} to report UP." >&2
+            docker compose -f scripts/bench/docker-compose.bench.yaml ps || true
+            exit 1
+          fi
+
+      - name: Seed benchmark campaign and tracking links
+        env:
+          LINK_COUNT: ${{ inputs.link_count }}
+        run: |
+          set -euo pipefail
+          mkdir -p bench-results
+          python3 scripts/bench/seed.py \
+            --base-url "http://127.0.0.1:8080" \
+            --count "${LINK_COUNT}" \
+            --output "bench-results/short_codes.txt" \
+            --meta-output "bench-results/seed_meta.json"
+
+      - name: Run wrk benchmark suite
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag }}
+          THREADS: ${{ inputs.threads }}
+          CONNECTIONS: ${{ inputs.connections }}
+          WARMUP_SECONDS: ${{ inputs.warmup_seconds }}
+          DURATION_SECONDS: ${{ inputs.duration_seconds }}
+        run: |
+          set -euo pipefail
+          bash scripts/bench/run_bench.sh \
+            --base-url "http://127.0.0.1:8080" \
+            --codes-file "bench-results/short_codes.txt" \
+            --scenarios "${SCENARIOS}" \
+            --threads "${THREADS}" \
+            --connections "${CONNECTIONS}" \
+            --warmup "${WARMUP_SECONDS}" \
+            --duration "${DURATION_SECONDS}" \
+            --compose-file "scripts/bench/docker-compose.bench.yaml" \
+            --image-tag "${IMAGE_TAG}" \
+            --output-dir "bench-results"
+
+      - name: Publish summary to GitHub Step Summary
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -f "bench-results/summary.md" ]; then
+            cat "bench-results/summary.md" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+      - name: Dump container logs on failure
+        if: failure()
+        run: |
+          set +e
+          docker compose -f scripts/bench/docker-compose.bench.yaml ps
+          echo "===== app logs ====="
+          docker compose -f scripts/bench/docker-compose.bench.yaml logs --no-color --tail=200 app
+
+      - name: Upload benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results-${{ env.SAFE_IMAGE_TAG }}-${{ inputs.scenario }}
+          path: bench-results/**
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Tear down benchmark stack
+        if: always()
+        run: |
+          set +e
+          docker compose -f scripts/bench/docker-compose.bench.yaml down -v --remove-orphans
