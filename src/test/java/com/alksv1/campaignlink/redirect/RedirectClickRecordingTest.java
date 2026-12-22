@@ -1,6 +1,7 @@
 package com.alksv1.campaignlink.redirect;
 
 import com.alksv1.campaignlink.campaign.exception.CampaignNotFoundException;
+import com.alksv1.campaignlink.config.GlobalExceptionHandler;
 import com.alksv1.campaignlink.redirect.controller.RedirectController;
 import com.alksv1.campaignlink.redirect.dto.RedirectTarget;
 import com.alksv1.campaignlink.redirect.exception.RedirectUnavailableException;
@@ -42,7 +43,9 @@ class RedirectClickRecordingTest {
 
     @BeforeEach
     void setUp() {
-        mvc = MockMvcBuilders.standaloneSetup(new RedirectController(redirectService, clickEventRecorder)).build();
+        mvc = MockMvcBuilders.standaloneSetup(new RedirectController(redirectService, clickEventRecorder))
+                .setControllerAdvice(new GlobalExceptionHandler())
+                .build();
     }
 
     @Test

@@ -3,7 +3,6 @@ package com.alksv1.campaignlink.campaign.controller;
 import com.alksv1.campaignlink.campaign.dto.CampaignCreateRequest;
 import com.alksv1.campaignlink.campaign.dto.CampaignResponse;
 import com.alksv1.campaignlink.campaign.dto.CampaignUpdateRequest;
-import com.alksv1.campaignlink.campaign.exception.CampaignNotFoundException;
 import com.alksv1.campaignlink.campaign.service.CampaignService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.headers.Header;
@@ -14,11 +13,9 @@ import io.swagger.v3.oas.annotations.responses.ApiResponses;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Positive;
-import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
-import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -117,12 +114,5 @@ public class CampaignController {
     @PutMapping("/{id}")
     public CampaignResponse update(@PathVariable @Positive long id, @Valid @RequestBody CampaignUpdateRequest request) {
         return service.update(id, request);
-    }
-
-    @ExceptionHandler(CampaignNotFoundException.class)
-    public ProblemDetail handleNotFound(CampaignNotFoundException exception) {
-        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, exception.getMessage());
-        problem.setProperty("code", "CAMPAIGN_NOT_FOUND");
-        return problem;
     }
 }
