@@ -4,6 +4,10 @@ target/
 !**/src/main/**/target/
 !**/src/test/**/target/
 
+### Local configuration and MySQL data ###
+/.env
+/docker/mysql/
+
 ### STS ###
 .apt_generated
 .classpath
