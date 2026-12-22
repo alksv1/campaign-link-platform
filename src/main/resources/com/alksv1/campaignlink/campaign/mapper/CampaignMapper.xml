@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.alksv1.campaignlink.campaign.mapper.CampaignMapper">
+    <resultMap id="campaignMap" type="com.alksv1.campaignlink.campaign.entity.Campaign">
+        <id column="id" property="id"/>
+        <result column="name" property="name"/>
+        <result column="status" property="status"/>
+        <result column="start_at" property="startAt"/>
+        <result column="end_at" property="endAt"/>
+        <result column="created_at" property="createdAt"/>
+        <result column="updated_at" property="updatedAt"/>
+    </resultMap>
+
+    <select id="selectById" resultMap="campaignMap">
+        SELECT id, name, status, start_at, end_at, created_at, updated_at
+        FROM campaign
+        WHERE id = #{id}
+    </select>
+
+    <insert id="insert" useGeneratedKeys="true" keyProperty="id">
+        INSERT INTO campaign (name, start_at, end_at<if test="status != null">, status</if>)
+        VALUES (#{name}, #{startAt}, #{endAt}<if test="status != null">, #{status}</if>)
+    </insert>
+
+    <select id="selectAll" resultMap="campaignMap">
+        SELECT id, name, status, start_at, end_at, created_at, updated_at
+        FROM campaign
+        ORDER BY id DESC
+    </select>
+
+    <update id="updateById">
+        UPDATE campaign
+        SET name = #{name}, status = #{status}, start_at = #{startAt}, end_at = #{endAt}
+        WHERE id = #{id}
+    </update>
+</mapper>
