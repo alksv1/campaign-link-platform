@@ -16,6 +16,7 @@ import org.springframework.transaction.annotation.Transactional;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.matchesPattern;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -118,6 +119,78 @@ class TrackingLinkControllerTest {
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.code").value("TRACKING_LINK_NOT_FOUND"))
                 .andExpect(jsonPath("$.detail").value(containsString("NoSuch01")));
+
+        mvc.perform(patch("/api/tracking-links/999/status")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"status":"ACTIVE"}
+                                """))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("TRACKING_LINK_NOT_FOUND"))
+                .andExpect(jsonPath("$.detail").value(containsString("999")));
+    }
+
+    @Test
+    void updatesTrackingLinkStatus() throws Exception {
+        long campaignId = createCampaign("状态切换活动");
+
+        MvcResult createdResult = mvc.perform(post("/api/campaigns/{campaignId}/tracking-links", campaignId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"channel":"wechat","targetUrl":"https://example.com/status-flow"}
+                                """))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.status").value("DRAFT"))
+                .andReturn();
+
+        String location = createdResult.getResponse().getHeader("Location");
+
+        for (String targetStatus : new String[]{"ACTIVE", "ACTIVE", "PAUSED", "DISABLED", "DRAFT"}) {
+            mvc.perform(patch(location + "/status")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"status\":\"" + targetStatus + "\"}"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.campaignId").value(campaignId))
+                    .andExpect(jsonPath("$.status").value(targetStatus))
+                    .andExpect(jsonPath("$.updatedAt").exists());
+        }
+
+        mvc.perform(get(location))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("DRAFT"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "{}",
+            "{\"status\":null}",
+            "{\"status\":\"\"}",
+            "{\"status\":\"  \"}",
+            "{\"status\":\"INVALID\"}",
+            "{\"status\":\"ENDED\"}",
+            "{\"status\":\"active\"}"
+    })
+    void rejectsInvalidStatusUpdateRequest(String body) throws Exception {
+        long campaignId = createCampaign("状态参数校验活动");
+
+        MvcResult createdResult = mvc.perform(post("/api/campaigns/{campaignId}/tracking-links", campaignId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"channel":"wechat","targetUrl":"https://example.com/status-invalid"}
+                                """))
+                .andExpect(status().isCreated())
+                .andReturn();
+
+        String location = createdResult.getResponse().getHeader("Location");
+
+        mvc.perform(patch(location + "/status")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isBadRequest());
+
+        mvc.perform(get(location))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("DRAFT"));
     }
 
     @ParameterizedTest
@@ -157,6 +230,12 @@ class TrackingLinkControllerTest {
         mvc.perform(get("/api/tracking-links/0"))
                 .andExpect(status().isBadRequest());
         mvc.perform(get("/api/tracking-links/code/   "))
+                .andExpect(status().isBadRequest());
+        mvc.perform(patch("/api/tracking-links/0/status")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"status":"ACTIVE"}
+                                """))
                 .andExpect(status().isBadRequest());
     }
 
