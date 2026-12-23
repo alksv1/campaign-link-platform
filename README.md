@@ -246,9 +246,20 @@ curl -sS http://localhost:8080/api/campaigns/1/stats
 
 ---
 
+## 部署与安全边界
+
+当前仓库内置的默认 Compose 凭据、免鉴权管理接口与默认开放的 Scalar 文档仅用于本地开发和基准压测演练。生产环境部署时请注意以下边界与加固项：
+
+- **管理接口认证授权**：在网关层为管理类接口（`/api/**`）接入认证与授权，避免管理面直接暴露公网。
+- **外部 Secret 注入**：通过外部 Secret 管理系统注入数据库凭据，避免使用默认 Compose 凭据或明文配置。
+- **关闭文档端点**：通过 `SPRINGDOC_ENABLED=false` 与 `SCALAR_ENABLED=false` 关闭 OpenAPI 与 Scalar 文档端点。
+- **转发头解析边界**：仅在可信反向代理之后启用转发头解析（`FORWARD_HEADERS_STRATEGY`），防止不可信来源伪造转发头信息。
+
+---
+
 ## 演进路线 Roadmap
 
-- [x] **v0.1.0（MVP 基础闭环）**：活动 CRUD、多渠道短链生成与状态控制、302 跳转与点击事件同步落库（含降级保护）、活动与渠道维度统计、Flyway 表结构迁移、H2 集成测试与 GitHub Actions MySQL+Redis 端到端冒烟。
+- [x] **v0.1.0（MVP 基础闭环）**：活动创建、查询、更新与状态管理（暂不提供物理删除）、多渠道短链生成与状态控制、302 跳转与点击事件同步落库（含降级保护）、活动与渠道维度统计、Flyway 表结构迁移、H2 集成测试与 GitHub Actions MySQL+Redis 端到端冒烟。
 - [ ] **v0.2.0（缓存链路）**：引入本地缓存（Caffeine）+ Redis 多级缓存加速短码解析，补齐缓存更新/失效一致性策略。
 - [ ] **v0.3.0（异常保护）**：引入 Singleflight 请求合并防缓存击穿、布隆过滤器（Bloom Filter）防缓存穿透、Redis 异常熔断与降级回源。
 - [ ] **v0.4.0（异步统计与热点治理）**：引入 RocketMQ 异步解耦点击事件上报与批量消费落库；引入 HeavyKeeper 实时热点短链发现与热点保护。
