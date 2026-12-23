@@ -4,10 +4,11 @@ import com.alksv1.campaignlink.stats.dto.ClickEventRecordCommand;
 import com.alksv1.campaignlink.stats.entity.ClickEvent;
 import com.alksv1.campaignlink.stats.mapper.ClickEventMapper;
 import com.alksv1.campaignlink.stats.service.impl.DatabaseClickEventRecorder;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
-import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.dao.DataAccessResourceFailureException;
@@ -27,8 +28,14 @@ class DatabaseClickEventRecorderTest {
     @Mock
     private ClickEventMapper clickEventMapper;
 
-    @InjectMocks
+    private SimpleMeterRegistry meterRegistry;
     private DatabaseClickEventRecorder recorder;
+
+    @BeforeEach
+    void setUp() {
+        meterRegistry = new SimpleMeterRegistry();
+        recorder = new DatabaseClickEventRecorder(clickEventMapper, meterRegistry);
+    }
 
     @Test
     void recordsClickEventWithExpectedFields() {
@@ -58,6 +65,7 @@ class DatabaseClickEventRecorderTest {
         assertThat(captured.getUserAgent()).isEqualTo("Mozilla/5.0 (Windows NT 10.0)");
         assertThat(captured.getClientIp()).isEqualTo("198.51.100.42");
         assertThat(captured.getClickedAt()).isEqualTo(clickedAt);
+        assertThat(meterRegistry.get("campaignlink.click.record.failed").counter().count()).isZero();
     }
 
     @Test
@@ -92,6 +100,7 @@ class DatabaseClickEventRecorderTest {
                 .hasSize(DatabaseClickEventRecorder.MAX_CLIENT_IP_LENGTH)
                 .isEqualTo("1".repeat(DatabaseClickEventRecorder.MAX_CLIENT_IP_LENGTH));
         assertThat(captured.getClickedAt()).isNull();
+        assertThat(meterRegistry.get("campaignlink.click.record.failed").counter().count()).isZero();
     }
 
     @Test
@@ -111,11 +120,13 @@ class DatabaseClickEventRecorderTest {
 
         assertThatCode(() -> recorder.record(command)).doesNotThrowAnyException();
         verify(clickEventMapper).insert(any(ClickEvent.class));
+        assertThat(meterRegistry.get("campaignlink.click.record.failed").counter().count()).isEqualTo(1.0);
     }
 
     @Test
     void ignoresNullCommandWithoutThrowing() {
         assertThatCode(() -> recorder.record(null)).doesNotThrowAnyException();
         verifyNoInteractions(clickEventMapper);
+        assertThat(meterRegistry.get("campaignlink.click.record.failed").counter().count()).isZero();
     }
 }
