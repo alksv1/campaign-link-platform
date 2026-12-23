@@ -13,8 +13,10 @@ import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
+import org.springframework.core.env.Environment;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.transaction.annotation.Transactional;
@@ -23,6 +25,7 @@ import java.time.Clock;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
@@ -61,6 +64,12 @@ class RedirectControllerTest {
 
     @Autowired
     private TrackingLinkMapper trackingLinkMapper;
+
+    @Autowired
+    private JdbcTemplate jdbcTemplate;
+
+    @Autowired
+    private Environment environment;
 
     @Test
     void redirectsWith302LocationAndNoStoreWhenActiveWithinWindow() throws Exception {
@@ -212,6 +221,32 @@ class RedirectControllerTest {
     void rejectsBlankShortCode() throws Exception {
         mvc.perform(get("/r/   "))
                 .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void ignoresSpoofedXForwardedForUnderDefaultConfigAndRecordsRemoteAddr() throws Exception {
+        assertThat(environment.getProperty("server.forward-headers-strategy")).isEqualTo("none");
+
+        long campaignId = insertCampaign("防伪造IP活动", "ACTIVE", FIXED_NOW.minusDays(1), FIXED_NOW.plusDays(1));
+        insertTrackingLink(campaignId, "wechat", "NoSpoof1", "https://example.com/no-spoof", "ACTIVE");
+
+        mvc.perform(get("/r/NoSpoof1")
+                        .header("X-Forwarded-For", "203.0.113.99")
+                        .with(request -> {
+                            request.setRemoteAddr("198.51.100.77");
+                            return request;
+                        }))
+                .andExpect(status().isFound())
+                .andExpect(header().string(HttpHeaders.LOCATION, "https://example.com/no-spoof"))
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"));
+
+        String recordedClientIp = jdbcTemplate.queryForObject(
+                "SELECT client_ip FROM click_event WHERE campaign_id = ? AND short_code = ?",
+                String.class,
+                campaignId,
+                "NoSpoof1"
+        );
+        assertThat(recordedClientIp).isEqualTo("198.51.100.77");
     }
 
     private long insertCampaign(String name, String status, LocalDateTime startAt, LocalDateTime endAt) {
