@@ -4,7 +4,9 @@ import com.alksv1.campaignlink.campaign.dto.CampaignCreateRequest;
 import com.alksv1.campaignlink.campaign.dto.CampaignResponse;
 import com.alksv1.campaignlink.campaign.dto.CampaignUpdateRequest;
 import com.alksv1.campaignlink.campaign.service.CampaignService;
+import com.alksv1.campaignlink.common.dto.PageResponse;
 import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.headers.Header;
 import io.swagger.v3.oas.annotations.media.Content;
 import io.swagger.v3.oas.annotations.media.Schema;
@@ -12,6 +14,9 @@ import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.responses.ApiResponses;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Positive;
 import org.springframework.http.MediaType;
 import org.springframework.http.ProblemDetail;
@@ -22,10 +27,10 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.net.URI;
-import java.util.List;
 
 @Tag(name = "Campaigns", description = "营销活动管理：创建、查询与更新活动及其状态与有效时间窗口")
 @RestController
@@ -84,13 +89,31 @@ public class CampaignController {
         return service.getById(id);
     }
 
-    @Operation(summary = "查询活动列表", description = "查询全部营销活动列表，按 ID 降序排列。")
+    @Operation(
+            summary = "分页查询活动列表",
+            description = "分页查询营销活动列表，按 ID 降序排列；支持按活动状态精确过滤，每页最多返回 100 条。"
+    )
     @ApiResponses({
-            @ApiResponse(responseCode = "200", description = "查询成功")
+            @ApiResponse(responseCode = "200", description = "查询成功"),
+            @ApiResponse(
+                    responseCode = "400",
+                    description = "分页或状态过滤参数校验失败",
+                    content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class))
+            )
     })
     @GetMapping
-    public List<CampaignResponse> list() {
-        return service.list();
+    public PageResponse<CampaignResponse> list(
+            @Parameter(description = "页码（从 1 开始）", example = "1")
+            @RequestParam(defaultValue = "1") @Min(1) int page,
+            @Parameter(description = "每页条数（范围 1-100）", example = "20")
+            @RequestParam(defaultValue = "20") @Min(1) @Max(100) int size,
+            @Parameter(
+                    description = "按活动状态精确过滤（可选）",
+                    schema = @Schema(allowableValues = {"DRAFT", "ACTIVE", "PAUSED", "ENDED", "BANNED"})
+            )
+            @RequestParam(required = false) @Pattern(regexp = "DRAFT|ACTIVE|PAUSED|ENDED|BANNED") String status
+    ) {
+        return service.list(page, size, status);
     }
 
     @Operation(summary = "更新营销活动", description = "更新活动名称、状态及有效时间窗口。")

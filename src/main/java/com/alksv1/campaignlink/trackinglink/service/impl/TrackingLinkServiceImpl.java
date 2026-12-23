@@ -1,6 +1,7 @@
 package com.alksv1.campaignlink.trackinglink.service.impl;
 
 import com.alksv1.campaignlink.campaign.service.CampaignService;
+import com.alksv1.campaignlink.common.dto.PageResponse;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkCreateRequest;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkResponse;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkStatusUpdateRequest;
@@ -23,6 +24,7 @@ import java.util.List;
 public class TrackingLinkServiceImpl implements TrackingLinkService {
 
     public static final int MAX_SHORT_CODE_ATTEMPTS = 5;
+    public static final int MAX_PAGE_SIZE = 100;
 
     private final TrackingLinkMapper trackingLinkMapper;
     private final CampaignService campaignService;
@@ -88,11 +90,24 @@ public class TrackingLinkServiceImpl implements TrackingLinkService {
     }
 
     @Override
-    public List<TrackingLinkResponse> listByCampaignId(long campaignId) {
+    @Transactional(readOnly = true)
+    public PageResponse<TrackingLinkResponse> listByCampaignId(long campaignId, int page, int size) {
+        if (page < 1) {
+            throw new IllegalArgumentException("page must be >= 1");
+        }
+        if (size < 1 || size > MAX_PAGE_SIZE) {
+            throw new IllegalArgumentException("size must be between 1 and " + MAX_PAGE_SIZE);
+        }
         campaignService.getById(campaignId);
-        return trackingLinkMapper.selectByCampaignId(campaignId).stream()
+        long total = trackingLinkMapper.countByCampaignId(campaignId);
+        long offset = (long) (page - 1) * size;
+        if (total == 0 || offset >= total) {
+            return PageResponse.of(List.of(), page, size, total);
+        }
+        List<TrackingLinkResponse> items = trackingLinkMapper.selectPageByCampaignId(campaignId, size, Math.toIntExact(offset)).stream()
                 .map(TrackingLinkResponse::from)
                 .toList();
+        return PageResponse.of(items, page, size, total);
     }
 
     @Override

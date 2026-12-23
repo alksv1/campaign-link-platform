@@ -34,11 +34,18 @@
         WHERE short_code = #{shortCode}
     </select>
 
-    <select id="selectByCampaignId" resultMap="trackingLinkMap">
+    <select id="selectPageByCampaignId" resultMap="trackingLinkMap">
         SELECT <include refid="trackingLinkColumns"/>
         FROM tracking_link
         WHERE campaign_id = #{campaignId}
         ORDER BY id DESC
+        LIMIT #{limit} OFFSET #{offset}
+    </select>
+
+    <select id="countByCampaignId" resultType="long">
+        SELECT COUNT(*)
+        FROM tracking_link
+        WHERE campaign_id = #{campaignId}
     </select>
 
     <update id="updateStatusById">

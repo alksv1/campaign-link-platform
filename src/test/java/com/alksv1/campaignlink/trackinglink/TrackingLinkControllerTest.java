@@ -2,8 +2,11 @@ package com.alksv1.campaignlink.trackinglink;
 
 import com.alksv1.campaignlink.campaign.entity.Campaign;
 import com.alksv1.campaignlink.campaign.mapper.CampaignMapper;
+import com.alksv1.campaignlink.trackinglink.entity.TrackingLink;
+import com.alksv1.campaignlink.trackinglink.mapper.TrackingLinkMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -13,11 +16,15 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.ArrayList;
+import java.util.List;
+
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.matchesPattern;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -38,13 +45,20 @@ class TrackingLinkControllerTest {
     @Autowired
     private CampaignMapper campaignMapper;
 
+    @Autowired
+    private TrackingLinkMapper trackingLinkMapper;
+
     @Test
     void createsAndQueriesTrackingLinksByIdShortCodeAndCampaignId() throws Exception {
         long campaignId = createCampaign("春季投放活动");
 
         mvc.perform(get("/api/campaigns/{campaignId}/tracking-links", campaignId))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$").isEmpty());
+                .andExpect(jsonPath("$.items").isEmpty())
+                .andExpect(jsonPath("$.page").value(1))
+                .andExpect(jsonPath("$.size").value(20))
+                .andExpect(jsonPath("$.total").value(0))
+                .andExpect(jsonPath("$.totalPages").value(0));
 
         MvcResult createdResult = mvc.perform(post("/api/campaigns/{campaignId}/tracking-links", campaignId)
                         .contentType(MediaType.APPLICATION_JSON)
@@ -88,10 +102,87 @@ class TrackingLinkControllerTest {
 
         mvc.perform(get("/api/campaigns/{campaignId}/tracking-links", campaignId))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.length()").value(2))
-                .andExpect(jsonPath("$[0].status").value("ACTIVE"))
-                .andExpect(jsonPath("$[0].targetUrl").value("http://example.com:8080/promo"))
-                .andExpect(jsonPath("$[1].shortCode").value(shortCode));
+                .andExpect(jsonPath("$.page").value(1))
+                .andExpect(jsonPath("$.size").value(20))
+                .andExpect(jsonPath("$.total").value(2))
+                .andExpect(jsonPath("$.totalPages").value(1))
+                .andExpect(jsonPath("$.items.length()").value(2))
+                .andExpect(jsonPath("$.items[0].status").value("ACTIVE"))
+                .andExpect(jsonPath("$.items[0].targetUrl").value("http://example.com:8080/promo"))
+                .andExpect(jsonPath("$.items[1].shortCode").value(shortCode));
+    }
+
+    @Test
+    void paginatesTrackingLinksByCampaignIdOrderedByIdDesc() throws Exception {
+        long campaignA = createCampaign("分页测试活动A");
+        long campaignB = createCampaign("分页测试活动B");
+
+        List<Long> idsA = new ArrayList<>();
+        for (int i = 1; i <= 21; i++) {
+            idsA.add(insertLink(campaignA, "wechat", String.format("CodeA%03d", i)));
+        }
+        insertLink(campaignB, "douyin", "CodeB001");
+        insertLink(campaignB, "douyin", "CodeB002");
+
+        mvc.perform(get("/api/campaigns/{campaignId}/tracking-links", campaignA))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.page").value(1))
+                .andExpect(jsonPath("$.size").value(20))
+                .andExpect(jsonPath("$.total").value(21))
+                .andExpect(jsonPath("$.totalPages").value(2))
+                .andExpect(jsonPath("$.items.length()").value(20))
+                .andExpect(jsonPath("$.items[0].id").value(idsA.get(20)))
+                .andExpect(jsonPath("$.items[19].id").value(idsA.get(1)));
+
+        mvc.perform(get("/api/campaigns/{campaignId}/tracking-links", campaignA).param("page", "2"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.page").value(2))
+                .andExpect(jsonPath("$.size").value(20))
+                .andExpect(jsonPath("$.total").value(21))
+                .andExpect(jsonPath("$.totalPages").value(2))
+                .andExpect(jsonPath("$.items.length()").value(1))
+                .andExpect(jsonPath("$.items[0].id").value(idsA.get(0)));
+
+        mvc.perform(get("/api/campaigns/{campaignId}/tracking-links", campaignA)
+                        .param("page", "2")
+                        .param("size", "5"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.page").value(2))
+                .andExpect(jsonPath("$.size").value(5))
+                .andExpect(jsonPath("$.total").value(21))
+                .andExpect(jsonPath("$.totalPages").value(5))
+                .andExpect(jsonPath("$.items.length()").value(5))
+                .andExpect(jsonPath("$.items[0].id").value(idsA.get(15)))
+                .andExpect(jsonPath("$.items[4].id").value(idsA.get(11)));
+
+        mvc.perform(get("/api/campaigns/{campaignId}/tracking-links", campaignA)
+                        .param("page", "6")
+                        .param("size", "5"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.page").value(6))
+                .andExpect(jsonPath("$.size").value(5))
+                .andExpect(jsonPath("$.total").value(21))
+                .andExpect(jsonPath("$.totalPages").value(5))
+                .andExpect(jsonPath("$.items").isEmpty());
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "page, 0",
+            "page, -1",
+            "size, 0",
+            "size, 101"
+    })
+    void rejectsInvalidPaginationQueryParameters(String paramName, String paramValue) throws Exception {
+        long campaignId = createCampaign("分页参数校验活动");
+
+        mvc.perform(get("/api/campaigns/{campaignId}/tracking-links", campaignId)
+                        .param(paramName, paramValue))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.status").value(400))
+                .andExpect(jsonPath("$.code").value("VALIDATION_FAILED"))
+                .andExpect(jsonPath("$.errors." + paramName).isNotEmpty());
     }
 
     @Test
@@ -214,7 +305,8 @@ class TrackingLinkControllerTest {
 
         mvc.perform(get("/api/campaigns/{campaignId}/tracking-links", campaignId))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$").isEmpty());
+                .andExpect(jsonPath("$.items").isEmpty())
+                .andExpect(jsonPath("$.total").value(0));
     }
 
     @Test
@@ -244,6 +336,16 @@ class TrackingLinkControllerTest {
         campaign.setName(name);
         campaignMapper.insert(campaign);
         return campaign.getId();
+    }
+
+    private long insertLink(long campaignId, String channel, String shortCode) {
+        TrackingLink link = new TrackingLink();
+        link.setCampaignId(campaignId);
+        link.setChannel(channel);
+        link.setShortCode(shortCode);
+        link.setTargetUrl("https://example.com/" + shortCode);
+        trackingLinkMapper.insert(link);
+        return link.getId();
     }
 
     private static String extractShortCode(String json) {

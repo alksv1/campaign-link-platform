@@ -12,8 +12,12 @@
         <result column="updated_at" property="updatedAt"/>
     </resultMap>
 
+    <sql id="campaignColumns">
+        id, name, status, start_at, end_at, created_at, updated_at
+    </sql>
+
     <select id="selectById" resultMap="campaignMap">
-        SELECT id, name, status, start_at, end_at, created_at, updated_at
+        SELECT <include refid="campaignColumns"/>
         FROM campaign
         WHERE id = #{id}
     </select>
@@ -23,10 +27,26 @@
         VALUES (#{name}, #{startAt}, #{endAt}<if test="status != null">, #{status}</if>)
     </insert>
 
-    <select id="selectAll" resultMap="campaignMap">
-        SELECT id, name, status, start_at, end_at, created_at, updated_at
+    <select id="selectPage" resultMap="campaignMap">
+        SELECT <include refid="campaignColumns"/>
         FROM campaign
+        <where>
+            <if test="status != null">
+                status = #{status}
+            </if>
+        </where>
         ORDER BY id DESC
+        LIMIT #{limit} OFFSET #{offset}
+    </select>
+
+    <select id="countByStatus" resultType="long">
+        SELECT COUNT(*)
+        FROM campaign
+        <where>
+            <if test="status != null">
+                status = #{status}
+            </if>
+        </where>
     </select>
 
     <update id="updateById">

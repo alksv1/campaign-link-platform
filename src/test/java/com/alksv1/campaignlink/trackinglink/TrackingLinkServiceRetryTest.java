@@ -86,7 +86,7 @@ class TrackingLinkServiceRetryTest {
 
         TrackingLinkResponse persisted = trackingLinkService.getByShortCode("Fresh003");
         assertThat(persisted.id()).isEqualTo(created.id());
-        assertThat(trackingLinkMapper.selectByCampaignId(campaignId)).hasSize(3);
+        assertThat(trackingLinkMapper.countByCampaignId(campaignId)).isEqualTo(3L);
     }
 
     @Test
@@ -107,7 +107,7 @@ class TrackingLinkServiceRetryTest {
 
         verify(shortCodeGenerator, times(TrackingLinkServiceImpl.MAX_SHORT_CODE_ATTEMPTS))
                 .generate(campaignId, targetUrl);
-        assertThat(trackingLinkMapper.selectByCampaignId(campaignId)).hasSize(1);
+        assertThat(trackingLinkMapper.countByCampaignId(campaignId)).isEqualTo(1L);
 
         mvc.perform(post("/api/campaigns/{campaignId}/tracking-links", campaignId)
                         .contentType(MediaType.APPLICATION_JSON)

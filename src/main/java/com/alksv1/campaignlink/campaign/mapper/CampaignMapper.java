@@ -11,7 +11,11 @@ public interface CampaignMapper {
 
     Campaign selectById(@Param("id") long id);
 
-    List<Campaign> selectAll();
+    List<Campaign> selectPage(@Param("status") String status,
+                              @Param("limit") int limit,
+                              @Param("offset") int offset);
+
+    long countByStatus(@Param("status") String status);
 
     int insert(Campaign campaign);
 
