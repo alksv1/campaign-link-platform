@@ -57,3 +57,11 @@ server:
   forward-headers-strategy: ${FORWARD_HEADERS_STRATEGY:none}
   tomcat:
     connection-timeout: ${SERVER_CONNECTION_TIMEOUT:5s}
+
+campaign-link:
+  cache:
+    l2:
+      enabled: ${CACHE_L2_ENABLED:true}
+      key-prefix: "cl:route:"
+      ttl-seconds: ${CACHE_L2_TTL_SECONDS:300}
+      jitter-seconds: ${CACHE_L2_JITTER_SECONDS:60}
