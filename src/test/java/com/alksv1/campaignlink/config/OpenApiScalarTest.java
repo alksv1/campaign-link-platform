@@ -10,6 +10,7 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.startsWith;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -52,6 +53,63 @@ class OpenApiScalarTest {
                 .andExpect(jsonPath("$.paths['/r/{shortCode}'].get.responses['404']").exists())
                 .andExpect(jsonPath("$.paths['/r/{shortCode}'].get.responses['410']").exists())
                 .andExpect(jsonPath("$.paths['/api/campaigns/{campaignId}/stats'].get").exists());
+    }
+
+    @Test
+    void exposesDocumentedPublicDtoSchemasAndExcludesInternalDtos() throws Exception {
+        mvc.perform(get("/v3/api-docs"))
+                .andExpect(status().isOk())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
+                .andExpect(jsonPath("$.components.schemas.CampaignCreateRequest.description").value("创建营销活动请求"))
+                .andExpect(jsonPath("$.components.schemas.CampaignCreateRequest.properties.name.description").isNotEmpty())
+                .andExpect(jsonPath("$.components.schemas.CampaignCreateRequest.properties.status.description").value(containsString("可选")))
+                .andExpect(jsonPath("$.components.schemas.CampaignCreateRequest.properties.status.default").value("DRAFT"))
+                .andExpect(jsonPath("$.components.schemas.CampaignCreateRequest.properties.status.enum", contains("DRAFT", "ACTIVE", "PAUSED", "ENDED")))
+                .andExpect(jsonPath("$.components.schemas.CampaignCreateRequest.properties.startAt.description").value(containsString("可选")))
+                .andExpect(jsonPath("$.components.schemas.CampaignCreateRequest.properties.endAt.description").value(containsString("可选")))
+                .andExpect(jsonPath("$.components.schemas.CampaignUpdateRequest.description").value("更新营销活动请求"))
+                .andExpect(jsonPath("$.components.schemas.CampaignUpdateRequest.properties.name.description").isNotEmpty())
+                .andExpect(jsonPath("$.components.schemas.CampaignUpdateRequest.properties.status.description").isNotEmpty())
+                .andExpect(jsonPath("$.components.schemas.CampaignUpdateRequest.properties.status.enum", contains("DRAFT", "ACTIVE", "PAUSED", "ENDED")))
+                .andExpect(jsonPath("$.components.schemas.CampaignUpdateRequest.properties.startAt.description").value(containsString("可选")))
+                .andExpect(jsonPath("$.components.schemas.CampaignUpdateRequest.properties.endAt.description").value(containsString("可选")))
+                .andExpect(jsonPath("$.components.schemas.CampaignResponse.description").value("营销活动响应"))
+                .andExpect(jsonPath("$.components.schemas.CampaignResponse.properties.id.description").isNotEmpty())
+                .andExpect(jsonPath("$.components.schemas.CampaignResponse.properties.name.description").isNotEmpty())
+                .andExpect(jsonPath("$.components.schemas.CampaignResponse.properties.status.description").isNotEmpty())
+                .andExpect(jsonPath("$.components.schemas.CampaignResponse.properties.status.enum", contains("DRAFT", "ACTIVE", "PAUSED", "ENDED", "BANNED")))
+                .andExpect(jsonPath("$.components.schemas.CampaignResponse.properties.startAt.description").isNotEmpty())
+                .andExpect(jsonPath("$.components.schemas.CampaignResponse.properties.endAt.description").isNotEmpty())
+                .andExpect(jsonPath("$.components.schemas.CampaignResponse.properties.createdAt.description").isNotEmpty())
+                .andExpect(jsonPath("$.components.schemas.CampaignResponse.properties.updatedAt.description").isNotEmpty())
+                .andExpect(jsonPath("$.components.schemas.TrackingLinkCreateRequest.description").value("创建渠道短链请求"))
+                .andExpect(jsonPath("$.components.schemas.TrackingLinkCreateRequest.properties.channel.description").isNotEmpty())
+                .andExpect(jsonPath("$.components.schemas.TrackingLinkCreateRequest.properties.targetUrl.description").isNotEmpty())
+                .andExpect(jsonPath("$.components.schemas.TrackingLinkCreateRequest.properties.status.description").value(containsString("可选")))
+                .andExpect(jsonPath("$.components.schemas.TrackingLinkCreateRequest.properties.status.default").value("DRAFT"))
+                .andExpect(jsonPath("$.components.schemas.TrackingLinkCreateRequest.properties.status.enum", contains("DRAFT", "ACTIVE", "PAUSED", "DISABLED")))
+                .andExpect(jsonPath("$.components.schemas.TrackingLinkStatusUpdateRequest.description").value("更新渠道短链状态请求"))
+                .andExpect(jsonPath("$.components.schemas.TrackingLinkStatusUpdateRequest.properties.status.description").isNotEmpty())
+                .andExpect(jsonPath("$.components.schemas.TrackingLinkStatusUpdateRequest.properties.status.enum", contains("DRAFT", "ACTIVE", "PAUSED", "DISABLED")))
+                .andExpect(jsonPath("$.components.schemas.TrackingLinkResponse.description").value("渠道短链响应"))
+                .andExpect(jsonPath("$.components.schemas.TrackingLinkResponse.properties.id.description").isNotEmpty())
+                .andExpect(jsonPath("$.components.schemas.TrackingLinkResponse.properties.campaignId.description").isNotEmpty())
+                .andExpect(jsonPath("$.components.schemas.TrackingLinkResponse.properties.channel.description").isNotEmpty())
+                .andExpect(jsonPath("$.components.schemas.TrackingLinkResponse.properties.shortCode.description").isNotEmpty())
+                .andExpect(jsonPath("$.components.schemas.TrackingLinkResponse.properties.targetUrl.description").isNotEmpty())
+                .andExpect(jsonPath("$.components.schemas.TrackingLinkResponse.properties.status.description").isNotEmpty())
+                .andExpect(jsonPath("$.components.schemas.TrackingLinkResponse.properties.status.enum", contains("DRAFT", "ACTIVE", "PAUSED", "DISABLED")))
+                .andExpect(jsonPath("$.components.schemas.TrackingLinkResponse.properties.createdAt.description").isNotEmpty())
+                .andExpect(jsonPath("$.components.schemas.TrackingLinkResponse.properties.updatedAt.description").isNotEmpty())
+                .andExpect(jsonPath("$.components.schemas.CampaignStatsResponse.description").value("活动点击统计响应"))
+                .andExpect(jsonPath("$.components.schemas.CampaignStatsResponse.properties.campaignId.description").isNotEmpty())
+                .andExpect(jsonPath("$.components.schemas.CampaignStatsResponse.properties.totalClicks.description").isNotEmpty())
+                .andExpect(jsonPath("$.components.schemas.CampaignStatsResponse.properties.channelStats.description").isNotEmpty())
+                .andExpect(jsonPath("$.components.schemas.ChannelClickStats.description").value("渠道点击统计项"))
+                .andExpect(jsonPath("$.components.schemas.ChannelClickStats.properties.channel.description").isNotEmpty())
+                .andExpect(jsonPath("$.components.schemas.ChannelClickStats.properties.clicks.description").isNotEmpty())
+                .andExpect(jsonPath("$.components.schemas.RedirectTarget").doesNotExist())
+                .andExpect(jsonPath("$.components.schemas.ClickEventRecordCommand").doesNotExist());
     }
 
     @Test
