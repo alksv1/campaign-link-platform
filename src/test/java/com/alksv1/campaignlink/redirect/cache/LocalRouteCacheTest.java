@@ -34,6 +34,7 @@ class LocalRouteCacheTest {
         LocalRouteCache cache = new LocalRouteCache(disabledProps, meterRegistry, fakeTicker);
 
         cache.put(sampleSnapshot("AbCd1234"));
+        assertThat(cache.putIfUnchanged(sampleSnapshot("AbCd1234"), cache.currentInvalidationGeneration())).isFalse();
         assertThat(cache.get("AbCd1234")).isEmpty();
         cache.evict("AbCd1234");
         cache.evictAll(List.of("AbCd1234", "EfGh5678"));
@@ -44,6 +45,7 @@ class LocalRouteCacheTest {
         assertThat(requestCount("miss")).isZero();
         assertThat(evictRequestCount("bypass")).isEqualTo(2.0);
         assertThat(evictRequestCount("success")).isZero();
+        assertThat(backfillSkippedCount()).isZero();
         assertThat(cacheSize()).isZero();
     }
 
@@ -161,6 +163,67 @@ class LocalRouteCacheTest {
     }
 
     @Test
+    void putIfUnchangedWritesWhenGenerationMatchesAndIgnoresInvalidOrNoOpEvictions() {
+        L1RouteCacheProperties props = new L1RouteCacheProperties(true, 100, 30);
+        LocalRouteCache cache = new LocalRouteCache(props, meterRegistry, fakeTicker);
+
+        long generation = cache.currentInvalidationGeneration();
+        assertThat(cache.putIfUnchanged(null, generation)).isFalse();
+        assertThat(cache.putIfUnchanged(sampleSnapshot("   "), generation)).isFalse();
+
+        // 空值/空集合失效不会真正执行清理，也不应无故推进代次
+        cache.evict(null);
+        cache.evict("   ");
+        cache.evictAll(List.of());
+        cache.evictAll(Arrays.asList(null, "", "  "));
+        assertThat(cache.currentInvalidationGeneration()).isEqualTo(generation);
+
+        RouteSnapshot snapshot = sampleSnapshot("GenOk001");
+        assertThat(cache.putIfUnchanged(snapshot, generation)).isTrue();
+        cache.cleanUp();
+
+        assertThat(cache.get("GenOk001")).contains(snapshot);
+        assertThat(backfillSkippedCount()).isZero();
+        assertThat(cacheSize()).isEqualTo(1.0);
+    }
+
+    @Test
+    void putIfUnchangedSkipsStaleWriteAfterSingleEvict() {
+        L1RouteCacheProperties props = new L1RouteCacheProperties(true, 100, 30);
+        LocalRouteCache cache = new LocalRouteCache(props, meterRegistry, fakeTicker);
+
+        long generationBeforeEvict = cache.currentInvalidationGeneration();
+        cache.evict("Race0001");
+        assertThat(cache.currentInvalidationGeneration()).isGreaterThan(generationBeforeEvict);
+
+        boolean written = cache.putIfUnchanged(sampleSnapshot("Race0001"), generationBeforeEvict);
+        cache.cleanUp();
+
+        assertThat(written).isFalse();
+        assertThat(cache.get("Race0001")).isEmpty();
+        assertThat(backfillSkippedCount()).isEqualTo(1.0);
+        assertThat(cacheSize()).isZero();
+    }
+
+    @Test
+    void putIfUnchangedSkipsStaleWriteAfterBatchEvictAll() {
+        L1RouteCacheProperties props = new L1RouteCacheProperties(true, 100, 30);
+        LocalRouteCache cache = new LocalRouteCache(props, meterRegistry, fakeTicker);
+
+        long generationBeforeEvict = cache.currentInvalidationGeneration();
+        cache.evictAll(List.of("Batch001", "Batch002"));
+        assertThat(cache.currentInvalidationGeneration()).isGreaterThan(generationBeforeEvict);
+
+        boolean written = cache.putIfUnchanged(sampleSnapshot("Batch001"), generationBeforeEvict);
+        cache.cleanUp();
+
+        assertThat(written).isFalse();
+        assertThat(cache.get("Batch001")).isEmpty();
+        assertThat(backfillSkippedCount()).isEqualTo(1.0);
+        assertThat(cacheSize()).isZero();
+    }
+
+    @Test
     void rejectsInvalidL1CacheProperties() {
         assertThatThrownBy(() -> new L1RouteCacheProperties(true, 0, 30))
                 .isInstanceOf(IllegalArgumentException.class);
@@ -186,6 +249,12 @@ class LocalRouteCacheTest {
     private double evictRequestCount(String result) {
         return meterRegistry.get(LocalRouteCache.EVICT_REQUESTS_METRIC)
                 .tag(LocalRouteCache.RESULT_TAG, result)
+                .counter()
+                .count();
+    }
+
+    private double backfillSkippedCount() {
+        return meterRegistry.get(LocalRouteCache.BACKFILL_SKIPPED_METRIC)
                 .counter()
                 .count();
     }

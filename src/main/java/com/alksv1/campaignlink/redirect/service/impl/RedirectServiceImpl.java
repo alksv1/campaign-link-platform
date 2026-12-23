@@ -57,15 +57,18 @@ public class RedirectServiceImpl implements RedirectService {
     }
 
     private RouteSnapshot loadFromL2OrDatabase(String shortCode) {
+        // 在 L1 MISS 后、访问 L2 Redis 与 MySQL 之前采样当前失效代次，
+        // 避免并发读在写失效（evict / evictAll）之后把旧快照重新回填进本机 L1。
+        long generation = localRouteCache.currentInvalidationGeneration();
         return redisRouteCache.get(shortCode)
                 .map(snapshot -> {
-                    localRouteCache.put(snapshot);
+                    localRouteCache.putIfUnchanged(snapshot, generation);
                     return snapshot;
                 })
-                .orElseGet(() -> loadFromDatabaseAndPopulateCaches(shortCode));
+                .orElseGet(() -> loadFromDatabaseAndPopulateCaches(shortCode, generation));
     }
 
-    private RouteSnapshot loadFromDatabaseAndPopulateCaches(String shortCode) {
+    private RouteSnapshot loadFromDatabaseAndPopulateCaches(String shortCode, long generation) {
         TrackingLinkResponse trackingLink = trackingLinkService.getByShortCode(shortCode);
         if (!Objects.equals(shortCode, trackingLink.shortCode())) {
             throw new TrackingLinkNotFoundException(shortCode);
@@ -73,9 +76,9 @@ public class RedirectServiceImpl implements RedirectService {
 
         CampaignResponse campaign = campaignService.getById(trackingLink.campaignId());
         RouteSnapshot snapshot = RouteSnapshot.from(trackingLink, campaign);
-        // 先回填共享 L2 Redis，再回填本机 L1 Caffeine，与写失效“先删 L2 再删 L1”的层级顺序保持一致
+        // 先回填共享 L2 Redis，再按失效代次条件回填本机 L1 Caffeine，与写失效“先删 L2 再删 L1”的层级顺序保持一致
         redisRouteCache.put(snapshot);
-        localRouteCache.put(snapshot);
+        localRouteCache.putIfUnchanged(snapshot, generation);
         return snapshot;
     }
 
