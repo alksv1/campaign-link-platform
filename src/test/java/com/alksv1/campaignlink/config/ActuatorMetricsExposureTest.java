@@ -1,0 +1,84 @@
+package com.alksv1.campaignlink.config;
+
+import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
+import com.alksv1.campaignlink.stats.service.impl.DatabaseClickEventRecorder;
+import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.test.web.servlet.MockMvc;
+
+import static org.hamcrest.Matchers.hasItems;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+class ActuatorMetricsExposureTest {
+
+    @Nested
+    @SpringBootTest(properties = {
+            "spring.datasource.url=jdbc:h2:mem:actuator_default_exposure_test;MODE=MySQL",
+            "spring.datasource.driver-class-name=org.h2.Driver",
+            "spring.datasource.username=sa",
+            "spring.datasource.password=",
+            "management.health.redis.enabled=false"
+    })
+    @AutoConfigureMockMvc
+    class DefaultExposure {
+
+        @Autowired
+        private MockMvc mvc;
+
+        @Test
+        void exposesHealthByDefaultAndKeepsMetricsClosed() throws Exception {
+            mvc.perform(get("/actuator/health"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.status").value("UP"));
+
+            mvc.perform(get("/actuator/metrics"))
+                    .andExpect(status().isNotFound());
+        }
+    }
+
+    @Nested
+    @SpringBootTest(properties = {
+            "spring.datasource.url=jdbc:h2:mem:actuator_metrics_enabled_test;MODE=MySQL",
+            "spring.datasource.driver-class-name=org.h2.Driver",
+            "spring.datasource.username=sa",
+            "spring.datasource.password=",
+            "management.health.redis.enabled=false",
+            "MANAGEMENT_ENDPOINTS_INCLUDE=health,metrics"
+    })
+    @AutoConfigureMockMvc
+    class MetricsEnabledExposure {
+
+        @Autowired
+        private MockMvc mvc;
+
+        @Test
+        void exposesMetricsAndCustomMetersWhenIncludedViaEnvPlaceholder() throws Exception {
+            mvc.perform(get("/actuator/health"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.status").value("UP"));
+
+            mvc.perform(get("/actuator/metrics"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.names", hasItems(
+                            RedisRouteCache.REQUESTS_METRIC,
+                            RedisRouteCache.WRITE_FAILED_METRIC,
+                            RedisRouteCache.EVICT_REQUESTS_METRIC,
+                            RedisRouteCache.EVICT_FAILED_METRIC,
+                            DatabaseClickEventRecorder.CLICK_RECORD_FAILED_METRIC
+                    )));
+
+            mvc.perform(get("/actuator/metrics/{metric}", RedisRouteCache.REQUESTS_METRIC))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value(RedisRouteCache.REQUESTS_METRIC));
+
+            mvc.perform(get("/actuator/metrics/{metric}", DatabaseClickEventRecorder.CLICK_RECORD_FAILED_METRIC))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value(DatabaseClickEventRecorder.CLICK_RECORD_FAILED_METRIC));
+        }
+    }
+}
