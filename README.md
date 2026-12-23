@@ -4,13 +4,11 @@
 
 面向营销活动投放场景的渠道短链与点击归因平台。支持按活动管理多渠道投放短链、提供状态与时间窗口校验的 HTTP 302 跳转，并记录点击事件以支持活动与渠道维度的点击统计。
 
-> 本项目采用分阶段演进方式建设：当前仓库已完成 **MVP（v0.1.0 目标范围）核心业务闭环**并通过 GitHub Actions 真实 MySQL 8.4 + Redis 7.4 端到端冒烟验证；高并发缓存、防击穿/穿透保护、异步统计与热点治理能力均规划在后续版本中逐步落地，详见文末 [演进路线 Roadmap](#演进路线-roadmap)。
-
 ---
 
-## 当前 MVP 核心能力
+## 核心能力
 
-- **活动管理（Campaign）**：支持营销活动的创建、列表查询、详情查询与更新；支持 `DRAFT / ACTIVE / PAUSED / ENDED` 状态管理与活动起止时间校验（`endAt > startAt`）。
+- **活动管理（Campaign）**：支持营销活动的创建、列表查询、详情查询、更新与 `DRAFT / ACTIVE / PAUSED / ENDED` 状态管理（暂不提供物理删除），并校验活动起止时间（`endAt > startAt`）。
 - **渠道短链管理（TrackingLink）**：支持为活动创建多渠道短链，校验 `http/https` 目标地址；基于 SHA-256 + Base62 生成 8 位区分大小写的全局唯一短码并支持唯一索引冲突重试；支持按 ID、活动 ID、短码查询以及独立的状态切换（`DRAFT / ACTIVE / PAUSED / DISABLED`）。
 - **短链 302 跳转（Redirect）**：访问 `GET /r/{shortCode}` 时区分大小写匹配短码，校验短链状态为 `ACTIVE`、所属活动状态为 `ACTIVE` 且处于有效时间窗口内；校验通过后记录点击事件并返回 `302 Found`、`Location` 与 `Cache-Control: no-store`。
   - 短码或所属活动不存在返回 `404 Not Found`（RFC 7807 `ProblemDetail` + 业务错误码 `code`）；
@@ -22,7 +20,7 @@
 
 ---
 
-## 当前架构与请求链路（MVP）
+## 架构与请求链路
 
 ```mermaid
 flowchart LR
@@ -38,7 +36,7 @@ flowchart LR
     end
 
     MySQL[("MySQL 8.4\ncampaign / tracking_link / click_event\n(Flyway V1-V3)")]
-    Redis[("Redis 7.4\n当前接入 Actuator 健康检查\n(缓存链路规划于 v0.2.0)")]
+    Redis[("Redis 7.4\n接入 Actuator 健康检查")]
 
     Client -->|"建活动 / 激活"| CC --> MySQL
     Client -->|"建渠道短链 / 切换状态"| TLC --> MySQL
@@ -50,7 +48,7 @@ flowchart LR
     App -.->|"/actuator/health"| Redis
 ```
 
-> 说明：Redis 7.4 已纳入本地 `docker-compose.yaml`、CI 集成冒烟环境与 `/actuator/health` 健康检查，当前 MVP 阶段尚未启用缓存读写，缓存链路将在 `v0.2.0` 正式接入。
+> 说明：Redis 7.4 已纳入本地 `docker-compose.yaml`、CI 集成冒烟环境与 `/actuator/health` 健康检查，当前暂未启用业务缓存读写。
 
 ---
 
@@ -246,12 +244,20 @@ curl -sS http://localhost:8080/api/campaigns/1/stats
 
 ---
 
-## 演进路线 Roadmap
+## 性能基准
 
-- [x] **v0.1.0（MVP 基础闭环）**：活动 CRUD、多渠道短链生成与状态控制、302 跳转与点击事件同步落库（含降级保护）、活动与渠道维度统计、Flyway 表结构迁移、H2 集成测试与 GitHub Actions MySQL+Redis 端到端冒烟。
-- [ ] **v0.2.0（缓存链路）**：引入本地缓存（Caffeine）+ Redis 多级缓存加速短码解析，补齐缓存更新/失效一致性策略。
-- [ ] **v0.3.0（异常保护）**：引入 Singleflight 请求合并防缓存击穿、布隆过滤器（Bloom Filter）防缓存穿透、Redis 异常熔断与降级回源。
-- [ ] **v0.4.0（异步统计与热点治理）**：引入 RocketMQ 异步解耦点击事件上报与批量消费落库；引入 HeavyKeeper 实时热点短链发现与热点保护。
-- [ ] **v0.5.0（平台化与边缘加速增强）**：引入 Coordinator 协调治理能力、Nginx 边缘缓存加速，并补齐可观测性指标与压测基准报告。
+本地压测脚本说明与实测基线数据详见：
 
-> 性能压测方案与跨版本演进数据详见 [docs/benchmarks/README.md](docs/benchmarks/README.md)（已归档 [v0.1.0 基线报告](docs/benchmarks/v0.1.0-baseline.md)）。
+- 压测方案与运行说明：[docs/benchmarks/README.md](docs/benchmarks/README.md)
+- `v0.1.0` 实测基线报告：[docs/benchmarks/v0.1.0-baseline.md](docs/benchmarks/v0.1.0-baseline.md)
+
+---
+
+## 部署与安全边界
+
+当前仓库内置的默认 Compose 凭据、免鉴权管理接口与默认开放的 Scalar 文档仅用于本地开发和基准压测演练。生产环境部署时请注意以下边界与加固项：
+
+- **管理接口认证授权**：在网关层为管理类接口（`/api/**`）接入认证与授权，避免管理面直接暴露公网。
+- **外部 Secret 注入**：通过外部 Secret 管理系统注入数据库凭据，避免使用默认 Compose 凭据或明文配置。
+- **关闭文档端点**：通过 `SPRINGDOC_ENABLED=false` 与 `SCALAR_ENABLED=false` 关闭 OpenAPI 与 Scalar 文档端点。
+- **转发头解析边界**：仅在可信反向代理之后启用转发头解析（`FORWARD_HEADERS_STRATEGY`），防止不可信来源伪造转发头信息。
