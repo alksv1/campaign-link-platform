@@ -48,6 +48,12 @@
         WHERE campaign_id = #{campaignId}
     </select>
 
+    <select id="selectShortCodesByCampaignId" resultType="string">
+        SELECT short_code
+        FROM tracking_link
+        WHERE campaign_id = #{campaignId}
+    </select>
+
     <update id="updateStatusById">
         UPDATE tracking_link
         SET status = #{status},

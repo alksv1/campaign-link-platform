@@ -1,0 +1,110 @@
+package com.alksv1.campaignlink.trackinglink;
+
+import com.alksv1.campaignlink.campaign.service.CampaignService;
+import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkResponse;
+import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkStatusUpdateRequest;
+import com.alksv1.campaignlink.trackinglink.entity.TrackingLink;
+import com.alksv1.campaignlink.trackinglink.event.TrackingLinkStatusUpdatedEvent;
+import com.alksv1.campaignlink.trackinglink.exception.TrackingLinkNotFoundException;
+import com.alksv1.campaignlink.trackinglink.mapper.TrackingLinkMapper;
+import com.alksv1.campaignlink.trackinglink.service.ShortCodeGenerator;
+import com.alksv1.campaignlink.trackinglink.service.impl.TrackingLinkServiceImpl;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.transaction.PlatformTransactionManager;
+
+import java.time.LocalDateTime;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+
+@ExtendWith(MockitoExtension.class)
+class TrackingLinkServiceTest {
+
+    @Mock
+    private TrackingLinkMapper trackingLinkMapper;
+
+    @Mock
+    private CampaignService campaignService;
+
+    @Mock
+    private ShortCodeGenerator shortCodeGenerator;
+
+    @Mock
+    private PlatformTransactionManager transactionManager;
+
+    @Mock
+    private ApplicationEventPublisher eventPublisher;
+
+    private TrackingLinkServiceImpl trackingLinkService;
+
+    @BeforeEach
+    void setUp() {
+        trackingLinkService = new TrackingLinkServiceImpl(
+                trackingLinkMapper,
+                campaignService,
+                shortCodeGenerator,
+                transactionManager,
+                eventPublisher
+        );
+    }
+
+    @Test
+    void publishesTrackingLinkStatusUpdatedEventWhenUpdateStatusSucceeds() {
+        LocalDateTime now = LocalDateTime.of(2026, 6, 15, 12, 0, 0);
+        TrackingLink persisted = new TrackingLink();
+        persisted.setId(20L);
+        persisted.setCampaignId(10L);
+        persisted.setChannel("douyin");
+        persisted.setShortCode("DyCode01");
+        persisted.setTargetUrl("https://example.com/landing");
+        persisted.setStatus("DISABLED");
+        persisted.setCreatedAt(now);
+        persisted.setUpdatedAt(now);
+
+        when(trackingLinkMapper.updateStatusById(20L, "DISABLED")).thenReturn(1);
+        when(trackingLinkMapper.selectById(20L)).thenReturn(persisted);
+
+        TrackingLinkResponse response = trackingLinkService.updateStatus(
+                20L,
+                new TrackingLinkStatusUpdateRequest("DISABLED")
+        );
+
+        assertThat(response.id()).isEqualTo(20L);
+        assertThat(response.status()).isEqualTo("DISABLED");
+        verify(eventPublisher).publishEvent(new TrackingLinkStatusUpdatedEvent(20L, "DyCode01"));
+    }
+
+    @Test
+    void doesNotPublishEventWhenUpdatedTrackingLinkDoesNotExist() {
+        when(trackingLinkMapper.updateStatusById(404L, "DISABLED")).thenReturn(0);
+        when(trackingLinkMapper.selectById(404L)).thenReturn(null);
+
+        assertThatThrownBy(() -> trackingLinkService.updateStatus(
+                404L,
+                new TrackingLinkStatusUpdateRequest("DISABLED")
+        )).isInstanceOf(TrackingLinkNotFoundException.class);
+
+        verifyNoInteractions(eventPublisher);
+    }
+
+    @Test
+    void listsShortCodesByCampaignIdDirectlyWithoutCallingCampaignService() {
+        when(trackingLinkMapper.selectShortCodesByCampaignId(10L))
+                .thenReturn(List.of("Code0001", "Code0002"));
+
+        List<String> shortCodes = trackingLinkService.listShortCodesByCampaignId(10L);
+
+        assertThat(shortCodes).containsExactly("Code0001", "Code0002");
+        verify(trackingLinkMapper).selectShortCodesByCampaignId(10L);
+        verifyNoInteractions(campaignService);
+    }
+}

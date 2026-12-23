@@ -27,6 +27,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
@@ -69,15 +70,18 @@ class RedirectServiceCacheTest {
     @Mock
     private RedisRouteCache redisRouteCache;
 
+    @Mock
+    private ApplicationEventPublisher eventPublisher;
+
     private CampaignService campaignService;
     private TrackingLinkService trackingLinkService;
     private RedirectService redirectService;
 
     @BeforeEach
     void setUp() {
-        campaignService = new CampaignServiceImpl(campaignMapper);
+        campaignService = new CampaignServiceImpl(campaignMapper, eventPublisher);
         trackingLinkService = new TrackingLinkServiceImpl(
-                trackingLinkMapper, campaignService, shortCodeGenerator, transactionManager
+                trackingLinkMapper, campaignService, shortCodeGenerator, transactionManager, eventPublisher
         );
         redirectService = new RedirectServiceImpl(trackingLinkService, campaignService, redisRouteCache, FIXED_CLOCK);
     }

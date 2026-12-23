@@ -239,14 +239,73 @@ jobs:
           test "${SECOND_LOCATION_HEADER}" = "${TARGET_URL}"
           printf '%s' "${SECOND_CACHE_CONTROL_HEADER}" | grep -iq "no-store"
 
-          if grep -E "WARN.*RedisRouteCache|ERROR.*RedisRouteCache|L2 Redis 路由缓存" "${APP_LOG}"; then
-            echo "Unexpected L2 Redis cache warning/error found in application log!"
-            exit 1
-          fi
-
           STATS_BODY=$(curl -fsS "${BASE_URL}/api/campaigns/${CREATED_ID}/stats")
           echo "GET /api/campaigns/${CREATED_ID}/stats response: ${STATS_BODY}"
           printf '%s' "${STATS_BODY}" | jq -e --argjson id "${CREATED_ID}" \
             '.campaignId == $id and .totalClicks == 2 and (.channelStats | length == 1) and .channelStats[0].channel == "douyin" and .channelStats[0].clicks == 2' > /dev/null
+
+          # Verify L2 Redis cache invalidation after tracking link status write commit
+          DISABLE_LINK_BODY=$(curl -fsS -X PATCH "${BASE_URL}/api/tracking-links/${LINK_ID}/status" \
+            -H "Content-Type: application/json" \
+            -d '{"status":"DISABLED"}')
+          echo "PATCH /api/tracking-links/${LINK_ID}/status (DISABLED) response: ${DISABLE_LINK_BODY}"
+          printf '%s' "${DISABLE_LINK_BODY}" | jq -e --argjson lid "${LINK_ID}" '.id == $lid and .status == "DISABLED"' > /dev/null
+
+          DISABLED_REDIRECT_RESPONSE=$(curl -sS -i "${BASE_URL}/r/${SHORT_CODE}" | tr -d '\r')
+          echo "GET /r/${SHORT_CODE} after link DISABLED:"
+          printf '%s\n' "${DISABLED_REDIRECT_RESPONSE}"
+          DISABLED_STATUS_LINE=$(printf '%s\n' "${DISABLED_REDIRECT_RESPONSE}" | head -n 1)
+          printf '%s' "${DISABLED_STATUS_LINE}" | grep -Eq '^HTTP/[0-9.]+ 410([[:space:]]|$)'
+          DISABLED_LOCATION_HEADER=$(printf '%s\n' "${DISABLED_REDIRECT_RESPONSE}" | awk 'tolower($0) ~ /^location:/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')
+          test -z "${DISABLED_LOCATION_HEADER}"
+          DISABLED_BODY=$(printf '%s\n' "${DISABLED_REDIRECT_RESPONSE}" | awk 'found {print} /^$/ {found=1}')
+          printf '%s' "${DISABLED_BODY}" | jq -e '.code == "TRACKING_LINK_DISABLED"' > /dev/null
+
+          # Re-activate tracking link and verify 302 resumes and re-populates L2 cache
+          REACTIVATE_LINK_BODY=$(curl -fsS -X PATCH "${BASE_URL}/api/tracking-links/${LINK_ID}/status" \
+            -H "Content-Type: application/json" \
+            -d '{"status":"ACTIVE"}')
+          echo "PATCH /api/tracking-links/${LINK_ID}/status (ACTIVE) response: ${REACTIVATE_LINK_BODY}"
+          printf '%s' "${REACTIVATE_LINK_BODY}" | jq -e --argjson lid "${LINK_ID}" '.id == $lid and .status == "ACTIVE"' > /dev/null
+
+          REACTIVATED_REDIRECT_RESPONSE=$(curl -sS -i \
+            -H "Referer: https://smoke.example.com/feed-reactivated" \
+            -H "User-Agent: CI-Smoke-Test/1.0" \
+            "${BASE_URL}/r/${SHORT_CODE}" | tr -d '\r')
+          echo "GET /r/${SHORT_CODE} after link re-activated:"
+          printf '%s\n' "${REACTIVATED_REDIRECT_RESPONSE}"
+          REACTIVATED_STATUS_LINE=$(printf '%s\n' "${REACTIVATED_REDIRECT_RESPONSE}" | head -n 1)
+          printf '%s' "${REACTIVATED_STATUS_LINE}" | grep -Eq '^HTTP/[0-9.]+ 302([[:space:]]|$)'
+          REACTIVATED_LOCATION_HEADER=$(printf '%s\n' "${REACTIVATED_REDIRECT_RESPONSE}" | awk 'tolower($0) ~ /^location:/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')
+          REACTIVATED_CACHE_CONTROL_HEADER=$(printf '%s\n' "${REACTIVATED_REDIRECT_RESPONSE}" | awk 'tolower($0) ~ /^cache-control:/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')
+          test "${REACTIVATED_LOCATION_HEADER}" = "${TARGET_URL}"
+          printf '%s' "${REACTIVATED_CACHE_CONTROL_HEADER}" | grep -iq "no-store"
+
+          # Verify L2 Redis cache invalidation after campaign update commit
+          PAUSE_CAMPAIGN_BODY=$(curl -fsS -X PUT "${BASE_URL}/api/campaigns/${CREATED_ID}" \
+            -H "Content-Type: application/json" \
+            -d '{"name":"CI Smoke Campaign","status":"PAUSED"}')
+          echo "PUT /api/campaigns/${CREATED_ID} (PAUSED) response: ${PAUSE_CAMPAIGN_BODY}"
+          printf '%s' "${PAUSE_CAMPAIGN_BODY}" | jq -e --argjson id "${CREATED_ID}" '.id == $id and .status == "PAUSED"' > /dev/null
+
+          PAUSED_CAMPAIGN_REDIRECT_RESPONSE=$(curl -sS -i "${BASE_URL}/r/${SHORT_CODE}" | tr -d '\r')
+          echo "GET /r/${SHORT_CODE} after campaign PAUSED:"
+          printf '%s\n' "${PAUSED_CAMPAIGN_REDIRECT_RESPONSE}"
+          PAUSED_STATUS_LINE=$(printf '%s\n' "${PAUSED_CAMPAIGN_REDIRECT_RESPONSE}" | head -n 1)
+          printf '%s' "${PAUSED_STATUS_LINE}" | grep -Eq '^HTTP/[0-9.]+ 410([[:space:]]|$)'
+          PAUSED_LOCATION_HEADER=$(printf '%s\n' "${PAUSED_CAMPAIGN_REDIRECT_RESPONSE}" | awk 'tolower($0) ~ /^location:/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')
+          test -z "${PAUSED_LOCATION_HEADER}"
+          PAUSED_BODY=$(printf '%s\n' "${PAUSED_CAMPAIGN_REDIRECT_RESPONSE}" | awk 'found {print} /^$/ {found=1}')
+          printf '%s' "${PAUSED_BODY}" | jq -e '.code == "CAMPAIGN_PAUSED"' > /dev/null
+
+          FINAL_STATS_BODY=$(curl -fsS "${BASE_URL}/api/campaigns/${CREATED_ID}/stats")
+          echo "Final GET /api/campaigns/${CREATED_ID}/stats response: ${FINAL_STATS_BODY}"
+          printf '%s' "${FINAL_STATS_BODY}" | jq -e --argjson id "${CREATED_ID}" \
+            '.campaignId == $id and .totalClicks == 3 and (.channelStats | length == 1) and .channelStats[0].channel == "douyin" and .channelStats[0].clicks == 3' > /dev/null
+
+          if grep -E "WARN.*RedisRouteCache|ERROR.*RedisRouteCache|WARN.*RouteCacheInvalidationListener|ERROR.*RouteCacheInvalidationListener|L2 Redis 路由缓存" "${APP_LOG}"; then
+            echo "Unexpected L2 Redis cache warning/error found in application log!"
+            exit 1
+          fi
 
           echo "Integration smoke test passed."
