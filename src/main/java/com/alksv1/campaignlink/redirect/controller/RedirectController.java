@@ -31,7 +31,6 @@ import org.springframework.web.bind.annotation.RestController;
 public class RedirectController {
 
     private static final Logger log = LoggerFactory.getLogger(RedirectController.class);
-    private static final String HEADER_X_FORWARDED_FOR = "X-Forwarded-For";
 
     private final RedirectService redirectService;
     private final ClickEventRecorder clickEventRecorder;
@@ -107,15 +106,6 @@ public class RedirectController {
     }
 
     private static String extractClientIp(HttpServletRequest request) {
-        String forwardedFor = request.getHeader(HEADER_X_FORWARDED_FOR);
-        if (forwardedFor != null && !forwardedFor.isBlank()) {
-            int commaIndex = forwardedFor.indexOf(',');
-            String firstSegment = commaIndex >= 0 ? forwardedFor.substring(0, commaIndex) : forwardedFor;
-            String trimmed = firstSegment.trim();
-            if (!trimmed.isEmpty()) {
-                return trimmed;
-            }
-        }
         String remoteAddr = request.getRemoteAddr();
         return (remoteAddr == null || remoteAddr.isBlank()) ? null : remoteAddr.trim();
     }

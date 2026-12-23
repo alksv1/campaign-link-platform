@@ -38,3 +38,6 @@ springdoc:
 scalar:
   enabled: ${SCALAR_ENABLED:true}
   path: /scalar
+
+server:
+  forward-headers-strategy: ${FORWARD_HEADERS_STRATEGY:none}

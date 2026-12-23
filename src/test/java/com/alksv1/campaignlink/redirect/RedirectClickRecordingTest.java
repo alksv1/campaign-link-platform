@@ -49,7 +49,7 @@ class RedirectClickRecordingTest {
     }
 
     @Test
-    void recordsClickEventWithHeadersAndFirstForwardedIpBeforeRedirecting() throws Exception {
+    void recordsClickEventWithRemoteAddrAndIgnoresSpoofedXForwardedFor() throws Exception {
         RedirectTarget target = new RedirectTarget(
                 11L,
                 22L,
@@ -62,7 +62,7 @@ class RedirectClickRecordingTest {
         mvc.perform(get("/r/AbCd1234")
                         .header(HttpHeaders.REFERER, "https://www.douyin.com/video/1")
                         .header(HttpHeaders.USER_AGENT, "DouyinApp/29.0")
-                        .header("X-Forwarded-For", " 203.0.113.10 , 10.0.0.1, 10.0.0.2")
+                        .header("X-Forwarded-For", "203.0.113.99")
                         .with(request -> {
                             request.setRemoteAddr("198.51.100.77");
                             return request;
@@ -81,12 +81,12 @@ class RedirectClickRecordingTest {
         assertThat(command.channel()).isEqualTo("douyin");
         assertThat(command.referer()).isEqualTo("https://www.douyin.com/video/1");
         assertThat(command.userAgent()).isEqualTo("DouyinApp/29.0");
-        assertThat(command.clientIp()).isEqualTo("203.0.113.10");
+        assertThat(command.clientIp()).isEqualTo("198.51.100.77");
         assertThat(command.clickedAt()).isNull();
     }
 
     @Test
-    void fallsBackToRemoteAddrWhenXForwardedForIsAbsentOrLeadingSegmentBlank() throws Exception {
+    void recordsRemoteAddrEvenWhenMultiHopXForwardedForHeaderIsPresent() throws Exception {
         RedirectTarget target = new RedirectTarget(
                 12L,
                 23L,
@@ -97,9 +97,9 @@ class RedirectClickRecordingTest {
         when(redirectService.resolve("FallBk01")).thenReturn(target);
 
         mvc.perform(get("/r/FallBk01")
-                        .header("X-Forwarded-For", " , 10.0.0.2")
+                        .header("X-Forwarded-For", "203.0.113.99, 10.0.0.2")
                         .with(request -> {
-                            request.setRemoteAddr("198.51.100.88");
+                            request.setRemoteAddr(" 198.51.100.88 ");
                             return request;
                         }))
                 .andExpect(status().isFound())
@@ -109,6 +109,32 @@ class RedirectClickRecordingTest {
         ArgumentCaptor<ClickEventRecordCommand> captor = ArgumentCaptor.forClass(ClickEventRecordCommand.class);
         verify(clickEventRecorder).record(captor.capture());
         assertThat(captor.getValue().clientIp()).isEqualTo("198.51.100.88");
+    }
+
+    @Test
+    void recordsNullClientIpWhenRemoteAddrIsBlank() throws Exception {
+        RedirectTarget target = new RedirectTarget(
+                13L,
+                24L,
+                "BlankIp1",
+                "wechat",
+                "https://example.com/blank-ip"
+        );
+        when(redirectService.resolve("BlankIp1")).thenReturn(target);
+
+        mvc.perform(get("/r/BlankIp1")
+                        .header("X-Forwarded-For", "203.0.113.99")
+                        .with(request -> {
+                            request.setRemoteAddr("   ");
+                            return request;
+                        }))
+                .andExpect(status().isFound())
+                .andExpect(header().string(HttpHeaders.LOCATION, "https://example.com/blank-ip"))
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"));
+
+        ArgumentCaptor<ClickEventRecordCommand> captor = ArgumentCaptor.forClass(ClickEventRecordCommand.class);
+        verify(clickEventRecorder).record(captor.capture());
+        assertThat(captor.getValue().clientIp()).isNull();
     }
 
     @Test

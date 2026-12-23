@@ -153,7 +153,7 @@ class RedirectStatsEndToEndTest {
         mvc.perform(get("/r/{shortCode}", douyinCode)
                         .header(HttpHeaders.REFERER, "https://www.douyin.com/video/1001")
                         .header(HttpHeaders.USER_AGENT, "DouyinApp/29.0")
-                        .header("X-Forwarded-For", "203.0.113.10, 10.0.0.1")
+                        .header("X-Forwarded-For", "203.0.113.99, 10.0.0.1")
                         .with(request -> {
                             request.setRemoteAddr("198.51.100.1");
                             return request;
@@ -176,7 +176,7 @@ class RedirectStatsEndToEndTest {
         mvc.perform(get("/r/{shortCode}", wechatCode)
                         .header(HttpHeaders.REFERER, "https://mp.weixin.qq.com/s/promo")
                         .header(HttpHeaders.USER_AGENT, "MicroMessenger/8.0")
-                        .header("X-Forwarded-For", "192.0.2.88"))
+                        .header("X-Forwarded-For", "203.0.113.99"))
                 .andExpect(status().isFound())
                 .andExpect(header().string(HttpHeaders.LOCATION, "https://example.com/618?utm_source=wechat"))
                 .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"));
@@ -222,7 +222,7 @@ class RedirectStatsEndToEndTest {
                 .containsEntry("CHANNEL", "douyin")
                 .containsEntry("REFERER", "https://www.douyin.com/video/1001")
                 .containsEntry("USER_AGENT", "DouyinApp/29.0")
-                .containsEntry("CLIENT_IP", "203.0.113.10");
+                .containsEntry("CLIENT_IP", "198.51.100.1");
         assertThat(events.get(1)).containsEntry("TRACKING_LINK_ID", douyinLinkId)
                 .containsEntry("SHORT_CODE", douyinCode)
                 .containsEntry("CHANNEL", "douyin")
@@ -234,7 +234,7 @@ class RedirectStatsEndToEndTest {
                 .containsEntry("CHANNEL", "wechat")
                 .containsEntry("REFERER", "https://mp.weixin.qq.com/s/promo")
                 .containsEntry("USER_AGENT", "MicroMessenger/8.0")
-                .containsEntry("CLIENT_IP", "192.0.2.88");
+                .containsEntry("CLIENT_IP", "127.0.0.1");
     }
 
     @Test
