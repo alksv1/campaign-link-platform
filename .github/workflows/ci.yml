@@ -224,9 +224,29 @@ jobs:
           test "${LOCATION_HEADER}" = "${TARGET_URL}"
           printf '%s' "${CACHE_CONTROL_HEADER}" | grep -iq "no-store"
 
+          SECOND_REDIRECT_RESPONSE=$(curl -sS -i \
+            -H "Referer: https://smoke.example.com/feed-repeat" \
+            -H "User-Agent: CI-Smoke-Test/1.0" \
+            "${BASE_URL}/r/${SHORT_CODE}" | tr -d '\r')
+          echo "Second GET /r/${SHORT_CODE} response (L2 Redis cache hit):"
+          printf '%s\n' "${SECOND_REDIRECT_RESPONSE}"
+
+          SECOND_STATUS_LINE=$(printf '%s\n' "${SECOND_REDIRECT_RESPONSE}" | head -n 1)
+          printf '%s' "${SECOND_STATUS_LINE}" | grep -Eq '^HTTP/[0-9.]+ 302([[:space:]]|$)'
+
+          SECOND_LOCATION_HEADER=$(printf '%s\n' "${SECOND_REDIRECT_RESPONSE}" | awk 'tolower($0) ~ /^location:/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')
+          SECOND_CACHE_CONTROL_HEADER=$(printf '%s\n' "${SECOND_REDIRECT_RESPONSE}" | awk 'tolower($0) ~ /^cache-control:/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')
+          test "${SECOND_LOCATION_HEADER}" = "${TARGET_URL}"
+          printf '%s' "${SECOND_CACHE_CONTROL_HEADER}" | grep -iq "no-store"
+
+          if grep -E "WARN.*RedisRouteCache|ERROR.*RedisRouteCache|L2 Redis 路由缓存" "${APP_LOG}"; then
+            echo "Unexpected L2 Redis cache warning/error found in application log!"
+            exit 1
+          fi
+
           STATS_BODY=$(curl -fsS "${BASE_URL}/api/campaigns/${CREATED_ID}/stats")
           echo "GET /api/campaigns/${CREATED_ID}/stats response: ${STATS_BODY}"
           printf '%s' "${STATS_BODY}" | jq -e --argjson id "${CREATED_ID}" \
-            '.campaignId == $id and .totalClicks == 1 and (.channelStats | length == 1) and .channelStats[0].channel == "douyin" and .channelStats[0].clicks == 1' > /dev/null
+            '.campaignId == $id and .totalClicks == 2 and (.channelStats | length == 1) and .channelStats[0].channel == "douyin" and .channelStats[0].clicks == 2' > /dev/null
 
           echo "Integration smoke test passed."

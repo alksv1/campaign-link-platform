@@ -4,6 +4,7 @@ import com.alksv1.campaignlink.campaign.entity.Campaign;
 import com.alksv1.campaignlink.campaign.exception.CampaignNotFoundException;
 import com.alksv1.campaignlink.campaign.mapper.CampaignMapper;
 import com.alksv1.campaignlink.campaign.service.CampaignService;
+import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
 import com.alksv1.campaignlink.redirect.dto.RedirectTarget;
 import com.alksv1.campaignlink.redirect.exception.RedirectUnavailableException;
 import com.alksv1.campaignlink.redirect.service.RedirectService;
@@ -34,7 +35,8 @@ import static org.mockito.Mockito.when;
         "spring.datasource.url=jdbc:h2:mem:redirect_service;MODE=MySQL",
         "spring.datasource.driver-class-name=org.h2.Driver",
         "spring.datasource.username=sa",
-        "spring.datasource.password="
+        "spring.datasource.password=",
+        "campaign-link.cache.l2.enabled=false"
 })
 @Transactional
 class RedirectServiceTest {
@@ -56,13 +58,16 @@ class RedirectServiceTest {
     private CampaignService campaignService;
 
     @Autowired
+    private RedisRouteCache redisRouteCache;
+
+    @Autowired
     private RedirectService springRedirectService;
 
     private RedirectService redirectService;
 
     @BeforeEach
     void setUp() {
-        redirectService = new RedirectServiceImpl(trackingLinkService, campaignService, FIXED_CLOCK);
+        redirectService = new RedirectServiceImpl(trackingLinkService, campaignService, redisRouteCache, FIXED_CLOCK);
     }
 
     @Test
@@ -125,7 +130,7 @@ class RedirectServiceTest {
         when(mockedCampaignService.getById(999L)).thenThrow(new CampaignNotFoundException(999L));
 
         RedirectService isolatedService = new RedirectServiceImpl(
-                mockedTrackingLinkService, mockedCampaignService, FIXED_CLOCK
+                mockedTrackingLinkService, mockedCampaignService, redisRouteCache, FIXED_CLOCK
         );
 
         assertThatThrownBy(() -> isolatedService.resolve("Orphan01"))
