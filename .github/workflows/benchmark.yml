@@ -58,6 +58,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Validate inputs and resolve benchmark configuration
+        id: config
         env:
           IMAGE_TAG: ${{ inputs.image_tag }}
           SCENARIO_PRESET: ${{ inputs.scenario }}
@@ -115,8 +116,8 @@ jobs:
           {
             printf 'APP_IMAGE=%s\n' "${APP_IMAGE}"
             printf 'SCENARIOS=%s\n' "${SCENARIOS}"
-            printf 'SAFE_IMAGE_TAG=%s\n' "${SAFE_IMAGE_TAG}"
           } >> "${GITHUB_ENV}"
+          printf 'safe_image_tag=%s\n' "${SAFE_IMAGE_TAG}" >> "${GITHUB_OUTPUT}"
 
           echo "Resolved APP_IMAGE=${APP_IMAGE}"
           echo "Resolved SCENARIOS=${SCENARIOS}"
@@ -226,7 +227,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: benchmark-results-${{ env.SAFE_IMAGE_TAG }}-${{ inputs.scenario }}
+          name: benchmark-results-${{ steps.config.outputs.safe_image_tag || 'unknown' }}-${{ inputs.scenario }}
           path: bench-results/**
           retention-days: 30
           if-no-files-found: warn
