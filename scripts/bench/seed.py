@@ -54,8 +54,18 @@ class KeepAliveJsonClient:
         method: str,
         path: str,
         payload: dict | None = None,
-        retry_on_disconnect: bool = True,
+        retry_on_disconnect: bool | None = None,
     ) -> tuple[int, dict | list | None, str]:
+        method_upper = method.upper()
+        if retry_on_disconnect is None:
+            allow_retry = method_upper != "POST"
+        else:
+            if retry_on_disconnect and method_upper == "POST":
+                raise ValueError(
+                    f"Automatic retry is forbidden for non-idempotent {method_upper} ({path})"
+                )
+            allow_retry = retry_on_disconnect
+
         full_path = f"{self.base_path}{path}"
         body_bytes: bytes | None = None
         headers = {
@@ -66,12 +76,12 @@ class KeepAliveJsonClient:
             body_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
             headers["Content-Type"] = "application/json"
 
-        attempts = 2 if retry_on_disconnect else 1
+        attempts = 2 if allow_retry else 1
         last_exc: Exception | None = None
         for attempt in range(attempts):
             conn = self._connect()
             try:
-                conn.request(method, full_path, body=body_bytes, headers=headers)
+                conn.request(method_upper, full_path, body=body_bytes, headers=headers)
                 resp = conn.getresponse()
                 raw_bytes = resp.read()
                 status = resp.status
@@ -97,6 +107,9 @@ class KeepAliveJsonClient:
                 self.close()
                 if attempt + 1 >= attempts:
                     raise
+            except (TimeoutError, OSError, http.client.HTTPException):
+                self.close()
+                raise
 
         assert last_exc is not None
         raise last_exc
@@ -125,12 +138,17 @@ def create_active_campaign(client: KeepAliveJsonClient) -> tuple[int, str]:
     timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     campaign_name = f"Bench Campaign {timestamp}"
 
-    status, body, raw = client.request_json(
-        "POST",
-        "/api/campaigns",
-        {"name": campaign_name, "status": "ACTIVE"},
-        retry_on_disconnect=False,
-    )
+    try:
+        status, body, raw = client.request_json(
+            "POST",
+            "/api/campaigns",
+            {"name": campaign_name, "status": "ACTIVE"},
+            retry_on_disconnect=False,
+        )
+    except (http.client.HTTPException, OSError) as exc:
+        raise RuntimeError(
+            f"Network error during POST /api/campaigns (retry disabled): {exc}"
+        ) from exc
     if status != 201 or not isinstance(body, dict) or "id" not in body:
         raise RuntimeError(
             f"Failed to create campaign: HTTP {status}, body={raw[:300]}"
@@ -169,16 +187,22 @@ def seed_tracking_links(
     for idx in range(count):
         channel = CHANNELS[idx % len(CHANNELS)]
         target_url = f"{prefix}/{idx + 1}?utm_source={channel}&bench=1"
-        status, body, raw = client.request_json(
-            "POST",
-            f"/api/campaigns/{campaign_id}/tracking-links",
-            {
-                "channel": channel,
-                "targetUrl": target_url,
-                "status": "ACTIVE",
-            },
-            retry_on_disconnect=True,
-        )
+        try:
+            status, body, raw = client.request_json(
+                "POST",
+                f"/api/campaigns/{campaign_id}/tracking-links",
+                {
+                    "channel": channel,
+                    "targetUrl": target_url,
+                    "status": "ACTIVE",
+                },
+                retry_on_disconnect=False,
+            )
+        except (http.client.HTTPException, OSError) as exc:
+            raise RuntimeError(
+                f"Network error during POST /api/campaigns/{campaign_id}/tracking-links "
+                f"(#{idx + 1}, retry disabled): {exc}"
+            ) from exc
         if status != 201 or not isinstance(body, dict):
             raise RuntimeError(
                 f"Failed to create tracking link #{idx + 1}: "
@@ -212,6 +236,61 @@ def seed_tracking_links(
         short_codes.append(str(short_code))
 
     return short_codes, activated_via_patch
+
+
+def extract_tracking_link_count(
+    body: dict | list | None,
+    campaign_id: int,
+    raw: str,
+) -> int:
+    if isinstance(body, dict) and "total" in body:
+        total = body["total"]
+        if isinstance(total, bool) or not isinstance(total, int) or total < 0:
+            raise RuntimeError(
+                f"Invalid 'total' field in GET /api/campaigns/{campaign_id}/tracking-links "
+                f"response: {total!r}, body={raw[:300]}"
+            )
+        return total
+
+    if isinstance(body, list):
+        return len(body)
+
+    raise RuntimeError(
+        f"Unexpected GET /api/campaigns/{campaign_id}/tracking-links response format "
+        f"(expected JSON object with 'total' or JSON array): body={raw[:300]}"
+    )
+
+
+def verify_tracking_link_count(
+    client: KeepAliveJsonClient,
+    campaign_id: int,
+    expected_count: int,
+) -> int:
+    try:
+        status, body, raw = client.request_json(
+            "GET",
+            f"/api/campaigns/{campaign_id}/tracking-links",
+            retry_on_disconnect=True,
+        )
+    except (http.client.HTTPException, OSError) as exc:
+        raise RuntimeError(
+            f"Network error during GET /api/campaigns/{campaign_id}/tracking-links: {exc}"
+        ) from exc
+
+    if status != 200:
+        raise RuntimeError(
+            f"Failed to verify tracking link count for campaign {campaign_id}: "
+            f"HTTP {status}, body={raw[:300]}"
+        )
+
+    actual_count = extract_tracking_link_count(body, campaign_id, raw)
+    if actual_count != expected_count:
+        raise RuntimeError(
+            f"Tracking link count mismatch for campaign {campaign_id}: "
+            f"server has {actual_count}, expected {expected_count} short code(s)"
+        )
+
+    return actual_count
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -272,6 +351,14 @@ def main(argv: list[str] | None = None) -> int:
             count=args.count,
             target_url_prefix=args.target_url_prefix,
         )
+        verified_count = verify_tracking_link_count(
+            client,
+            campaign_id=campaign_id,
+            expected_count=len(short_codes),
+        )
+    except (RuntimeError, http.client.HTTPException, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     finally:
         client.close()
 
@@ -287,6 +374,7 @@ def main(argv: list[str] | None = None) -> int:
         "campaign_name": campaign_name,
         "requested_count": args.count,
         "created_count": len(short_codes),
+        "verified_count": verified_count,
         "activated_via_patch_count": activated_via_patch,
         "channels": list(CHANNELS),
         "output": str(output_path),
