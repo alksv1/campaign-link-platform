@@ -1,5 +1,7 @@
 package com.alksv1.campaignlink.redirect;
 
+import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -12,7 +14,6 @@ import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
-import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Clock;
 import java.time.LocalDateTime;
@@ -37,7 +38,6 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "campaign-link.cache.l2.enabled=false"
 })
 @AutoConfigureMockMvc
-@Transactional
 class RedirectStatsEndToEndTest {
 
     private static final ZoneId ZONE = ZoneId.of("Asia/Shanghai");
@@ -57,6 +57,18 @@ class RedirectStatsEndToEndTest {
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
+
+    @Autowired
+    private LocalRouteCache localRouteCache;
+
+    @AfterEach
+    void tearDown() {
+        List<String> shortCodes = jdbcTemplate.queryForList("SELECT short_code FROM tracking_link", String.class);
+        localRouteCache.evictAll(shortCodes);
+        jdbcTemplate.update("DELETE FROM click_event");
+        jdbcTemplate.update("DELETE FROM tracking_link");
+        jdbcTemplate.update("DELETE FROM campaign");
+    }
 
     @Test
     void recordsMultiChannelClicksOn302RedirectsAndIgnores404And410Requests() throws Exception {

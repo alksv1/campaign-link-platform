@@ -1,5 +1,6 @@
 package com.alksv1.campaignlink.redirect.config;
 
+import com.alksv1.campaignlink.redirect.cache.L1RouteCacheProperties;
 import com.alksv1.campaignlink.redirect.cache.L2RouteCacheProperties;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -9,7 +10,7 @@ import org.springframework.context.annotation.Configuration;
 import java.time.Clock;
 
 @Configuration
-@EnableConfigurationProperties(L2RouteCacheProperties.class)
+@EnableConfigurationProperties({L1RouteCacheProperties.class, L2RouteCacheProperties.class})
 public class RedirectConfig {
 
     @Bean

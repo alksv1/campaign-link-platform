@@ -129,7 +129,7 @@ SECOND_REDIRECT_RESPONSE=$(curl_with_timeout -sS -i \
   -H "Referer: https://smoke.example.com/feed-repeat" \
   -H "User-Agent: CI-Smoke-Test/1.0" \
   "${BASE_URL}/r/${SHORT_CODE}" | tr -d '\r')
-echo "Second GET /r/${SHORT_CODE} response (L2 Redis cache hit):"
+echo "Second GET /r/${SHORT_CODE} response (L1 Caffeine / L2 Redis cache hit):"
 printf '%s\n' "${SECOND_REDIRECT_RESPONSE}"
 
 SECOND_STATUS_LINE=$(printf '%s\n' "${SECOND_REDIRECT_RESPONSE}" | head -n 1)
@@ -204,8 +204,8 @@ echo "Final GET /api/campaigns/${CREATED_ID}/stats response: ${FINAL_STATS_BODY}
 printf '%s' "${FINAL_STATS_BODY}" | jq -e --argjson id "${CREATED_ID}" \
   '.campaignId == $id and .totalClicks == 3 and (.channelStats | length == 1) and .channelStats[0].channel == "douyin" and .channelStats[0].clicks == 3' > /dev/null
 
-if grep -E "WARN.*RedisRouteCache|ERROR.*RedisRouteCache|WARN.*RouteCacheInvalidationListener|ERROR.*RouteCacheInvalidationListener|L2 Redis 路由缓存" "${APP_LOG}"; then
-  echo "Unexpected L2 Redis cache warning/error found in application log!"
+if grep -E "WARN.*LocalRouteCache|ERROR.*LocalRouteCache|WARN.*RedisRouteCache|ERROR.*RedisRouteCache|WARN.*RouteCacheInvalidationListener|ERROR.*RouteCacheInvalidationListener|L2 Redis 路由缓存|L1 本地路由缓存" "${APP_LOG}"; then
+  echo "Unexpected L1/L2 route cache warning/error found in application log!"
   exit 1
 fi
 
