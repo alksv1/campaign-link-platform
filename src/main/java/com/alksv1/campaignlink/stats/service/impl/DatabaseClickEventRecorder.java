@@ -4,6 +4,8 @@ import com.alksv1.campaignlink.stats.dto.ClickEventRecordCommand;
 import com.alksv1.campaignlink.stats.entity.ClickEvent;
 import com.alksv1.campaignlink.stats.mapper.ClickEventMapper;
 import com.alksv1.campaignlink.stats.service.ClickEventRecorder;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
@@ -14,13 +16,18 @@ public class DatabaseClickEventRecorder implements ClickEventRecorder {
     public static final int MAX_REFERER_LENGTH = 512;
     public static final int MAX_USER_AGENT_LENGTH = 512;
     public static final int MAX_CLIENT_IP_LENGTH = 64;
+    public static final String CLICK_RECORD_FAILED_METRIC = "campaignlink.click.record.failed";
 
     private static final Logger log = LoggerFactory.getLogger(DatabaseClickEventRecorder.class);
 
     private final ClickEventMapper clickEventMapper;
+    private final Counter failedCounter;
 
-    public DatabaseClickEventRecorder(ClickEventMapper clickEventMapper) {
+    public DatabaseClickEventRecorder(ClickEventMapper clickEventMapper, MeterRegistry meterRegistry) {
         this.clickEventMapper = clickEventMapper;
+        this.failedCounter = Counter.builder(CLICK_RECORD_FAILED_METRIC)
+                .description("Number of failed click event database record attempts")
+                .register(meterRegistry);
     }
 
     @Override
@@ -41,11 +48,13 @@ public class DatabaseClickEventRecorder implements ClickEventRecorder {
         try {
             clickEventMapper.insert(event);
         } catch (Exception exception) {
+            failedCounter.increment();
             log.warn(
-                    "记录点击事件失败，已忽略以免阻塞调用方: campaignId={}, trackingLinkId={}, shortCode={}",
+                    "记录点击事件失败，已忽略以免阻塞调用方: campaignId={}, trackingLinkId={}, shortCode={}, channel={}",
                     command.campaignId(),
                     command.trackingLinkId(),
                     command.shortCode(),
+                    command.channel(),
                     exception
             );
         }
