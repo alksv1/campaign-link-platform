@@ -9,6 +9,8 @@ import org.springframework.stereotype.Component;
 import tools.jackson.databind.ObjectMapper;
 
 import java.time.Duration;
+import java.util.Collection;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ThreadLocalRandom;
@@ -18,7 +20,10 @@ public class RedisRouteCache {
 
     public static final String REQUESTS_METRIC = "campaignlink.cache.l2.requests";
     public static final String WRITE_FAILED_METRIC = "campaignlink.cache.l2.write.failed";
+    public static final String EVICT_REQUESTS_METRIC = "campaignlink.cache.l2.evict.requests";
+    public static final String EVICT_FAILED_METRIC = "campaignlink.cache.l2.evict.failed";
     public static final String RESULT_TAG = "result";
+    public static final int EVICT_BATCH_SIZE = 500;
 
     private static final Logger log = LoggerFactory.getLogger(RedisRouteCache.class);
 
@@ -30,6 +35,10 @@ public class RedisRouteCache {
     private final Counter bypassCounter;
     private final Counter errorCounter;
     private final Counter writeFailedCounter;
+    private final Counter evictSuccessCounter;
+    private final Counter evictBypassCounter;
+    private final Counter evictErrorCounter;
+    private final Counter evictFailedCounter;
 
     public RedisRouteCache(
             StringRedisTemplate stringRedisTemplate,
@@ -48,6 +57,12 @@ public class RedisRouteCache {
         this.errorCounter = registerRequestCounter(meterRegistry, "error");
         this.writeFailedCounter = Counter.builder(WRITE_FAILED_METRIC)
                 .description("Number of failed L2 Redis route cache write attempts")
+                .register(meterRegistry);
+        this.evictSuccessCounter = registerEvictCounter(meterRegistry, "success");
+        this.evictBypassCounter = registerEvictCounter(meterRegistry, "bypass");
+        this.evictErrorCounter = registerEvictCounter(meterRegistry, "error");
+        this.evictFailedCounter = Counter.builder(EVICT_FAILED_METRIC)
+                .description("Number of failed L2 Redis route cache eviction attempts")
                 .register(meterRegistry);
     }
 
@@ -114,6 +129,87 @@ public class RedisRouteCache {
         }
     }
 
+    /**
+     * 主动失效单条短码对应的 L2 Redis 路由缓存（Cache-Aside 写后删缓存，而非覆盖更新，避免并发写交错污染缓存）。
+     * 缓存删除异常时仅记录告警与指标，不向外抛异常，避免破坏已经提交的写接口响应。
+     */
+    public void evict(String shortCode) {
+        if (!properties.enabled()) {
+            evictBypassCounter.increment();
+            return;
+        }
+        if (shortCode == null || shortCode.isBlank()) {
+            return;
+        }
+
+        String key = buildKey(shortCode);
+        try {
+            stringRedisTemplate.delete(key);
+            evictSuccessCounter.increment();
+        } catch (RuntimeException exception) {
+            evictErrorCounter.increment();
+            evictFailedCounter.increment();
+            log.warn("删除 L2 Redis 路由缓存失败，已忽略以保障写接口成功响应: shortCode={}, key={}", shortCode, key, exception);
+        }
+    }
+
+    /**
+     * 批量主动失效多个短码对应的 L2 Redis 路由缓存。
+     * 先去重并过滤空值，再按 {@value #EVICT_BATCH_SIZE} 条/批执行 DEL，避免单次大命令阻塞 Redis；
+     * 若单个批次失败，记录告警指标并继续清理后续批次，整体绝不向上抛异常。
+     */
+    public void evictAll(Collection<String> shortCodes) {
+        if (!properties.enabled()) {
+            evictBypassCounter.increment();
+            return;
+        }
+        if (shortCodes == null || shortCodes.isEmpty()) {
+            return;
+        }
+
+        List<String> keys = shortCodes.stream()
+                .filter(code -> code != null && !code.isBlank())
+                .distinct()
+                .map(this::buildKey)
+                .toList();
+        if (keys.isEmpty()) {
+            return;
+        }
+
+        int totalBatches = (keys.size() + EVICT_BATCH_SIZE - 1) / EVICT_BATCH_SIZE;
+        int failedBatches = 0;
+        for (int start = 0; start < keys.size(); start += EVICT_BATCH_SIZE) {
+            int end = Math.min(start + EVICT_BATCH_SIZE, keys.size());
+            List<String> batch = List.copyOf(keys.subList(start, end));
+            try {
+                stringRedisTemplate.delete(batch);
+                evictSuccessCounter.increment();
+            } catch (RuntimeException exception) {
+                failedBatches++;
+                evictErrorCounter.increment();
+                evictFailedCounter.increment();
+                log.warn(
+                        "批量删除 L2 Redis 路由缓存失败，已忽略并继续后续批次: batchSize={}, batchIndex={}/{}, sampleKey={}",
+                        batch.size(),
+                        (start / EVICT_BATCH_SIZE) + 1,
+                        totalBatches,
+                        batch.getFirst(),
+                        exception
+                );
+            }
+        }
+
+        if (failedBatches > 0) {
+            log.warn(
+                    "批量删除 L2 Redis 路由缓存存在失败批次: totalKeys={}, totalBatches={}, failedBatches={}, sampleKey={}",
+                    keys.size(),
+                    totalBatches,
+                    failedBatches,
+                    keys.getFirst()
+            );
+        }
+    }
+
     String buildKey(String shortCode) {
         return properties.keyPrefix() + shortCode;
     }
@@ -130,6 +226,13 @@ public class RedisRouteCache {
     private static Counter registerRequestCounter(MeterRegistry meterRegistry, String result) {
         return Counter.builder(REQUESTS_METRIC)
                 .description("Number of L2 Redis route cache read attempts")
+                .tag(RESULT_TAG, result)
+                .register(meterRegistry);
+    }
+
+    private static Counter registerEvictCounter(MeterRegistry meterRegistry, String result) {
+        return Counter.builder(EVICT_REQUESTS_METRIC)
+                .description("Number of L2 Redis route cache eviction attempts")
                 .tag(RESULT_TAG, result)
                 .register(meterRegistry);
     }

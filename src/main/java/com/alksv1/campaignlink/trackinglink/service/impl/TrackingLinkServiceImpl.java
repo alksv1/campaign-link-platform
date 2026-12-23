@@ -6,11 +6,13 @@ import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkCreateRequest;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkResponse;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkStatusUpdateRequest;
 import com.alksv1.campaignlink.trackinglink.entity.TrackingLink;
+import com.alksv1.campaignlink.trackinglink.event.TrackingLinkStatusUpdatedEvent;
 import com.alksv1.campaignlink.trackinglink.exception.ShortCodeGenerationException;
 import com.alksv1.campaignlink.trackinglink.exception.TrackingLinkNotFoundException;
 import com.alksv1.campaignlink.trackinglink.mapper.TrackingLinkMapper;
 import com.alksv1.campaignlink.trackinglink.service.ShortCodeGenerator;
 import com.alksv1.campaignlink.trackinglink.service.TrackingLinkService;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -30,12 +32,14 @@ public class TrackingLinkServiceImpl implements TrackingLinkService {
     private final CampaignService campaignService;
     private final ShortCodeGenerator shortCodeGenerator;
     private final TransactionTemplate attemptTransactionTemplate;
+    private final ApplicationEventPublisher eventPublisher;
 
     public TrackingLinkServiceImpl(
             TrackingLinkMapper trackingLinkMapper,
             CampaignService campaignService,
             ShortCodeGenerator shortCodeGenerator,
-            PlatformTransactionManager transactionManager
+            PlatformTransactionManager transactionManager,
+            ApplicationEventPublisher eventPublisher
     ) {
         this.trackingLinkMapper = trackingLinkMapper;
         this.campaignService = campaignService;
@@ -43,6 +47,7 @@ public class TrackingLinkServiceImpl implements TrackingLinkService {
         TransactionTemplate template = new TransactionTemplate(transactionManager);
         template.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
         this.attemptTransactionTemplate = template;
+        this.eventPublisher = eventPublisher;
     }
 
     @Override
@@ -111,9 +116,19 @@ public class TrackingLinkServiceImpl implements TrackingLinkService {
     }
 
     @Override
+    @Transactional(readOnly = true)
+    public List<String> listShortCodesByCampaignId(long campaignId) {
+        return trackingLinkMapper.selectShortCodesByCampaignId(campaignId);
+    }
+
+    @Override
     @Transactional
     public TrackingLinkResponse updateStatus(long id, TrackingLinkStatusUpdateRequest request) {
         trackingLinkMapper.updateStatusById(id, request.status());
-        return getById(id);
+        TrackingLinkResponse updated = getById(id);
+        // 仅在数据库更新成功且确认记录存在后发布事件；缓存删除由监听器在 AFTER_COMMIT 阶段执行，
+        // 避免事务未提交前删缓存被并发读请求用旧库数据重新回填。
+        eventPublisher.publishEvent(new TrackingLinkStatusUpdatedEvent(updated.id(), updated.shortCode()));
+        return updated;
     }
 }

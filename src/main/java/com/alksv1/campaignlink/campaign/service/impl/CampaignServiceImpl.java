@@ -4,10 +4,12 @@ import com.alksv1.campaignlink.campaign.dto.CampaignCreateRequest;
 import com.alksv1.campaignlink.campaign.dto.CampaignResponse;
 import com.alksv1.campaignlink.campaign.dto.CampaignUpdateRequest;
 import com.alksv1.campaignlink.campaign.entity.Campaign;
+import com.alksv1.campaignlink.campaign.event.CampaignUpdatedEvent;
 import com.alksv1.campaignlink.campaign.exception.CampaignNotFoundException;
 import com.alksv1.campaignlink.campaign.mapper.CampaignMapper;
 import com.alksv1.campaignlink.campaign.service.CampaignService;
 import com.alksv1.campaignlink.common.dto.PageResponse;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -19,9 +21,11 @@ public class CampaignServiceImpl implements CampaignService {
     public static final int MAX_PAGE_SIZE = 100;
 
     private final CampaignMapper mapper;
+    private final ApplicationEventPublisher eventPublisher;
 
-    public CampaignServiceImpl(CampaignMapper mapper) {
+    public CampaignServiceImpl(CampaignMapper mapper, ApplicationEventPublisher eventPublisher) {
         this.mapper = mapper;
+        this.eventPublisher = eventPublisher;
     }
 
     @Override
@@ -75,6 +79,9 @@ public class CampaignServiceImpl implements CampaignService {
         campaign.setStartAt(request.startAt());
         campaign.setEndAt(request.endAt());
         mapper.updateById(campaign);
-        return getById(id);
+        CampaignResponse updated = getById(id);
+        // 通过领域事件解耦缓存失效，并交由 AFTER_COMMIT 监听器在数据库事务提交后批量删除该活动名下的路由缓存。
+        eventPublisher.publishEvent(new CampaignUpdatedEvent(updated.id()));
+        return updated;
     }
 }

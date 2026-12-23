@@ -171,6 +171,24 @@ class TrackingLinkMapperTest {
         assertThat(trackingLinkMapper.updateStatusById(999_999L, "PAUSED")).isEqualTo(0);
     }
 
+    @Test
+    void selectsShortCodesByCampaignIdOnlyForTargetCampaign() {
+        long campaignA = createCampaign("批量失效活动A");
+        long campaignB = createCampaign("批量失效活动B");
+        long emptyCampaign = createCampaign("无短链活动");
+
+        insertLink(campaignA, "wechat", "InvA0001");
+        insertLink(campaignA, "douyin", "InvA0002");
+        insertLink(campaignB, "weibo", "InvB0001");
+
+        assertThat(trackingLinkMapper.selectShortCodesByCampaignId(campaignA))
+                .containsExactlyInAnyOrder("InvA0001", "InvA0002");
+        assertThat(trackingLinkMapper.selectShortCodesByCampaignId(campaignB))
+                .containsExactly("InvB0001");
+        assertThat(trackingLinkMapper.selectShortCodesByCampaignId(emptyCampaign)).isEmpty();
+        assertThat(trackingLinkMapper.selectShortCodesByCampaignId(999_999L)).isEmpty();
+    }
+
     private long createCampaign(String name) {
         Campaign campaign = new Campaign();
         campaign.setName(name);
