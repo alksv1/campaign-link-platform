@@ -189,7 +189,8 @@ jobs:
 
           LIST_BODY=$(curl -fsS "${BASE_URL}/api/campaigns")
           echo "GET /api/campaigns response: ${LIST_BODY}"
-          printf '%s' "${LIST_BODY}" | jq -e --argjson id "${CREATED_ID}" 'any(.[]; .id == $id and .name == "CI Smoke Campaign" and .status == "ACTIVE")' > /dev/null
+          printf '%s' "${LIST_BODY}" | jq -e --argjson id "${CREATED_ID}" \
+            '.page == 1 and .size == 20 and .total >= 1 and .totalPages >= 1 and any(.items[]; .id == $id and .name == "CI Smoke Campaign" and .status == "ACTIVE")' > /dev/null
 
           TARGET_URL="https://example.com/ci-smoke-landing?utm_source=douyin"
           LINK_BODY=$(curl -fsS -X POST "${BASE_URL}/api/campaigns/${CREATED_ID}/tracking-links" \

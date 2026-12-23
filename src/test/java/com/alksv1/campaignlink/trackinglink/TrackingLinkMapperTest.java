@@ -77,10 +77,40 @@ class TrackingLinkMapperTest {
         assertThat(trackingLinkMapper.selectById(-1L)).isNull();
         assertThat(trackingLinkMapper.selectByShortCode("Missing1")).isNull();
 
-        List<TrackingLink> byCampaign = trackingLinkMapper.selectByCampaignId(campaignId);
+        List<TrackingLink> byCampaign = trackingLinkMapper.selectPageByCampaignId(campaignId, 20, 0);
         assertThat(byCampaign)
                 .extracting(TrackingLink::getId)
                 .containsExactly(draftLink.getId(), activeLink.getId());
+        assertThat(trackingLinkMapper.countByCampaignId(campaignId)).isEqualTo(2L);
+    }
+
+    @Test
+    void paginatesAndCountsTrackingLinksByCampaignIdOrderedByIdDesc() {
+        long campaignA = createCampaign("分页活动A");
+        long campaignB = createCampaign("分页活动B");
+
+        long a1 = insertLink(campaignA, "wechat", "PageA001");
+        long a2 = insertLink(campaignA, "douyin", "PageA002");
+        insertLink(campaignB, "weibo", "PageB001");
+        long a3 = insertLink(campaignA, "wechat", "PageA003");
+        long a4 = insertLink(campaignA, "xiaohongshu", "PageA004");
+        insertLink(campaignB, "weibo", "PageB002");
+        long a5 = insertLink(campaignA, "wechat", "PageA005");
+
+        assertThat(trackingLinkMapper.countByCampaignId(campaignA)).isEqualTo(5L);
+        assertThat(trackingLinkMapper.countByCampaignId(campaignB)).isEqualTo(2L);
+        assertThat(trackingLinkMapper.countByCampaignId(999_999L)).isEqualTo(0L);
+
+        assertThat(trackingLinkMapper.selectPageByCampaignId(campaignA, 2, 0))
+                .extracting(TrackingLink::getId)
+                .containsExactly(a5, a4);
+        assertThat(trackingLinkMapper.selectPageByCampaignId(campaignA, 2, 2))
+                .extracting(TrackingLink::getId)
+                .containsExactly(a3, a2);
+        assertThat(trackingLinkMapper.selectPageByCampaignId(campaignA, 2, 4))
+                .extracting(TrackingLink::getId)
+                .containsExactly(a1);
+        assertThat(trackingLinkMapper.selectPageByCampaignId(campaignA, 2, 6)).isEmpty();
     }
 
     @Test
@@ -146,5 +176,15 @@ class TrackingLinkMapperTest {
         campaign.setName(name);
         campaignMapper.insert(campaign);
         return campaign.getId();
+    }
+
+    private long insertLink(long campaignId, String channel, String shortCode) {
+        TrackingLink link = new TrackingLink();
+        link.setCampaignId(campaignId);
+        link.setChannel(channel);
+        link.setShortCode(shortCode);
+        link.setTargetUrl("https://example.com/" + shortCode);
+        trackingLinkMapper.insert(link);
+        return link.getId();
     }
 }

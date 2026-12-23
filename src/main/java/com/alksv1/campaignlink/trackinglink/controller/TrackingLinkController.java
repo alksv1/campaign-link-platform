@@ -1,10 +1,12 @@
 package com.alksv1.campaignlink.trackinglink.controller;
 
+import com.alksv1.campaignlink.common.dto.PageResponse;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkCreateRequest;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkResponse;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkStatusUpdateRequest;
 import com.alksv1.campaignlink.trackinglink.service.TrackingLinkService;
 import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.headers.Header;
 import io.swagger.v3.oas.annotations.media.Content;
 import io.swagger.v3.oas.annotations.media.Schema;
@@ -12,6 +14,8 @@ import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.responses.ApiResponses;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Positive;
 import jakarta.validation.constraints.Size;
@@ -24,10 +28,10 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.net.URI;
-import java.util.List;
 
 @Tag(name = "Tracking Links", description = "渠道短链管理：为活动生成 8 位区分大小写短码、查询短链及切换短链状态")
 @RestController
@@ -76,12 +80,15 @@ public class TrackingLinkController {
         return ResponseEntity.created(URI.create("/api/tracking-links/" + created.id())).body(created);
     }
 
-    @Operation(summary = "按活动查询短链列表", description = "查询指定活动下的全部渠道短链。")
+    @Operation(
+            summary = "按活动分页查询短链列表",
+            description = "分页查询指定活动下的渠道短链列表，按 ID 降序排列；每页最多返回 100 条。"
+    )
     @ApiResponses({
             @ApiResponse(responseCode = "200", description = "查询成功"),
             @ApiResponse(
                     responseCode = "400",
-                    description = "活动 ID 非法（须为正整数）",
+                    description = "活动 ID 或分页参数校验失败",
                     content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class))
             ),
             @ApiResponse(
@@ -91,8 +98,15 @@ public class TrackingLinkController {
             )
     })
     @GetMapping("/campaigns/{campaignId}/tracking-links")
-    public List<TrackingLinkResponse> listByCampaignId(@PathVariable @Positive long campaignId) {
-        return service.listByCampaignId(campaignId);
+    public PageResponse<TrackingLinkResponse> listByCampaignId(
+            @Parameter(description = "活动 ID", example = "1")
+            @PathVariable @Positive long campaignId,
+            @Parameter(description = "页码（从 1 开始）", example = "1")
+            @RequestParam(defaultValue = "1") @Min(1) int page,
+            @Parameter(description = "每页条数（范围 1-100）", example = "20")
+            @RequestParam(defaultValue = "20") @Min(1) @Max(100) int size
+    ) {
+        return service.listByCampaignId(campaignId, page, size);
     }
 
     @Operation(summary = "按 ID 查询短链详情", description = "根据短链主键 ID 查询渠道短链详情。")
