@@ -1,5 +1,6 @@
 package com.alksv1.campaignlink.redirect.config;
 
+import com.alksv1.campaignlink.redirect.cache.DistributedLockProperties;
 import com.alksv1.campaignlink.redirect.cache.L1RouteCacheProperties;
 import com.alksv1.campaignlink.redirect.cache.L2RouteCacheProperties;
 import com.alksv1.campaignlink.redirect.cache.SingleflightProperties;
@@ -14,7 +15,8 @@ import java.time.Clock;
 @EnableConfigurationProperties({
         L1RouteCacheProperties.class,
         L2RouteCacheProperties.class,
-        SingleflightProperties.class
+        SingleflightProperties.class,
+        DistributedLockProperties.class
 })
 public class RedirectConfig {
 

@@ -4,6 +4,7 @@ import com.alksv1.campaignlink.campaign.dto.CampaignResponse;
 import com.alksv1.campaignlink.campaign.service.CampaignService;
 import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
+import com.alksv1.campaignlink.redirect.cache.RouteDistributedLock;
 import com.alksv1.campaignlink.redirect.cache.RouteSingleflight;
 import com.alksv1.campaignlink.redirect.cache.RouteSnapshot;
 import com.alksv1.campaignlink.redirect.dto.RedirectTarget;
@@ -12,11 +13,13 @@ import com.alksv1.campaignlink.redirect.service.RedirectService;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkResponse;
 import com.alksv1.campaignlink.trackinglink.exception.TrackingLinkNotFoundException;
 import com.alksv1.campaignlink.trackinglink.service.TrackingLinkService;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.time.Clock;
 import java.time.LocalDateTime;
 import java.util.Objects;
+import java.util.Optional;
 
 @Service
 public class RedirectServiceImpl implements RedirectService {
@@ -28,7 +31,31 @@ public class RedirectServiceImpl implements RedirectService {
     private final LocalRouteCache localRouteCache;
     private final RedisRouteCache redisRouteCache;
     private final RouteSingleflight routeSingleflight;
+    private final RouteDistributedLock routeDistributedLock;
     private final Clock clock;
+    private final BackoffSleeper backoffSleeper;
+
+    @Autowired
+    public RedirectServiceImpl(
+            TrackingLinkService trackingLinkService,
+            CampaignService campaignService,
+            LocalRouteCache localRouteCache,
+            RedisRouteCache redisRouteCache,
+            RouteSingleflight routeSingleflight,
+            RouteDistributedLock routeDistributedLock,
+            Clock clock
+    ) {
+        this(
+                trackingLinkService,
+                campaignService,
+                localRouteCache,
+                redisRouteCache,
+                routeSingleflight,
+                routeDistributedLock,
+                clock,
+                Thread::sleep
+        );
+    }
 
     public RedirectServiceImpl(
             TrackingLinkService trackingLinkService,
@@ -36,22 +63,28 @@ public class RedirectServiceImpl implements RedirectService {
             LocalRouteCache localRouteCache,
             RedisRouteCache redisRouteCache,
             RouteSingleflight routeSingleflight,
-            Clock clock
+            RouteDistributedLock routeDistributedLock,
+            Clock clock,
+            BackoffSleeper backoffSleeper
     ) {
         this.trackingLinkService = trackingLinkService;
         this.campaignService = campaignService;
         this.localRouteCache = Objects.requireNonNull(localRouteCache, "localRouteCache must not be null");
         this.redisRouteCache = Objects.requireNonNull(redisRouteCache, "redisRouteCache must not be null");
         this.routeSingleflight = Objects.requireNonNull(routeSingleflight, "routeSingleflight must not be null");
+        this.routeDistributedLock = Objects.requireNonNull(routeDistributedLock, "routeDistributedLock must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
+        this.backoffSleeper = Objects.requireNonNull(backoffSleeper, "backoffSleeper must not be null");
     }
 
     /**
-     * 按 L1 Caffeine -> 单机 Singleflight 合并 -> L2 Redis -> MySQL 链路解析路由快照，并逐级回填缓存：
+     * 按 L1 Caffeine -> 单机 Singleflight 合并 -> L2 Redis -> 跨实例 Redis 分布式锁（含 Double-Check）-> MySQL
+     * 链路解析路由快照，并逐级回填缓存：
      * 1. L1 命中：零锁、0 次查 Redis、0 次查 MySQL，直接校验状态与时间窗后返回；
-     * 2. L1 未命中：按 {@code shortCode} 进入单机 Singleflight 合并同机并发回源，仅由领跑线程执行 L2/DB 回源；
-     * 3. 领跑线程回源（L2 命中回填 L1，L2 未命中查 MySQL 并依次回填 L2 与 L1，404 不回填任何缓存），
-     *    全部线程共享同一快照后独立校验状态与时间窗返回。
+     * 2. L1 未命中：按 {@code shortCode} 进入单机 Singleflight 合并同机并发回源，仅由领跑线程执行后续链路；
+     * 3. 领跑线程先查 L2 Redis，命中则直接回填 L1 返回（完全不触碰分布式锁）；
+     * 4. L2 未命中时争抢跨实例分布式锁：持锁后 Double-Check L2 再回源 MySQL 并在 {@code finally} 原子释放锁，
+     *    竞争失败则有界短暂退避 + 重查 L2 + 重试抢锁，Redis 故障或重试耗尽时 fail-open 回源保障 302 可用性。
      */
     @Override
     public RedirectTarget resolve(String shortCode) {
@@ -62,15 +95,88 @@ public class RedirectServiceImpl implements RedirectService {
     }
 
     private RouteSnapshot loadFromL2OrDatabase(String shortCode) {
-        // 在 L1 MISS 后、访问 L2 Redis 与 MySQL 之前采样当前失效代次，
+        // 在 L1 MISS 后、访问 L2 Redis 之前采样当前失效代次，
         // 避免并发读在写失效（evict / evictAll）之后把旧快照重新回填进本机 L1。
         long generation = localRouteCache.currentInvalidationGeneration();
-        return redisRouteCache.get(shortCode)
-                .map(snapshot -> {
-                    localRouteCache.putIfUnchanged(snapshot, generation);
-                    return snapshot;
-                })
-                .orElseGet(() -> loadFromDatabaseAndPopulateCaches(shortCode, generation));
+        Optional<RouteSnapshot> cached = redisRouteCache.get(shortCode);
+        if (cached.isPresent()) {
+            localRouteCache.putIfUnchanged(cached.get(), generation);
+            return cached.get();
+        }
+
+        // L2 MISS：尝试获取跨实例原生 Redis 分布式锁，防止多实例并发回源击穿 MySQL
+        RouteDistributedLock.LockAttempt initialAttempt = routeDistributedLock.tryAcquire(shortCode);
+        return switch (initialAttempt.status()) {
+            case ACQUIRED -> loadUnderDistributedLock(shortCode, initialAttempt.token());
+            // 开关旁路或 Redis 故障时直接回源：Redis 已异常时继续退避空等只会白白拉高延迟，无法指望其他节点回填 L2
+            case BYPASSED, ERROR -> loadFromDatabaseAndPopulateCaches(shortCode, generation);
+            case CONTENDED -> waitAndRetryUnderContention(shortCode);
+        };
+    }
+
+    /**
+     * 持锁回源路径：进锁后必须先 Double-Check L2 Redis，避免前一位持锁实例刚刚回填后本实例重复查库；
+     * 无论正常返回还是 404/异常退出，都在 {@code finally} 中通过 Lua 脚本原子校验 token 释放锁。
+     */
+    private RouteSnapshot loadUnderDistributedLock(String shortCode, String token) {
+        try {
+            long lockedGeneration = localRouteCache.currentInvalidationGeneration();
+            Optional<RouteSnapshot> doubleChecked = redisRouteCache.get(shortCode);
+            if (doubleChecked.isPresent()) {
+                localRouteCache.putIfUnchanged(doubleChecked.get(), lockedGeneration);
+                return doubleChecked.get();
+            }
+            return loadFromDatabaseAndPopulateCaches(shortCode, lockedGeneration);
+        } finally {
+            routeDistributedLock.release(shortCode, token);
+        }
+    }
+
+    /**
+     * 锁竞争（{@link RouteDistributedLock.Status#CONTENDED}）时的有界退避与重试路径：
+     * 每轮短暂退避后先 Double-Check L2 Redis（大概率已被持锁节点回填，可直接 0 查库返回），
+     * 仍未命中再尝试抢锁；遇线程中断、Redis 异常或重试耗尽时均立即 fail-open 回源，绝不死等。
+     */
+    private RouteSnapshot waitAndRetryUnderContention(String shortCode) {
+        int maxAttempts = routeDistributedLock.retryMaxAttempts();
+        long waitMs = routeDistributedLock.retryWaitMs();
+
+        for (int attempt = 0; attempt < maxAttempts; attempt++) {
+            try {
+                backoffSleeper.sleep(waitMs);
+            } catch (InterruptedException interruptedException) {
+                // 恢复中断标记并立刻退出退避直接回源，避免吞掉中断信号
+                Thread.currentThread().interrupt();
+                long interruptedGeneration = localRouteCache.currentInvalidationGeneration();
+                return loadFromDatabaseAndPopulateCaches(shortCode, interruptedGeneration);
+            }
+
+            long retryGeneration = localRouteCache.currentInvalidationGeneration();
+            Optional<RouteSnapshot> doubleChecked = redisRouteCache.get(shortCode);
+            if (doubleChecked.isPresent()) {
+                localRouteCache.putIfUnchanged(doubleChecked.get(), retryGeneration);
+                return doubleChecked.get();
+            }
+
+            RouteDistributedLock.LockAttempt retryAttempt = routeDistributedLock.tryAcquire(shortCode);
+            switch (retryAttempt.status()) {
+                case ACQUIRED -> {
+                    return loadUnderDistributedLock(shortCode, retryAttempt.token());
+                }
+                case BYPASSED, ERROR -> {
+                    // Redis 在退避期间故障或锁已关闭，立即降级回源而非继续空等剩余重试次数
+                    return loadFromDatabaseAndPopulateCaches(shortCode, retryGeneration);
+                }
+                case CONTENDED -> {
+                    // 仍由其他实例持锁，继续下一轮有界退避
+                }
+            }
+        }
+
+        // 所有重试耗尽仍未命中 L2 也未抢到锁，记录 fallback 指标并兜底查库，保障 302 可用性
+        routeDistributedLock.recordFallback();
+        long fallbackGeneration = localRouteCache.currentInvalidationGeneration();
+        return loadFromDatabaseAndPopulateCaches(shortCode, fallbackGeneration);
     }
 
     private RouteSnapshot loadFromDatabaseAndPopulateCaches(String shortCode, long generation) {
@@ -105,5 +211,13 @@ public class RedirectServiceImpl implements RedirectService {
         }
 
         return snapshot.toRedirectTarget();
+    }
+
+    /**
+     * 分布式锁竞争退避等待策略（默认 {@link Thread#sleep(long)}，单测可注入零阻塞实现）。
+     */
+    @FunctionalInterface
+    public interface BackoffSleeper {
+        void sleep(long millis) throws InterruptedException;
     }
 }
