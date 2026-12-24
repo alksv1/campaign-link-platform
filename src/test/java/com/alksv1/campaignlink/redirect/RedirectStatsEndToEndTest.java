@@ -35,7 +35,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "spring.datasource.driver-class-name=org.h2.Driver",
         "spring.datasource.username=sa",
         "spring.datasource.password=",
-        "campaign-link.cache.l2.enabled=false"
+        "campaign-link.cache.l2.enabled=false",
+        "campaign-link.cache.lock.enabled=false"
 })
 @AutoConfigureMockMvc
 class RedirectStatsEndToEndTest {
