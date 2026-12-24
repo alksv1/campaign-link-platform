@@ -4,6 +4,7 @@ import com.alksv1.campaignlink.campaign.dto.CampaignUpdateRequest;
 import com.alksv1.campaignlink.campaign.entity.Campaign;
 import com.alksv1.campaignlink.campaign.mapper.CampaignMapper;
 import com.alksv1.campaignlink.campaign.service.CampaignService;
+import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkResponse;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkStatusUpdateRequest;
@@ -13,6 +14,7 @@ import com.alksv1.campaignlink.trackinglink.service.TrackingLinkService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -26,6 +28,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyCollection;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -59,6 +62,9 @@ class RouteCacheInvalidationTransactionTest {
     @MockitoBean
     private RedisRouteCache redisRouteCache;
 
+    @MockitoBean
+    private LocalRouteCache localRouteCache;
+
     @AfterEach
     void tearDown() {
         jdbcTemplate.update("DELETE FROM tracking_link");
@@ -66,23 +72,25 @@ class RouteCacheInvalidationTransactionTest {
     }
 
     @Test
-    void evictsSingleShortCodeOnlyAfterTrackingLinkStatusTransactionCommits() {
+    void evictsL2ThenL1OnlyAfterTrackingLinkStatusTransactionCommits() {
         long campaignId = insertCampaign("短链提交失效活动", "ACTIVE");
         long linkId = insertTrackingLink(campaignId, "wechat", "TxLink01", "ACTIVE");
 
         TransactionTemplate txTemplate = new TransactionTemplate(transactionManager);
         txTemplate.executeWithoutResult(status -> {
             trackingLinkService.updateStatus(linkId, new TrackingLinkStatusUpdateRequest("DISABLED"));
-            // 事务尚未提交前，绝不能提前删除缓存，避免并发读回源旧值造成脏回填
-            verifyNoInteractions(redisRouteCache);
+            // 事务尚未提交前，绝不能提前删除 L2/L1 缓存，避免并发读回源旧值造成脏回填
+            verifyNoInteractions(redisRouteCache, localRouteCache);
         });
 
-        verify(redisRouteCache).evict("TxLink01");
+        InOrder order = inOrder(redisRouteCache, localRouteCache);
+        order.verify(redisRouteCache).evict("TxLink01");
+        order.verify(localRouteCache).evict("TxLink01");
         assertThat(trackingLinkService.getById(linkId).status()).isEqualTo("DISABLED");
     }
 
     @Test
-    void doesNotEvictCacheWhenTrackingLinkStatusTransactionRollsBack() {
+    void doesNotEvictL2OrL1CacheWhenTrackingLinkStatusTransactionRollsBack() {
         long campaignId = insertCampaign("短链回滚不失效活动", "ACTIVE");
         long linkId = insertTrackingLink(campaignId, "douyin", "RbLink01", "ACTIVE");
 
@@ -92,13 +100,13 @@ class RouteCacheInvalidationTransactionTest {
             throw new IllegalStateException("simulate rollback after status update");
         })).isInstanceOf(IllegalStateException.class);
 
-        verifyNoInteractions(redisRouteCache);
+        verifyNoInteractions(redisRouteCache, localRouteCache);
         assertThat(trackingLinkService.getById(linkId).status()).isEqualTo("ACTIVE");
     }
 
     @Test
     @SuppressWarnings("unchecked")
-    void evictsAllCampaignShortCodesOnlyAfterCampaignUpdateTransactionCommits() {
+    void evictsAllCampaignShortCodesFromL2ThenL1OnlyAfterCampaignUpdateTransactionCommits() {
         long targetCampaignId = insertCampaign("活动提交批量失效", "ACTIVE");
         insertTrackingLink(targetCampaignId, "wechat", "TxCamp01", "ACTIVE");
         insertTrackingLink(targetCampaignId, "douyin", "TxCamp02", "ACTIVE");
@@ -110,21 +118,29 @@ class RouteCacheInvalidationTransactionTest {
         txTemplate.executeWithoutResult(status -> {
             campaignService.update(targetCampaignId, new CampaignUpdateRequest("活动提交批量失效", "PAUSED", null, null));
             // 事务未提交前不应触发批量删缓存
-            verifyNoInteractions(redisRouteCache);
+            verifyNoInteractions(redisRouteCache, localRouteCache);
         });
 
         // 连续第二次提交更新，同时验证 AFTER_COMMIT 内查询短码后不会残留 MyBatis 事务资源
         campaignService.update(targetCampaignId, new CampaignUpdateRequest("活动再次更新", "ACTIVE", null, null));
 
-        ArgumentCaptor<Collection<String>> captor = ArgumentCaptor.forClass(Collection.class);
-        verify(redisRouteCache, times(2)).evictAll(captor.capture());
-        assertThat(captor.getAllValues().get(0)).containsExactlyInAnyOrder("TxCamp01", "TxCamp02");
-        assertThat(captor.getAllValues().get(1)).containsExactlyInAnyOrder("TxCamp01", "TxCamp02");
+        ArgumentCaptor<Collection<String>> l2Captor = ArgumentCaptor.forClass(Collection.class);
+        ArgumentCaptor<Collection<String>> l1Captor = ArgumentCaptor.forClass(Collection.class);
+        InOrder order = inOrder(redisRouteCache, localRouteCache);
+        order.verify(redisRouteCache).evictAll(l2Captor.capture());
+        order.verify(localRouteCache).evictAll(l1Captor.capture());
+        order.verify(redisRouteCache).evictAll(l2Captor.capture());
+        order.verify(localRouteCache).evictAll(l1Captor.capture());
+
+        assertThat(l2Captor.getAllValues().get(0)).containsExactlyInAnyOrder("TxCamp01", "TxCamp02");
+        assertThat(l1Captor.getAllValues().get(0)).containsExactlyInAnyOrder("TxCamp01", "TxCamp02");
+        assertThat(l2Captor.getAllValues().get(1)).containsExactlyInAnyOrder("TxCamp01", "TxCamp02");
+        assertThat(l1Captor.getAllValues().get(1)).containsExactlyInAnyOrder("TxCamp01", "TxCamp02");
         assertThat(campaignService.getById(targetCampaignId).status()).isEqualTo("ACTIVE");
     }
 
     @Test
-    void doesNotEvictCacheWhenCampaignUpdateTransactionRollsBack() {
+    void doesNotEvictL2OrL1CacheWhenCampaignUpdateTransactionRollsBack() {
         long campaignId = insertCampaign("活动回滚不失效", "ACTIVE");
         insertTrackingLink(campaignId, "wechat", "RbCamp01", "ACTIVE");
 
@@ -134,7 +150,7 @@ class RouteCacheInvalidationTransactionTest {
             throw new IllegalStateException("simulate rollback after campaign update");
         })).isInstanceOf(IllegalStateException.class);
 
-        verifyNoInteractions(redisRouteCache);
+        verifyNoInteractions(redisRouteCache, localRouteCache);
         assertThat(campaignService.getById(campaignId).status()).isEqualTo("ACTIVE");
     }
 
@@ -144,12 +160,12 @@ class RouteCacheInvalidationTransactionTest {
 
         campaignService.update(emptyCampaignId, new CampaignUpdateRequest("无短链活动更新", "ACTIVE", null, null));
 
-        verifyNoInteractions(redisRouteCache);
+        verifyNoInteractions(redisRouteCache, localRouteCache);
         assertThat(campaignService.getById(emptyCampaignId).status()).isEqualTo("ACTIVE");
     }
 
     @Test
-    void doesNotFailCommittedWriteWhenCacheEvictionThrows() {
+    void stillEvictsL1AndDoesNotFailCommittedWriteWhenL2EvictionThrows() {
         long campaignId = insertCampaign("缓存失效异常兜底活动", "ACTIVE");
         long linkId = insertTrackingLink(campaignId, "wechat", "FailEv01", "ACTIVE");
         doThrow(new RuntimeException("simulated redis outage")).when(redisRouteCache).evict("FailEv01");
@@ -162,7 +178,9 @@ class RouteCacheInvalidationTransactionTest {
         assertThat(updated.status()).isEqualTo("DISABLED");
         assertThat(trackingLinkService.getById(linkId).status()).isEqualTo("DISABLED");
         verify(redisRouteCache).evict("FailEv01");
+        verify(localRouteCache).evict("FailEv01");
         verify(redisRouteCache, times(0)).evictAll(anyCollection());
+        verify(localRouteCache, times(0)).evictAll(anyCollection());
     }
 
     private long insertCampaign(String name, String status) {

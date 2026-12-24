@@ -60,6 +60,10 @@ server:
 
 campaign-link:
   cache:
+    l1:
+      enabled: ${CACHE_L1_ENABLED:true}
+      max-size: ${CACHE_L1_MAX_SIZE:10000}
+      ttl-seconds: ${CACHE_L1_TTL_SECONDS:30}
     l2:
       enabled: ${CACHE_L2_ENABLED:true}
       key-prefix: "cl:route:"

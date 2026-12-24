@@ -5,7 +5,9 @@ import com.alksv1.campaignlink.campaign.exception.CampaignNotFoundException;
 import com.alksv1.campaignlink.campaign.mapper.CampaignMapper;
 import com.alksv1.campaignlink.campaign.service.CampaignService;
 import com.alksv1.campaignlink.campaign.service.impl.CampaignServiceImpl;
+import com.alksv1.campaignlink.redirect.cache.L1RouteCacheProperties;
 import com.alksv1.campaignlink.redirect.cache.L2RouteCacheProperties;
+import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RouteSnapshot;
 import com.alksv1.campaignlink.redirect.dto.RedirectTarget;
@@ -25,6 +27,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.context.ApplicationEventPublisher;
@@ -37,13 +40,24 @@ import tools.jackson.databind.json.JsonMapper;
 import java.time.Clock;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -68,6 +82,9 @@ class RedirectServiceCacheTest {
     private PlatformTransactionManager transactionManager;
 
     @Mock
+    private LocalRouteCache localRouteCache;
+
+    @Mock
     private RedisRouteCache redisRouteCache;
 
     @Mock
@@ -83,11 +100,128 @@ class RedirectServiceCacheTest {
         trackingLinkService = new TrackingLinkServiceImpl(
                 trackingLinkMapper, campaignService, shortCodeGenerator, transactionManager, eventPublisher
         );
-        redirectService = new RedirectServiceImpl(trackingLinkService, campaignService, redisRouteCache, FIXED_CLOCK);
+        redirectService = new RedirectServiceImpl(
+                trackingLinkService, campaignService, localRouteCache, redisRouteCache, FIXED_CLOCK
+        );
     }
 
     @Test
-    void servesActiveRedirectFromL2CacheWithZeroDatabaseReads() {
+    void servesActiveRedirectFromL1CacheWithZeroRedisAndZeroServiceCalls() {
+        TrackingLinkService mockedTrackingLinkService = mock(TrackingLinkService.class);
+        CampaignService mockedCampaignService = mock(CampaignService.class);
+        RedirectService service = new RedirectServiceImpl(
+                mockedTrackingLinkService, mockedCampaignService, localRouteCache, redisRouteCache, FIXED_CLOCK
+        );
+
+        RouteSnapshot cached = new RouteSnapshot(
+                10L,
+                20L,
+                "L1Hit001",
+                "douyin",
+                "https://example.com/l1-cached-target",
+                "ACTIVE",
+                "ACTIVE",
+                FIXED_NOW.minusHours(1),
+                FIXED_NOW.plusHours(1)
+        );
+        when(localRouteCache.get("L1Hit001")).thenReturn(Optional.of(cached));
+
+        RedirectTarget target = service.resolve("L1Hit001");
+
+        assertThat(target).isEqualTo(new RedirectTarget(
+                10L, 20L, "L1Hit001", "douyin", "https://example.com/l1-cached-target"
+        ));
+        verifyNoInteractions(redisRouteCache, mockedTrackingLinkService, mockedCampaignService);
+        verify(localRouteCache, never()).putIfUnchanged(any(), anyLong());
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "DRAFT, TRACKING_LINK_NOT_ACTIVE",
+            "PAUSED, TRACKING_LINK_PAUSED",
+            "DISABLED, TRACKING_LINK_DISABLED"
+    })
+    void validatesLinkStatusInMemoryOnL1HitWithoutTouchingRedisOrServices(String linkStatus, String expectedCode) {
+        TrackingLinkService mockedTrackingLinkService = mock(TrackingLinkService.class);
+        CampaignService mockedCampaignService = mock(CampaignService.class);
+        RedirectService service = new RedirectServiceImpl(
+                mockedTrackingLinkService, mockedCampaignService, localRouteCache, redisRouteCache, FIXED_CLOCK
+        );
+        RouteSnapshot cached = new RouteSnapshot(
+                10L, 20L, "L1Link01", "wechat", "https://example.com/blocked",
+                linkStatus, "ACTIVE", null, null
+        );
+        when(localRouteCache.get("L1Link01")).thenReturn(Optional.of(cached));
+
+        assertThatThrownBy(() -> service.resolve("L1Link01"))
+                .isInstanceOf(RedirectUnavailableException.class)
+                .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo(expectedCode));
+
+        verifyNoInteractions(redisRouteCache, mockedTrackingLinkService, mockedCampaignService);
+        verify(localRouteCache, never()).putIfUnchanged(any(), anyLong());
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "DRAFT, CAMPAIGN_NOT_ACTIVE",
+            "PAUSED, CAMPAIGN_PAUSED",
+            "ENDED, CAMPAIGN_ENDED",
+            "BANNED, CAMPAIGN_BANNED"
+    })
+    void validatesCampaignStatusInMemoryOnL1HitWithoutTouchingRedisOrServices(String campaignStatus, String expectedCode) {
+        TrackingLinkService mockedTrackingLinkService = mock(TrackingLinkService.class);
+        CampaignService mockedCampaignService = mock(CampaignService.class);
+        RedirectService service = new RedirectServiceImpl(
+                mockedTrackingLinkService, mockedCampaignService, localRouteCache, redisRouteCache, FIXED_CLOCK
+        );
+        RouteSnapshot cached = new RouteSnapshot(
+                10L, 20L, "L1Camp01", "wechat", "https://example.com/blocked",
+                "ACTIVE", campaignStatus, null, null
+        );
+        when(localRouteCache.get("L1Camp01")).thenReturn(Optional.of(cached));
+
+        assertThatThrownBy(() -> service.resolve("L1Camp01"))
+                .isInstanceOf(RedirectUnavailableException.class)
+                .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo(expectedCode));
+
+        verifyNoInteractions(redisRouteCache, mockedTrackingLinkService, mockedCampaignService);
+        verify(localRouteCache, never()).putIfUnchanged(any(), anyLong());
+    }
+
+    @Test
+    void validatesCampaignTimeWindowInMemoryOnL1HitWithoutTouchingRedisOrServices() {
+        TrackingLinkService mockedTrackingLinkService = mock(TrackingLinkService.class);
+        CampaignService mockedCampaignService = mock(CampaignService.class);
+        RedirectService service = new RedirectServiceImpl(
+                mockedTrackingLinkService, mockedCampaignService, localRouteCache, redisRouteCache, FIXED_CLOCK
+        );
+
+        RouteSnapshot notStarted = new RouteSnapshot(
+                10L, 20L, "L1Fut001", "wechat", "https://example.com/future",
+                "ACTIVE", "ACTIVE", FIXED_NOW.plusSeconds(1), FIXED_NOW.plusDays(1)
+        );
+        when(localRouteCache.get("L1Fut001")).thenReturn(Optional.of(notStarted));
+
+        assertThatThrownBy(() -> service.resolve("L1Fut001"))
+                .isInstanceOf(RedirectUnavailableException.class)
+                .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo("CAMPAIGN_NOT_STARTED"));
+
+        RouteSnapshot expired = new RouteSnapshot(
+                10L, 21L, "L1Exp001", "wechat", "https://example.com/expired",
+                "ACTIVE", "ACTIVE", FIXED_NOW.minusDays(1), FIXED_NOW.minusSeconds(1)
+        );
+        when(localRouteCache.get("L1Exp001")).thenReturn(Optional.of(expired));
+
+        assertThatThrownBy(() -> service.resolve("L1Exp001"))
+                .isInstanceOf(RedirectUnavailableException.class)
+                .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo("CAMPAIGN_EXPIRED"));
+
+        verifyNoInteractions(redisRouteCache, mockedTrackingLinkService, mockedCampaignService);
+        verify(localRouteCache, never()).putIfUnchanged(any(), anyLong());
+    }
+
+    @Test
+    void servesActiveRedirectFromL2CacheWithZeroDatabaseReadsAndBackfillsL1Conditionally() {
         RouteSnapshot cached = new RouteSnapshot(
                 10L,
                 20L,
@@ -99,6 +233,8 @@ class RedirectServiceCacheTest {
                 FIXED_NOW.minusHours(1),
                 FIXED_NOW.plusHours(1)
         );
+        when(localRouteCache.get("Hit00001")).thenReturn(Optional.empty());
+        when(localRouteCache.currentInvalidationGeneration()).thenReturn(7L);
         when(redisRouteCache.get("Hit00001")).thenReturn(Optional.of(cached));
 
         RedirectTarget target = redirectService.resolve("Hit00001");
@@ -107,6 +243,11 @@ class RedirectServiceCacheTest {
                 10L, 20L, "Hit00001", "douyin", "https://example.com/cached-target"
         ));
         verifyNoInteractions(trackingLinkMapper, campaignMapper);
+        InOrder order = inOrder(localRouteCache, redisRouteCache);
+        order.verify(localRouteCache).get("Hit00001");
+        order.verify(localRouteCache).currentInvalidationGeneration();
+        order.verify(redisRouteCache).get("Hit00001");
+        order.verify(localRouteCache).putIfUnchanged(cached, 7L);
         verify(redisRouteCache, never()).put(any());
     }
 
@@ -116,11 +257,13 @@ class RedirectServiceCacheTest {
             "PAUSED, TRACKING_LINK_PAUSED",
             "DISABLED, TRACKING_LINK_DISABLED"
     })
-    void validatesLinkStatusInMemoryOnL2HitWithoutTouchingDatabase(String linkStatus, String expectedCode) {
+    void validatesLinkStatusInMemoryOnL2HitWithoutTouchingDatabaseAndBackfillsL1(String linkStatus, String expectedCode) {
         RouteSnapshot cached = new RouteSnapshot(
                 10L, 20L, "HitLink1", "wechat", "https://example.com/blocked",
                 linkStatus, "ACTIVE", null, null
         );
+        when(localRouteCache.get("HitLink1")).thenReturn(Optional.empty());
+        when(localRouteCache.currentInvalidationGeneration()).thenReturn(3L);
         when(redisRouteCache.get("HitLink1")).thenReturn(Optional.of(cached));
 
         assertThatThrownBy(() -> redirectService.resolve("HitLink1"))
@@ -128,6 +271,7 @@ class RedirectServiceCacheTest {
                 .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo(expectedCode));
 
         verifyNoInteractions(trackingLinkMapper, campaignMapper);
+        verify(localRouteCache).putIfUnchanged(cached, 3L);
         verify(redisRouteCache, never()).put(any());
     }
 
@@ -138,11 +282,13 @@ class RedirectServiceCacheTest {
             "ENDED, CAMPAIGN_ENDED",
             "BANNED, CAMPAIGN_BANNED"
     })
-    void validatesCampaignStatusInMemoryOnL2HitWithoutTouchingDatabase(String campaignStatus, String expectedCode) {
+    void validatesCampaignStatusInMemoryOnL2HitWithoutTouchingDatabaseAndBackfillsL1(String campaignStatus, String expectedCode) {
         RouteSnapshot cached = new RouteSnapshot(
                 10L, 20L, "HitCamp1", "wechat", "https://example.com/blocked",
                 "ACTIVE", campaignStatus, null, null
         );
+        when(localRouteCache.get("HitCamp1")).thenReturn(Optional.empty());
+        when(localRouteCache.currentInvalidationGeneration()).thenReturn(5L);
         when(redisRouteCache.get("HitCamp1")).thenReturn(Optional.of(cached));
 
         assertThatThrownBy(() -> redirectService.resolve("HitCamp1"))
@@ -150,6 +296,7 @@ class RedirectServiceCacheTest {
                 .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo(expectedCode));
 
         verifyNoInteractions(trackingLinkMapper, campaignMapper);
+        verify(localRouteCache).putIfUnchanged(cached, 5L);
         verify(redisRouteCache, never()).put(any());
     }
 
@@ -159,6 +306,8 @@ class RedirectServiceCacheTest {
                 10L, 20L, "HitFut01", "wechat", "https://example.com/future",
                 "ACTIVE", "ACTIVE", FIXED_NOW.plusSeconds(1), FIXED_NOW.plusDays(1)
         );
+        when(localRouteCache.get("HitFut01")).thenReturn(Optional.empty());
+        when(localRouteCache.currentInvalidationGeneration()).thenReturn(2L);
         when(redisRouteCache.get("HitFut01")).thenReturn(Optional.of(notStarted));
 
         assertThatThrownBy(() -> redirectService.resolve("HitFut01"))
@@ -169,6 +318,7 @@ class RedirectServiceCacheTest {
                 10L, 21L, "HitExp01", "wechat", "https://example.com/expired",
                 "ACTIVE", "ACTIVE", FIXED_NOW.minusDays(1), FIXED_NOW.minusSeconds(1)
         );
+        when(localRouteCache.get("HitExp01")).thenReturn(Optional.empty());
         when(redisRouteCache.get("HitExp01")).thenReturn(Optional.of(expired));
 
         assertThatThrownBy(() -> redirectService.resolve("HitExp01"))
@@ -176,11 +326,15 @@ class RedirectServiceCacheTest {
                 .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo("CAMPAIGN_EXPIRED"));
 
         verifyNoInteractions(trackingLinkMapper, campaignMapper);
+        verify(localRouteCache).putIfUnchanged(notStarted, 2L);
+        verify(localRouteCache).putIfUnchanged(expired, 2L);
         verify(redisRouteCache, never()).put(any());
     }
 
     @Test
-    void queriesDatabaseAndPopulatesL2CacheOnMiss() {
+    void queriesDatabaseAndPopulatesBothL2AndL1CachesOnDoubleMiss() {
+        when(localRouteCache.get("Miss0001")).thenReturn(Optional.empty());
+        when(localRouteCache.currentInvalidationGeneration()).thenReturn(11L);
         when(redisRouteCache.get("Miss0001")).thenReturn(Optional.empty());
         TrackingLink link = trackingLink(20L, 10L, "wechat", "Miss0001", "https://example.com/db-target", "ACTIVE");
         Campaign campaign = campaign(10L, "ACTIVE", FIXED_NOW.minusDays(1), FIXED_NOW.plusDays(1));
@@ -193,16 +347,26 @@ class RedirectServiceCacheTest {
                 10L, 20L, "Miss0001", "wechat", "https://example.com/db-target"
         ));
 
-        ArgumentCaptor<RouteSnapshot> captor = ArgumentCaptor.forClass(RouteSnapshot.class);
-        verify(redisRouteCache).put(captor.capture());
-        assertThat(captor.getValue()).isEqualTo(new RouteSnapshot(
+        RouteSnapshot expectedSnapshot = new RouteSnapshot(
                 10L, 20L, "Miss0001", "wechat", "https://example.com/db-target",
                 "ACTIVE", "ACTIVE", FIXED_NOW.minusDays(1), FIXED_NOW.plusDays(1)
-        ));
+        );
+        ArgumentCaptor<RouteSnapshot> l2Captor = ArgumentCaptor.forClass(RouteSnapshot.class);
+        ArgumentCaptor<RouteSnapshot> l1Captor = ArgumentCaptor.forClass(RouteSnapshot.class);
+        InOrder order = inOrder(localRouteCache, redisRouteCache);
+        order.verify(localRouteCache).get("Miss0001");
+        order.verify(localRouteCache).currentInvalidationGeneration();
+        order.verify(redisRouteCache).get("Miss0001");
+        order.verify(redisRouteCache).put(l2Captor.capture());
+        order.verify(localRouteCache).putIfUnchanged(l1Captor.capture(), eq(11L));
+        assertThat(l2Captor.getValue()).isEqualTo(expectedSnapshot);
+        assertThat(l1Captor.getValue()).isEqualTo(expectedSnapshot);
     }
 
     @Test
-    void populatesL2CacheOnMissBeforeRunningSharedValidationForInactiveLink() {
+    void populatesBothL2AndL1CachesOnMissBeforeRunningSharedValidationForInactiveLink() {
+        when(localRouteCache.get("MissPau1")).thenReturn(Optional.empty());
+        when(localRouteCache.currentInvalidationGeneration()).thenReturn(9L);
         when(redisRouteCache.get("MissPau1")).thenReturn(Optional.empty());
         TrackingLink link = trackingLink(21L, 11L, "douyin", "MissPau1", "https://example.com/paused", "PAUSED");
         Campaign campaign = campaign(11L, "ACTIVE", null, null);
@@ -213,14 +377,17 @@ class RedirectServiceCacheTest {
                 .isInstanceOf(RedirectUnavailableException.class)
                 .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo("TRACKING_LINK_PAUSED"));
 
-        verify(redisRouteCache).put(new RouteSnapshot(
+        RouteSnapshot expected = new RouteSnapshot(
                 11L, 21L, "MissPau1", "douyin", "https://example.com/paused",
                 "PAUSED", "ACTIVE", null, null
-        ));
+        );
+        verify(redisRouteCache).put(expected);
+        verify(localRouteCache).putIfUnchanged(expected, 9L);
     }
 
     @Test
-    void doesNotPopulateL2CacheWhenShortCodeOrCampaignDoesNotExist() {
+    void doesNotPopulateL1OrL2CacheWhenShortCodeOrCampaignDoesNotExist() {
+        when(localRouteCache.get("NoSuch01")).thenReturn(Optional.empty());
         when(redisRouteCache.get("NoSuch01")).thenReturn(Optional.empty());
         when(trackingLinkMapper.selectByShortCode("NoSuch01")).thenReturn(null);
 
@@ -228,7 +395,9 @@ class RedirectServiceCacheTest {
                 .isInstanceOf(TrackingLinkNotFoundException.class);
         verifyNoInteractions(campaignMapper);
         verify(redisRouteCache, never()).put(any());
+        verify(localRouteCache, never()).putIfUnchanged(any(), anyLong());
 
+        when(localRouteCache.get("AbCd1234")).thenReturn(Optional.empty());
         when(redisRouteCache.get("AbCd1234")).thenReturn(Optional.empty());
         when(trackingLinkMapper.selectByShortCode("AbCd1234"))
                 .thenReturn(trackingLink(22L, 12L, "wechat", "abcd1234", "https://example.com/lower", "ACTIVE"));
@@ -237,7 +406,9 @@ class RedirectServiceCacheTest {
                 .isInstanceOf(TrackingLinkNotFoundException.class);
         verifyNoInteractions(campaignMapper);
         verify(redisRouteCache, never()).put(any());
+        verify(localRouteCache, never()).putIfUnchanged(any(), anyLong());
 
+        when(localRouteCache.get("Orphan01")).thenReturn(Optional.empty());
         when(redisRouteCache.get("Orphan01")).thenReturn(Optional.empty());
         when(trackingLinkMapper.selectByShortCode("Orphan01"))
                 .thenReturn(trackingLink(23L, 999L, "wechat", "Orphan01", "https://example.com/orphan", "ACTIVE"));
@@ -246,11 +417,132 @@ class RedirectServiceCacheTest {
         assertThatThrownBy(() -> redirectService.resolve("Orphan01"))
                 .isInstanceOf(CampaignNotFoundException.class);
         verify(redisRouteCache, never()).put(any());
+        verify(localRouteCache, never()).putIfUnchanged(any(), anyLong());
+    }
+
+    @Test
+    void preventsStaleL1BackfillWhenSingleEvictOccursDuringConcurrentL2Read() throws Exception {
+        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+        LocalRouteCache realLocalCache = new LocalRouteCache(
+                new L1RouteCacheProperties(true, 1000, 30),
+                meterRegistry
+        );
+        RedirectService service = new RedirectServiceImpl(
+                trackingLinkService, campaignService, realLocalCache, redisRouteCache, FIXED_CLOCK
+        );
+
+        RouteSnapshot staleActiveSnapshot = new RouteSnapshot(
+                10L, 20L, "Race0001", "douyin", "https://example.com/stale-active",
+                "ACTIVE", "ACTIVE", FIXED_NOW.minusHours(1), FIXED_NOW.plusHours(1)
+        );
+        CountDownLatch l2ReadEntered = new CountDownLatch(1);
+        CountDownLatch allowL2ReadToReturn = new CountDownLatch(1);
+        AtomicBoolean firstL2Read = new AtomicBoolean(true);
+
+        when(redisRouteCache.get("Race0001")).thenAnswer(invocation -> {
+            if (firstL2Read.compareAndSet(true, false)) {
+                l2ReadEntered.countDown();
+                assertThat(allowL2ReadToReturn.await(5, TimeUnit.SECONDS)).isTrue();
+                return Optional.of(staleActiveSnapshot);
+            }
+            // 写失效已删除 L2，后续请求将 L2 MISS 回源数据库
+            return Optional.empty();
+        });
+        when(trackingLinkMapper.selectByShortCode("Race0001"))
+                .thenReturn(trackingLink(20L, 10L, "douyin", "Race0001", "https://example.com/stale-active", "DISABLED"));
+        when(campaignMapper.selectById(10L))
+                .thenReturn(campaign(10L, "ACTIVE", FIXED_NOW.minusHours(1), FIXED_NOW.plusHours(1)));
+
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<RedirectTarget> inFlightRead = executor.submit(() -> service.resolve("Race0001"));
+
+            // 1. 确认读线程已经完成 L1 MISS、采样代次并进入 L2 读取
+            assertThat(l2ReadEntered.await(5, TimeUnit.SECONDS)).isTrue();
+            // 2. 写事务提交后主线程执行 L1 单删失效，推进代次
+            realLocalCache.evict("Race0001");
+            // 3. 放行慢读线程拿回旧快照并尝试回填 L1
+            allowL2ReadToReturn.countDown();
+
+            RedirectTarget inFlightTarget = inFlightRead.get(5, TimeUnit.SECONDS);
+            assertThat(inFlightTarget.shortCode()).isEqualTo("Race0001");
+
+            // 4. L1 中绝不能存在被复活的旧 ACTIVE 快照，且记录了跳过回填指标
+            assertThat(realLocalCache.get("Race0001")).isEmpty();
+            assertThat(meterRegistry.get(LocalRouteCache.BACKFILL_SKIPPED_METRIC).counter().count()).isEqualTo(1.0);
+
+            // 5. 后续读请求必须 L1 MISS 回源读到最新的 DISABLED 状态，返回 410
+            assertThatThrownBy(() -> service.resolve("Race0001"))
+                    .isInstanceOf(RedirectUnavailableException.class)
+                    .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode())
+                            .isEqualTo("TRACKING_LINK_DISABLED"));
+            verify(trackingLinkMapper, times(1)).selectByShortCode("Race0001");
+        } finally {
+            allowL2ReadToReturn.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void preventsStaleL1BackfillWhenBatchEvictAllOccursDuringConcurrentDatabaseRead() throws Exception {
+        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+        LocalRouteCache realLocalCache = new LocalRouteCache(
+                new L1RouteCacheProperties(true, 1000, 30),
+                meterRegistry
+        );
+        RedirectService service = new RedirectServiceImpl(
+                trackingLinkService, campaignService, realLocalCache, redisRouteCache, FIXED_CLOCK
+        );
+
+        CountDownLatch dbReadEntered = new CountDownLatch(1);
+        CountDownLatch allowDbReadToReturn = new CountDownLatch(1);
+        AtomicBoolean firstDbRead = new AtomicBoolean(true);
+
+        when(redisRouteCache.get("BatchR01")).thenReturn(Optional.empty());
+        when(trackingLinkMapper.selectByShortCode("BatchR01"))
+                .thenReturn(trackingLink(31L, 50L, "wechat", "BatchR01", "https://example.com/campaign-active", "ACTIVE"));
+        when(campaignMapper.selectById(50L)).thenAnswer(invocation -> {
+            if (firstDbRead.compareAndSet(true, false)) {
+                dbReadEntered.countDown();
+                assertThat(allowDbReadToReturn.await(5, TimeUnit.SECONDS)).isTrue();
+                return campaign(50L, "ACTIVE", FIXED_NOW.minusDays(1), FIXED_NOW.plusDays(1));
+            }
+            return campaign(50L, "PAUSED", FIXED_NOW.minusDays(1), FIXED_NOW.plusDays(1));
+        });
+
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<RedirectTarget> inFlightRead = executor.submit(() -> service.resolve("BatchR01"));
+
+            // 1. 确认读线程已经进入数据库回源读取旧活动状态
+            assertThat(dbReadEntered.await(5, TimeUnit.SECONDS)).isTrue();
+            // 2. 活动更新事务提交后主线程执行批量 evictAll，推进代次
+            realLocalCache.evictAll(List.of("BatchR01", "BatchR02"));
+            // 3. 放行慢读线程完成回源并尝试回填 L1
+            allowDbReadToReturn.countDown();
+
+            RedirectTarget inFlightTarget = inFlightRead.get(5, TimeUnit.SECONDS);
+            assertThat(inFlightTarget.shortCode()).isEqualTo("BatchR01");
+
+            // 4. L1 中绝不能存在被复活的旧 ACTIVE 快照
+            assertThat(realLocalCache.get("BatchR01")).isEmpty();
+            assertThat(meterRegistry.get(LocalRouteCache.BACKFILL_SKIPPED_METRIC).counter().count()).isEqualTo(1.0);
+
+            // 5. 后续读请求必须 L1 MISS 并回源看到最新 PAUSED 活动状态
+            assertThatThrownBy(() -> service.resolve("BatchR01"))
+                    .isInstanceOf(RedirectUnavailableException.class)
+                    .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode())
+                            .isEqualTo("CAMPAIGN_PAUSED"));
+            verify(campaignMapper, times(2)).selectById(50L);
+        } finally {
+            allowDbReadToReturn.countDown();
+            executor.shutdownNow();
+        }
     }
 
     @Test
     @SuppressWarnings("unchecked")
-    void fallsBackToDatabaseAndReturnsRedirectWhenRedisOutageOccurs() {
+    void fallsBackToDatabaseWhenRedisOutageOccursAndServesSubsequentReadFromL1() {
         StringRedisTemplate failingTemplate = mock(StringRedisTemplate.class);
         ValueOperations<String, String> failingOps = mock(ValueOperations.class);
         when(failingTemplate.opsForValue()).thenReturn(failingOps);
@@ -260,14 +552,18 @@ class RedirectServiceCacheTest {
                 .when(failingOps).set(any(), any(), any(java.time.Duration.class));
 
         SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
-        RedisRouteCache realCache = new RedisRouteCache(
+        LocalRouteCache realLocalCache = new LocalRouteCache(
+                new L1RouteCacheProperties(true, 1000, 30),
+                meterRegistry
+        );
+        RedisRouteCache realRedisCache = new RedisRouteCache(
                 failingTemplate,
                 JsonMapper.builder().build(),
                 new L2RouteCacheProperties(true, "cl:route:", 300, 60),
                 meterRegistry
         );
-        RedirectService serviceWithRealCache = new RedirectServiceImpl(
-                trackingLinkService, campaignService, realCache, FIXED_CLOCK
+        RedirectService serviceWithRealCaches = new RedirectServiceImpl(
+                trackingLinkService, campaignService, realLocalCache, realRedisCache, FIXED_CLOCK
         );
 
         when(trackingLinkMapper.selectByShortCode("Degr0001"))
@@ -275,9 +571,18 @@ class RedirectServiceCacheTest {
         when(campaignMapper.selectById(40L))
                 .thenReturn(campaign(40L, "ACTIVE", FIXED_NOW.minusDays(1), FIXED_NOW.plusDays(1)));
 
-        RedirectTarget target = serviceWithRealCache.resolve("Degr0001");
+        RedirectTarget first = serviceWithRealCaches.resolve("Degr0001");
+        RedirectTarget second = serviceWithRealCaches.resolve("Degr0001");
 
-        assertThat(target.targetUrl()).isEqualTo("https://example.com/degraded");
+        assertThat(first.targetUrl()).isEqualTo("https://example.com/degraded");
+        assertThat(second).isEqualTo(first);
+        // 首次 L1 miss -> L2 error -> DB 回源并回填 L1；第二次直接命中 L1，不再触碰 Redis 与 DB
+        verify(trackingLinkMapper, times(1)).selectByShortCode("Degr0001");
+        verify(campaignMapper, times(1)).selectById(40L);
+        assertThat(meterRegistry.get(LocalRouteCache.REQUESTS_METRIC)
+                .tag(LocalRouteCache.RESULT_TAG, "miss").counter().count()).isEqualTo(1.0);
+        assertThat(meterRegistry.get(LocalRouteCache.REQUESTS_METRIC)
+                .tag(LocalRouteCache.RESULT_TAG, "hit").counter().count()).isEqualTo(1.0);
         assertThat(meterRegistry.get(RedisRouteCache.REQUESTS_METRIC)
                 .tag(RedisRouteCache.RESULT_TAG, "error").counter().count()).isEqualTo(1.0);
         assertThat(meterRegistry.get(RedisRouteCache.WRITE_FAILED_METRIC).counter().count()).isEqualTo(1.0);
