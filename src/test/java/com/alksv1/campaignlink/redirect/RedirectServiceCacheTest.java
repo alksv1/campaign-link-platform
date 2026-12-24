@@ -1,5 +1,6 @@
 package com.alksv1.campaignlink.redirect;
 
+import com.alksv1.campaignlink.campaign.dto.CampaignResponse;
 import com.alksv1.campaignlink.campaign.entity.Campaign;
 import com.alksv1.campaignlink.campaign.exception.CampaignNotFoundException;
 import com.alksv1.campaignlink.campaign.mapper.CampaignMapper;
@@ -9,11 +10,14 @@ import com.alksv1.campaignlink.redirect.cache.L1RouteCacheProperties;
 import com.alksv1.campaignlink.redirect.cache.L2RouteCacheProperties;
 import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
+import com.alksv1.campaignlink.redirect.cache.RouteSingleflight;
 import com.alksv1.campaignlink.redirect.cache.RouteSnapshot;
+import com.alksv1.campaignlink.redirect.cache.SingleflightProperties;
 import com.alksv1.campaignlink.redirect.dto.RedirectTarget;
 import com.alksv1.campaignlink.redirect.exception.RedirectUnavailableException;
 import com.alksv1.campaignlink.redirect.service.RedirectService;
 import com.alksv1.campaignlink.redirect.service.impl.RedirectServiceImpl;
+import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkResponse;
 import com.alksv1.campaignlink.trackinglink.entity.TrackingLink;
 import com.alksv1.campaignlink.trackinglink.exception.TrackingLinkNotFoundException;
 import com.alksv1.campaignlink.trackinglink.mapper.TrackingLinkMapper;
@@ -40,14 +44,18 @@ import tools.jackson.databind.json.JsonMapper;
 import java.time.Clock;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.LockSupport;
+import java.util.function.BooleanSupplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -92,6 +100,7 @@ class RedirectServiceCacheTest {
 
     private CampaignService campaignService;
     private TrackingLinkService trackingLinkService;
+    private RouteSingleflight routeSingleflight;
     private RedirectService redirectService;
 
     @BeforeEach
@@ -100,8 +109,9 @@ class RedirectServiceCacheTest {
         trackingLinkService = new TrackingLinkServiceImpl(
                 trackingLinkMapper, campaignService, shortCodeGenerator, transactionManager, eventPublisher
         );
+        routeSingleflight = new RouteSingleflight(new SingleflightProperties(true), new SimpleMeterRegistry());
         redirectService = new RedirectServiceImpl(
-                trackingLinkService, campaignService, localRouteCache, redisRouteCache, FIXED_CLOCK
+                trackingLinkService, campaignService, localRouteCache, redisRouteCache, routeSingleflight, FIXED_CLOCK
         );
     }
 
@@ -109,8 +119,14 @@ class RedirectServiceCacheTest {
     void servesActiveRedirectFromL1CacheWithZeroRedisAndZeroServiceCalls() {
         TrackingLinkService mockedTrackingLinkService = mock(TrackingLinkService.class);
         CampaignService mockedCampaignService = mock(CampaignService.class);
+        RouteSingleflight mockedRouteSingleflight = mock(RouteSingleflight.class);
         RedirectService service = new RedirectServiceImpl(
-                mockedTrackingLinkService, mockedCampaignService, localRouteCache, redisRouteCache, FIXED_CLOCK
+                mockedTrackingLinkService,
+                mockedCampaignService,
+                localRouteCache,
+                redisRouteCache,
+                mockedRouteSingleflight,
+                FIXED_CLOCK
         );
 
         RouteSnapshot cached = new RouteSnapshot(
@@ -131,7 +147,7 @@ class RedirectServiceCacheTest {
         assertThat(target).isEqualTo(new RedirectTarget(
                 10L, 20L, "L1Hit001", "douyin", "https://example.com/l1-cached-target"
         ));
-        verifyNoInteractions(redisRouteCache, mockedTrackingLinkService, mockedCampaignService);
+        verifyNoInteractions(mockedRouteSingleflight, redisRouteCache, mockedTrackingLinkService, mockedCampaignService);
         verify(localRouteCache, never()).putIfUnchanged(any(), anyLong());
     }
 
@@ -144,8 +160,14 @@ class RedirectServiceCacheTest {
     void validatesLinkStatusInMemoryOnL1HitWithoutTouchingRedisOrServices(String linkStatus, String expectedCode) {
         TrackingLinkService mockedTrackingLinkService = mock(TrackingLinkService.class);
         CampaignService mockedCampaignService = mock(CampaignService.class);
+        RouteSingleflight mockedRouteSingleflight = mock(RouteSingleflight.class);
         RedirectService service = new RedirectServiceImpl(
-                mockedTrackingLinkService, mockedCampaignService, localRouteCache, redisRouteCache, FIXED_CLOCK
+                mockedTrackingLinkService,
+                mockedCampaignService,
+                localRouteCache,
+                redisRouteCache,
+                mockedRouteSingleflight,
+                FIXED_CLOCK
         );
         RouteSnapshot cached = new RouteSnapshot(
                 10L, 20L, "L1Link01", "wechat", "https://example.com/blocked",
@@ -157,7 +179,7 @@ class RedirectServiceCacheTest {
                 .isInstanceOf(RedirectUnavailableException.class)
                 .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo(expectedCode));
 
-        verifyNoInteractions(redisRouteCache, mockedTrackingLinkService, mockedCampaignService);
+        verifyNoInteractions(mockedRouteSingleflight, redisRouteCache, mockedTrackingLinkService, mockedCampaignService);
         verify(localRouteCache, never()).putIfUnchanged(any(), anyLong());
     }
 
@@ -171,8 +193,14 @@ class RedirectServiceCacheTest {
     void validatesCampaignStatusInMemoryOnL1HitWithoutTouchingRedisOrServices(String campaignStatus, String expectedCode) {
         TrackingLinkService mockedTrackingLinkService = mock(TrackingLinkService.class);
         CampaignService mockedCampaignService = mock(CampaignService.class);
+        RouteSingleflight mockedRouteSingleflight = mock(RouteSingleflight.class);
         RedirectService service = new RedirectServiceImpl(
-                mockedTrackingLinkService, mockedCampaignService, localRouteCache, redisRouteCache, FIXED_CLOCK
+                mockedTrackingLinkService,
+                mockedCampaignService,
+                localRouteCache,
+                redisRouteCache,
+                mockedRouteSingleflight,
+                FIXED_CLOCK
         );
         RouteSnapshot cached = new RouteSnapshot(
                 10L, 20L, "L1Camp01", "wechat", "https://example.com/blocked",
@@ -184,7 +212,7 @@ class RedirectServiceCacheTest {
                 .isInstanceOf(RedirectUnavailableException.class)
                 .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo(expectedCode));
 
-        verifyNoInteractions(redisRouteCache, mockedTrackingLinkService, mockedCampaignService);
+        verifyNoInteractions(mockedRouteSingleflight, redisRouteCache, mockedTrackingLinkService, mockedCampaignService);
         verify(localRouteCache, never()).putIfUnchanged(any(), anyLong());
     }
 
@@ -192,8 +220,14 @@ class RedirectServiceCacheTest {
     void validatesCampaignTimeWindowInMemoryOnL1HitWithoutTouchingRedisOrServices() {
         TrackingLinkService mockedTrackingLinkService = mock(TrackingLinkService.class);
         CampaignService mockedCampaignService = mock(CampaignService.class);
+        RouteSingleflight mockedRouteSingleflight = mock(RouteSingleflight.class);
         RedirectService service = new RedirectServiceImpl(
-                mockedTrackingLinkService, mockedCampaignService, localRouteCache, redisRouteCache, FIXED_CLOCK
+                mockedTrackingLinkService,
+                mockedCampaignService,
+                localRouteCache,
+                redisRouteCache,
+                mockedRouteSingleflight,
+                FIXED_CLOCK
         );
 
         RouteSnapshot notStarted = new RouteSnapshot(
@@ -216,7 +250,7 @@ class RedirectServiceCacheTest {
                 .isInstanceOf(RedirectUnavailableException.class)
                 .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo("CAMPAIGN_EXPIRED"));
 
-        verifyNoInteractions(redisRouteCache, mockedTrackingLinkService, mockedCampaignService);
+        verifyNoInteractions(mockedRouteSingleflight, redisRouteCache, mockedTrackingLinkService, mockedCampaignService);
         verify(localRouteCache, never()).putIfUnchanged(any(), anyLong());
     }
 
@@ -427,8 +461,12 @@ class RedirectServiceCacheTest {
                 new L1RouteCacheProperties(true, 1000, 30),
                 meterRegistry
         );
+        RouteSingleflight realSingleflight = new RouteSingleflight(
+                new SingleflightProperties(true),
+                meterRegistry
+        );
         RedirectService service = new RedirectServiceImpl(
-                trackingLinkService, campaignService, realLocalCache, redisRouteCache, FIXED_CLOCK
+                trackingLinkService, campaignService, realLocalCache, redisRouteCache, realSingleflight, FIXED_CLOCK
         );
 
         RouteSnapshot staleActiveSnapshot = new RouteSnapshot(
@@ -490,8 +528,12 @@ class RedirectServiceCacheTest {
                 new L1RouteCacheProperties(true, 1000, 30),
                 meterRegistry
         );
+        RouteSingleflight realSingleflight = new RouteSingleflight(
+                new SingleflightProperties(true),
+                meterRegistry
+        );
         RedirectService service = new RedirectServiceImpl(
-                trackingLinkService, campaignService, realLocalCache, redisRouteCache, FIXED_CLOCK
+                trackingLinkService, campaignService, realLocalCache, redisRouteCache, realSingleflight, FIXED_CLOCK
         );
 
         CountDownLatch dbReadEntered = new CountDownLatch(1);
@@ -562,8 +604,12 @@ class RedirectServiceCacheTest {
                 new L2RouteCacheProperties(true, "cl:route:", 300, 60),
                 meterRegistry
         );
+        RouteSingleflight realSingleflight = new RouteSingleflight(
+                new SingleflightProperties(true),
+                meterRegistry
+        );
         RedirectService serviceWithRealCaches = new RedirectServiceImpl(
-                trackingLinkService, campaignService, realLocalCache, realRedisCache, FIXED_CLOCK
+                trackingLinkService, campaignService, realLocalCache, realRedisCache, realSingleflight, FIXED_CLOCK
         );
 
         when(trackingLinkMapper.selectByShortCode("Degr0001"))
@@ -586,6 +632,189 @@ class RedirectServiceCacheTest {
         assertThat(meterRegistry.get(RedisRouteCache.REQUESTS_METRIC)
                 .tag(RedisRouteCache.RESULT_TAG, "error").counter().count()).isEqualTo(1.0);
         assertThat(meterRegistry.get(RedisRouteCache.WRITE_FAILED_METRIC).counter().count()).isEqualTo(1.0);
+    }
+
+    @Test
+    void coalesces32ConcurrentL1AndL2MissesIntoSingleDatabaseLoadAndSingleL2Write() throws Exception {
+        int concurrency = 32;
+        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+        LocalRouteCache realLocalCache = new LocalRouteCache(
+                new L1RouteCacheProperties(true, 1000, 30),
+                meterRegistry
+        );
+        RouteSingleflight realSingleflight = new RouteSingleflight(
+                new SingleflightProperties(true),
+                meterRegistry
+        );
+        TrackingLinkService mockedTrackingLinkService = mock(TrackingLinkService.class);
+        CampaignService mockedCampaignService = mock(CampaignService.class);
+        RedirectService service = new RedirectServiceImpl(
+                mockedTrackingLinkService,
+                mockedCampaignService,
+                realLocalCache,
+                redisRouteCache,
+                realSingleflight,
+                FIXED_CLOCK
+        );
+
+        CountDownLatch allReady = new CountDownLatch(concurrency);
+        CountDownLatch startGate = new CountDownLatch(1);
+        CountDownLatch dbLoadEntered = new CountDownLatch(1);
+        CountDownLatch releaseDbLoad = new CountDownLatch(1);
+
+        TrackingLinkResponse linkResponse = new TrackingLinkResponse(
+                20L, 10L, "douyin", "Hot00001", "https://example.com/hot-campaign", "ACTIVE", FIXED_NOW, FIXED_NOW
+        );
+        CampaignResponse campaignResponse = new CampaignResponse(
+                10L, "热点活动", "ACTIVE", FIXED_NOW.minusHours(1), FIXED_NOW.plusHours(1), FIXED_NOW, FIXED_NOW
+        );
+        RouteSnapshot expectedSnapshot = RouteSnapshot.from(linkResponse, campaignResponse);
+        RedirectTarget expectedTarget = new RedirectTarget(
+                10L, 20L, "Hot00001", "douyin", "https://example.com/hot-campaign"
+        );
+
+        when(redisRouteCache.get("Hot00001")).thenReturn(Optional.empty());
+        when(mockedTrackingLinkService.getByShortCode("Hot00001")).thenAnswer(invocation -> {
+            dbLoadEntered.countDown();
+            assertThat(releaseDbLoad.await(5, TimeUnit.SECONDS)).isTrue();
+            return linkResponse;
+        });
+        when(mockedCampaignService.getById(10L)).thenReturn(campaignResponse);
+
+        ExecutorService executor = Executors.newFixedThreadPool(concurrency);
+        try {
+            List<Future<RedirectTarget>> futures = new ArrayList<>(concurrency);
+            for (int i = 0; i < concurrency; i++) {
+                futures.add(executor.submit(() -> {
+                    allReady.countDown();
+                    assertThat(startGate.await(5, TimeUnit.SECONDS)).isTrue();
+                    return service.resolve("Hot00001");
+                }));
+            }
+
+            assertThat(allReady.await(5, TimeUnit.SECONDS)).isTrue();
+            startGate.countDown();
+
+            assertThat(dbLoadEntered.await(5, TimeUnit.SECONDS)).isTrue();
+            awaitUntil(() -> meterRegistry.get(RouteSingleflight.REQUESTS_METRIC)
+                    .tag(RouteSingleflight.RESULT_TAG, "coalesced")
+                    .counter()
+                    .count() == concurrency - 1);
+
+            releaseDbLoad.countDown();
+
+            for (Future<RedirectTarget> future : futures) {
+                assertThat(future.get(5, TimeUnit.SECONDS)).isEqualTo(expectedTarget);
+            }
+
+            verify(mockedTrackingLinkService, times(1)).getByShortCode("Hot00001");
+            verify(mockedCampaignService, times(1)).getById(10L);
+            verify(redisRouteCache, times(1)).put(expectedSnapshot);
+            assertThat(meterRegistry.get(RouteSingleflight.REQUESTS_METRIC)
+                    .tag(RouteSingleflight.RESULT_TAG, "leader").counter().count()).isEqualTo(1.0);
+            assertThat(meterRegistry.get(RouteSingleflight.REQUESTS_METRIC)
+                    .tag(RouteSingleflight.RESULT_TAG, "coalesced").counter().count()).isEqualTo(31.0);
+            assertThat(meterRegistry.get(RouteSingleflight.INFLIGHT_METRIC).gauge().value()).isZero();
+
+            // 后续请求直接命中 L1，不再进入 Singleflight、Redis 或数据库
+            assertThat(service.resolve("Hot00001")).isEqualTo(expectedTarget);
+            verify(mockedTrackingLinkService, times(1)).getByShortCode("Hot00001");
+            verify(mockedCampaignService, times(1)).getById(10L);
+            verify(redisRouteCache, times(1)).put(expectedSnapshot);
+            assertThat(meterRegistry.get(LocalRouteCache.REQUESTS_METRIC)
+                    .tag(LocalRouteCache.RESULT_TAG, "hit").counter().count()).isEqualTo(1.0);
+        } finally {
+            startGate.countDown();
+            releaseDbLoad.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void propagates404ExceptionToAllConcurrentMissCallersWithoutCachingFailure() throws Exception {
+        int concurrency = 16;
+        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+        LocalRouteCache realLocalCache = new LocalRouteCache(
+                new L1RouteCacheProperties(true, 1000, 30),
+                meterRegistry
+        );
+        RouteSingleflight realSingleflight = new RouteSingleflight(
+                new SingleflightProperties(true),
+                meterRegistry
+        );
+        TrackingLinkService mockedTrackingLinkService = mock(TrackingLinkService.class);
+        CampaignService mockedCampaignService = mock(CampaignService.class);
+        RedirectService service = new RedirectServiceImpl(
+                mockedTrackingLinkService,
+                mockedCampaignService,
+                realLocalCache,
+                redisRouteCache,
+                realSingleflight,
+                FIXED_CLOCK
+        );
+
+        CountDownLatch allReady = new CountDownLatch(concurrency);
+        CountDownLatch startGate = new CountDownLatch(1);
+        CountDownLatch dbLoadEntered = new CountDownLatch(1);
+        CountDownLatch releaseDbLoad = new CountDownLatch(1);
+
+        when(redisRouteCache.get("Miss4041")).thenReturn(Optional.empty());
+        when(mockedTrackingLinkService.getByShortCode("Miss4041")).thenAnswer(invocation -> {
+            dbLoadEntered.countDown();
+            assertThat(releaseDbLoad.await(5, TimeUnit.SECONDS)).isTrue();
+            throw new TrackingLinkNotFoundException("Miss4041");
+        });
+
+        ExecutorService executor = Executors.newFixedThreadPool(concurrency);
+        try {
+            List<Future<RedirectTarget>> futures = new ArrayList<>(concurrency);
+            for (int i = 0; i < concurrency; i++) {
+                futures.add(executor.submit(() -> {
+                    allReady.countDown();
+                    assertThat(startGate.await(5, TimeUnit.SECONDS)).isTrue();
+                    return service.resolve("Miss4041");
+                }));
+            }
+
+            assertThat(allReady.await(5, TimeUnit.SECONDS)).isTrue();
+            startGate.countDown();
+
+            assertThat(dbLoadEntered.await(5, TimeUnit.SECONDS)).isTrue();
+            awaitUntil(() -> meterRegistry.get(RouteSingleflight.REQUESTS_METRIC)
+                    .tag(RouteSingleflight.RESULT_TAG, "coalesced")
+                    .counter()
+                    .count() == concurrency - 1);
+
+            releaseDbLoad.countDown();
+
+            for (Future<RedirectTarget> future : futures) {
+                assertThatThrownBy(() -> future.get(5, TimeUnit.SECONDS))
+                        .isInstanceOf(ExecutionException.class)
+                        .hasCauseInstanceOf(TrackingLinkNotFoundException.class)
+                        .cause()
+                        .hasMessageContaining("Miss4041");
+            }
+
+            verify(mockedTrackingLinkService, times(1)).getByShortCode("Miss4041");
+            verifyNoInteractions(mockedCampaignService);
+            verify(redisRouteCache, never()).put(any());
+            assertThat(realLocalCache.get("Miss4041")).isEmpty();
+            assertThat(meterRegistry.get(RouteSingleflight.INFLIGHT_METRIC).gauge().value()).isZero();
+        } finally {
+            startGate.countDown();
+            releaseDbLoad.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    private static void awaitUntil(BooleanSupplier condition) {
+        long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!condition.getAsBoolean()) {
+            if (System.nanoTime() >= deadlineNanos) {
+                throw new AssertionError("Timed out waiting for concurrent test condition");
+            }
+            LockSupport.parkNanos(TimeUnit.MICROSECONDS.toNanos(200));
+        }
     }
 
     private static TrackingLink trackingLink(

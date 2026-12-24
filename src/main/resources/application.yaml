@@ -69,3 +69,5 @@ campaign-link:
       key-prefix: "cl:route:"
       ttl-seconds: ${CACHE_L2_TTL_SECONDS:300}
       jitter-seconds: ${CACHE_L2_JITTER_SECONDS:60}
+    singleflight:
+      enabled: ${SINGLEFLIGHT_ENABLED:true}

@@ -4,6 +4,7 @@ import com.alksv1.campaignlink.campaign.dto.CampaignResponse;
 import com.alksv1.campaignlink.campaign.service.CampaignService;
 import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
+import com.alksv1.campaignlink.redirect.cache.RouteSingleflight;
 import com.alksv1.campaignlink.redirect.cache.RouteSnapshot;
 import com.alksv1.campaignlink.redirect.dto.RedirectTarget;
 import com.alksv1.campaignlink.redirect.exception.RedirectUnavailableException;
@@ -26,6 +27,7 @@ public class RedirectServiceImpl implements RedirectService {
     private final CampaignService campaignService;
     private final LocalRouteCache localRouteCache;
     private final RedisRouteCache redisRouteCache;
+    private final RouteSingleflight routeSingleflight;
     private final Clock clock;
 
     public RedirectServiceImpl(
@@ -33,25 +35,28 @@ public class RedirectServiceImpl implements RedirectService {
             CampaignService campaignService,
             LocalRouteCache localRouteCache,
             RedisRouteCache redisRouteCache,
+            RouteSingleflight routeSingleflight,
             Clock clock
     ) {
         this.trackingLinkService = trackingLinkService;
         this.campaignService = campaignService;
         this.localRouteCache = Objects.requireNonNull(localRouteCache, "localRouteCache must not be null");
         this.redisRouteCache = Objects.requireNonNull(redisRouteCache, "redisRouteCache must not be null");
+        this.routeSingleflight = Objects.requireNonNull(routeSingleflight, "routeSingleflight must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
     }
 
     /**
-     * 按 L1 Caffeine -> L2 Redis -> MySQL 三级链路解析路由快照，并逐级回填缓存：
-     * 1. L1 命中：0 次查 Redis、0 次查 MySQL，直接校验状态与时间窗后返回；
-     * 2. L1 未命中但 L2 命中：0 次查 MySQL，先回填本机 L1，再校验返回；
-     * 3. L1 与 L2 均未命中：回源 MySQL（404 不回填任何缓存），依次回填 L2 与 L1 后校验返回。
+     * 按 L1 Caffeine -> 单机 Singleflight 合并 -> L2 Redis -> MySQL 链路解析路由快照，并逐级回填缓存：
+     * 1. L1 命中：零锁、0 次查 Redis、0 次查 MySQL，直接校验状态与时间窗后返回；
+     * 2. L1 未命中：按 {@code shortCode} 进入单机 Singleflight 合并同机并发回源，仅由领跑线程执行 L2/DB 回源；
+     * 3. 领跑线程回源（L2 命中回填 L1，L2 未命中查 MySQL 并依次回填 L2 与 L1，404 不回填任何缓存），
+     *    全部线程共享同一快照后独立校验状态与时间窗返回。
      */
     @Override
     public RedirectTarget resolve(String shortCode) {
         RouteSnapshot snapshot = localRouteCache.get(shortCode)
-                .orElseGet(() -> loadFromL2OrDatabase(shortCode));
+                .orElseGet(() -> routeSingleflight.execute(shortCode, () -> loadFromL2OrDatabase(shortCode)));
 
         return validateAndBuildTarget(snapshot);
     }

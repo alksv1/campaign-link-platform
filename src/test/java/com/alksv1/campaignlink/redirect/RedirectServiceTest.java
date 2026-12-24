@@ -6,6 +6,7 @@ import com.alksv1.campaignlink.campaign.mapper.CampaignMapper;
 import com.alksv1.campaignlink.campaign.service.CampaignService;
 import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
+import com.alksv1.campaignlink.redirect.cache.RouteSingleflight;
 import com.alksv1.campaignlink.redirect.dto.RedirectTarget;
 import com.alksv1.campaignlink.redirect.exception.RedirectUnavailableException;
 import com.alksv1.campaignlink.redirect.service.RedirectService;
@@ -66,6 +67,9 @@ class RedirectServiceTest {
     private RedisRouteCache redisRouteCache;
 
     @Autowired
+    private RouteSingleflight routeSingleflight;
+
+    @Autowired
     private RedirectService springRedirectService;
 
     private RedirectService redirectService;
@@ -73,7 +77,7 @@ class RedirectServiceTest {
     @BeforeEach
     void setUp() {
         redirectService = new RedirectServiceImpl(
-                trackingLinkService, campaignService, localRouteCache, redisRouteCache, FIXED_CLOCK
+                trackingLinkService, campaignService, localRouteCache, redisRouteCache, routeSingleflight, FIXED_CLOCK
         );
     }
 
@@ -137,7 +141,12 @@ class RedirectServiceTest {
         when(mockedCampaignService.getById(999L)).thenThrow(new CampaignNotFoundException(999L));
 
         RedirectService isolatedService = new RedirectServiceImpl(
-                mockedTrackingLinkService, mockedCampaignService, localRouteCache, redisRouteCache, FIXED_CLOCK
+                mockedTrackingLinkService,
+                mockedCampaignService,
+                localRouteCache,
+                redisRouteCache,
+                routeSingleflight,
+                FIXED_CLOCK
         );
 
         assertThatThrownBy(() -> isolatedService.resolve("Orphan01"))
