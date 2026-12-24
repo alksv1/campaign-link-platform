@@ -38,6 +38,41 @@ jobs:
       - name: Build and verify
         run: ./mvnw -B verify
 
+      - name: Publish JaCoCo coverage summary
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import xml.etree.ElementTree as ET
+
+          tree = ET.parse("target/site/jacoco/jacoco.xml")
+          root = tree.getroot()
+          counters = {c.attrib["type"]: c.attrib for c in root.findall("counter")}
+
+          print("## JaCoCo Test Coverage Summary\n")
+          print("| Metric | Covered | Missed | Total | Coverage |")
+          print("| --- | ---: | ---: | ---: | ---: |")
+          for metric, label in [
+              ("INSTRUCTION", "Instruction"),
+              ("LINE", "Line"),
+              ("BRANCH", "Branch"),
+          ]:
+              data = counters.get(metric)
+              if not data:
+                  continue
+              covered = int(data["covered"])
+              missed = int(data["missed"])
+              total = covered + missed
+              pct = f"{(covered / total * 100):.2f}%" if total > 0 else "N/A"
+              print(f"| {label} | {covered} | {missed} | {total} | {pct} |")
+          EOF
+
+      - name: Upload JaCoCo coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: jacoco-coverage-report
+          path: target/site/jacoco/**
+          retention-days: 7
+          if-no-files-found: error
+
       - name: Upload application JAR
         uses: actions/upload-artifact@v4
         with:
