@@ -132,7 +132,6 @@ class RedirectServiceCacheTest {
                 10L, 20L, "L1Hit001", "douyin", "https://example.com/l1-cached-target"
         ));
         verifyNoInteractions(redisRouteCache, mockedTrackingLinkService, mockedCampaignService);
-        verify(localRouteCache, never()).put(any());
         verify(localRouteCache, never()).putIfUnchanged(any(), anyLong());
     }
 
@@ -159,7 +158,6 @@ class RedirectServiceCacheTest {
                 .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo(expectedCode));
 
         verifyNoInteractions(redisRouteCache, mockedTrackingLinkService, mockedCampaignService);
-        verify(localRouteCache, never()).put(any());
         verify(localRouteCache, never()).putIfUnchanged(any(), anyLong());
     }
 
@@ -187,7 +185,6 @@ class RedirectServiceCacheTest {
                 .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo(expectedCode));
 
         verifyNoInteractions(redisRouteCache, mockedTrackingLinkService, mockedCampaignService);
-        verify(localRouteCache, never()).put(any());
         verify(localRouteCache, never()).putIfUnchanged(any(), anyLong());
     }
 
@@ -220,7 +217,6 @@ class RedirectServiceCacheTest {
                 .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo("CAMPAIGN_EXPIRED"));
 
         verifyNoInteractions(redisRouteCache, mockedTrackingLinkService, mockedCampaignService);
-        verify(localRouteCache, never()).put(any());
         verify(localRouteCache, never()).putIfUnchanged(any(), anyLong());
     }
 
@@ -399,7 +395,6 @@ class RedirectServiceCacheTest {
                 .isInstanceOf(TrackingLinkNotFoundException.class);
         verifyNoInteractions(campaignMapper);
         verify(redisRouteCache, never()).put(any());
-        verify(localRouteCache, never()).put(any());
         verify(localRouteCache, never()).putIfUnchanged(any(), anyLong());
 
         when(localRouteCache.get("AbCd1234")).thenReturn(Optional.empty());
@@ -411,7 +406,6 @@ class RedirectServiceCacheTest {
                 .isInstanceOf(TrackingLinkNotFoundException.class);
         verifyNoInteractions(campaignMapper);
         verify(redisRouteCache, never()).put(any());
-        verify(localRouteCache, never()).put(any());
         verify(localRouteCache, never()).putIfUnchanged(any(), anyLong());
 
         when(localRouteCache.get("Orphan01")).thenReturn(Optional.empty());
@@ -423,7 +417,6 @@ class RedirectServiceCacheTest {
         assertThatThrownBy(() -> redirectService.resolve("Orphan01"))
                 .isInstanceOf(CampaignNotFoundException.class);
         verify(redisRouteCache, never()).put(any());
-        verify(localRouteCache, never()).put(any());
         verify(localRouteCache, never()).putIfUnchanged(any(), anyLong());
     }
 

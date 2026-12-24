@@ -33,8 +33,7 @@ class LocalRouteCacheTest {
         L1RouteCacheProperties disabledProps = new L1RouteCacheProperties(false, 10000, 30);
         LocalRouteCache cache = new LocalRouteCache(disabledProps, meterRegistry, fakeTicker);
 
-        cache.put(sampleSnapshot("AbCd1234"));
-        assertThat(cache.putIfUnchanged(sampleSnapshot("AbCd1234"), cache.currentInvalidationGeneration())).isFalse();
+        assertThat(putCurrent(cache, sampleSnapshot("AbCd1234"))).isFalse();
         assertThat(cache.get("AbCd1234")).isEmpty();
         cache.evict("AbCd1234");
         cache.evictAll(List.of("AbCd1234", "EfGh5678"));
@@ -59,11 +58,11 @@ class LocalRouteCacheTest {
         assertThat(cache.get("")).isEmpty();
         assertThat(cache.get("   ")).isEmpty();
 
-        cache.put(null);
-        cache.put(sampleSnapshot("   "));
+        assertThat(putCurrent(cache, null)).isFalse();
+        assertThat(putCurrent(cache, sampleSnapshot("   "))).isFalse();
 
         RouteSnapshot snapshot = sampleSnapshot("Hit00001");
-        cache.put(snapshot);
+        assertThat(putCurrent(cache, snapshot)).isTrue();
         cache.cleanUp();
 
         Optional<RouteSnapshot> cached = cache.get("Hit00001");
@@ -80,7 +79,7 @@ class LocalRouteCacheTest {
         LocalRouteCache cache = new LocalRouteCache(props, meterRegistry, fakeTicker);
 
         RouteSnapshot snapshot = sampleSnapshot("Ttl00001");
-        cache.put(snapshot);
+        assertThat(putCurrent(cache, snapshot)).isTrue();
 
         // 29 秒时仍应命中 L1
         advanceBy(Duration.ofSeconds(29));
@@ -101,7 +100,7 @@ class LocalRouteCacheTest {
         LocalRouteCache cache = new LocalRouteCache(props, meterRegistry, fakeTicker);
 
         for (int i = 1; i <= 10; i++) {
-            cache.put(sampleSnapshot(String.format("Cap%05d", i)));
+            assertThat(putCurrent(cache, sampleSnapshot(String.format("Cap%05d", i)))).isTrue();
         }
         cache.cleanUp();
 
@@ -120,8 +119,8 @@ class LocalRouteCacheTest {
         L1RouteCacheProperties props = new L1RouteCacheProperties(true, 100, 30);
         LocalRouteCache cache = new LocalRouteCache(props, meterRegistry, fakeTicker);
 
-        cache.put(sampleSnapshot("Evict001"));
-        cache.put(sampleSnapshot("Keep0001"));
+        assertThat(putCurrent(cache, sampleSnapshot("Evict001"))).isTrue();
+        assertThat(putCurrent(cache, sampleSnapshot("Keep0001"))).isTrue();
 
         cache.evict(null);
         cache.evict("");
@@ -143,9 +142,9 @@ class LocalRouteCacheTest {
         L1RouteCacheProperties props = new L1RouteCacheProperties(true, 100, 30);
         LocalRouteCache cache = new LocalRouteCache(props, meterRegistry, fakeTicker);
 
-        cache.put(sampleSnapshot("Code0001"));
-        cache.put(sampleSnapshot("Code0002"));
-        cache.put(sampleSnapshot("Code0003"));
+        assertThat(putCurrent(cache, sampleSnapshot("Code0001"))).isTrue();
+        assertThat(putCurrent(cache, sampleSnapshot("Code0002"))).isTrue();
+        assertThat(putCurrent(cache, sampleSnapshot("Code0003"))).isTrue();
 
         cache.evictAll(null);
         cache.evictAll(List.of());
@@ -233,6 +232,10 @@ class LocalRouteCacheTest {
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new L1RouteCacheProperties(true, 10000, -5))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private static boolean putCurrent(LocalRouteCache cache, RouteSnapshot snapshot) {
+        return cache.putIfUnchanged(snapshot, cache.currentInvalidationGeneration());
     }
 
     private void advanceBy(Duration duration) {

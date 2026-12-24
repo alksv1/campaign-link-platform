@@ -107,19 +107,7 @@ public class LocalRouteCache {
     }
 
     /**
-     * 回填本机 L1 Caffeine 缓存；仅在启用且短码有效时写入，404 场景不回填。
-     */
-    public void put(RouteSnapshot snapshot) {
-        if (!properties.enabled() || snapshot == null || snapshot.shortCode() == null || snapshot.shortCode().isBlank()) {
-            return;
-        }
-        synchronized (invalidationLock) {
-            cache.put(snapshot.shortCode(), snapshot);
-        }
-    }
-
-    /**
-     * 仅在失效代次未发生变化时回填 L1 缓存，防止 L1 MISS 读到的旧快照在写失效（evict / evictAll）后复活进本机缓存。
+     * 仅在失效代次未发生变化时回填 L1 缓存（L1 唯一写入入口），防止 L1 MISS 读到的旧快照在写失效（evict / evictAll）后复活进本机缓存。
      *
      * @param snapshot           从 L2 或 MySQL 加载到的路由快照
      * @param expectedGeneration 访问 L2/MySQL 前通过 {@link #currentInvalidationGeneration()} 采样的代次
