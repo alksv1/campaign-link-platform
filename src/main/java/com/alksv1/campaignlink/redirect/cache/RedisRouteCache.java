@@ -71,8 +71,8 @@ public class RedisRouteCache {
             bypassCounter.increment();
             return Optional.empty();
         }
-        if (shortCode == null || shortCode.isEmpty()) {
-            missCounter.increment();
+        // 非法空白短码直接短路返回，不触碰 Redis 也不计入 miss，避免拉低真实缓存命中率
+        if (shortCode == null || shortCode.isBlank()) {
             return Optional.empty();
         }
 
@@ -108,7 +108,7 @@ public class RedisRouteCache {
     }
 
     public void put(RouteSnapshot snapshot) {
-        if (!properties.enabled() || snapshot == null || snapshot.shortCode() == null || snapshot.shortCode().isEmpty()) {
+        if (!properties.enabled() || snapshot == null || snapshot.shortCode() == null || snapshot.shortCode().isBlank()) {
             return;
         }
 

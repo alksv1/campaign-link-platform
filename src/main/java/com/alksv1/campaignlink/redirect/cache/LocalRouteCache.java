@@ -85,8 +85,8 @@ public class LocalRouteCache {
             bypassCounter.increment();
             return Optional.empty();
         }
+        // 非法空白短码直接短路返回，不计入 miss，避免污染真实缓存命中率
         if (shortCode == null || shortCode.isBlank()) {
-            missCounter.increment();
             return Optional.empty();
         }
 
