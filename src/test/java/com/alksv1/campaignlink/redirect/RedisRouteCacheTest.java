@@ -147,6 +147,36 @@ class RedisRouteCacheTest {
     }
 
     @Test
+    void skipsRedisReadAndMetricsWhenGetReceivesNullOrBlankShortCode() {
+        L2RouteCacheProperties props = new L2RouteCacheProperties(true, "cl:route:", 300, 60);
+        RedisRouteCache cache = new RedisRouteCache(stringRedisTemplate, objectMapper, props, meterRegistry);
+
+        assertThat(cache.get(null)).isEmpty();
+        assertThat(cache.get("")).isEmpty();
+        assertThat(cache.get("   ")).isEmpty();
+
+        verifyNoInteractions(stringRedisTemplate);
+        assertThat(requestCount("hit")).isZero();
+        assertThat(requestCount("miss")).isZero();
+        assertThat(requestCount("bypass")).isZero();
+        assertThat(requestCount("error")).isZero();
+    }
+
+    @Test
+    void skipsRedisWriteWhenPutReceivesNullOrBlankShortCode() {
+        L2RouteCacheProperties props = new L2RouteCacheProperties(true, "cl:route:", 300, 60);
+        RedisRouteCache cache = new RedisRouteCache(stringRedisTemplate, objectMapper, props, meterRegistry);
+
+        cache.put(null);
+        cache.put(sampleSnapshot(null, null, null));
+        cache.put(sampleSnapshot("", null, null));
+        cache.put(sampleSnapshot("   ", null, null));
+
+        verifyNoInteractions(stringRedisTemplate);
+        assertThat(writeFailedCount()).isZero();
+    }
+
+    @Test
     void computesTtlWithinConfiguredJitterRangeAndSupportsZeroJitter() {
         when(stringRedisTemplate.opsForValue()).thenReturn(valueOperations);
         L2RouteCacheProperties jitterProps = new L2RouteCacheProperties(true, "cl:route:", 300, 60);

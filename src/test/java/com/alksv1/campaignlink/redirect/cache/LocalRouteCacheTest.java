@@ -49,6 +49,21 @@ class LocalRouteCacheTest {
     }
 
     @Test
+    void skipsMetricsWhenGetReceivesNullOrBlankShortCode() {
+        L1RouteCacheProperties props = new L1RouteCacheProperties(true, 100, 30);
+        LocalRouteCache cache = new LocalRouteCache(props, meterRegistry, fakeTicker);
+
+        assertThat(cache.get(null)).isEmpty();
+        assertThat(cache.get("")).isEmpty();
+        assertThat(cache.get("   ")).isEmpty();
+
+        assertThat(requestCount("hit")).isZero();
+        assertThat(requestCount("miss")).isZero();
+        assertThat(requestCount("bypass")).isZero();
+        assertThat(cacheSize()).isZero();
+    }
+
+    @Test
     void recordsHitAndMissMetricsAndTracksEstimatedSizeGauge() {
         L1RouteCacheProperties props = new L1RouteCacheProperties(true, 100, 30);
         LocalRouteCache cache = new LocalRouteCache(props, meterRegistry, fakeTicker);
@@ -68,7 +83,7 @@ class LocalRouteCacheTest {
         Optional<RouteSnapshot> cached = cache.get("Hit00001");
         assertThat(cached).contains(snapshot);
         assertThat(requestCount("hit")).isEqualTo(1.0);
-        assertThat(requestCount("miss")).isEqualTo(4.0);
+        assertThat(requestCount("miss")).isEqualTo(1.0);
         assertThat(requestCount("bypass")).isZero();
         assertThat(cacheSize()).isEqualTo(1.0);
     }
