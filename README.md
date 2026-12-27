@@ -257,6 +257,7 @@ curl -sS http://localhost:8080/api/campaigns/1/stats
 
 当前仓库内置的默认 Compose 凭据、免鉴权管理接口与默认开放的 Scalar 文档仅用于本地开发和基准压测演练。生产环境部署时请注意以下边界与加固项：
 
+- **默认本地回环监听**：仓库内默认 Compose 文件仅将宿主机端口绑定至 `127.0.0.1` 回环地址，避免本地服务无意暴露到局域网或公网。
 - **管理接口认证授权**：在网关层为管理类接口（`/api/**`）接入认证与授权，避免管理面直接暴露公网。
 - **外部 Secret 注入**：通过外部 Secret 管理系统注入数据库凭据，避免使用默认 Compose 凭据或明文配置。
 - **关闭文档端点**：通过 `SPRINGDOC_ENABLED=false` 与 `SCALAR_ENABLED=false` 关闭 OpenAPI 与 Scalar 文档端点。
