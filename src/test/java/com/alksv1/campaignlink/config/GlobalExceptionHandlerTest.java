@@ -1,5 +1,6 @@
 package com.alksv1.campaignlink.config;
 
+import com.alksv1.campaignlink.redirect.exception.RedirectUnavailableException;
 import jakarta.validation.ConstraintViolation;
 import jakarta.validation.ConstraintViolationException;
 import jakarta.validation.Validator;
@@ -9,6 +10,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -24,6 +26,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -68,6 +71,11 @@ class GlobalExceptionHandlerTest {
             @GetMapping("/unexpected")
             String unexpected() {
                 throw new IllegalStateException("SQL error: SELECT secret_token FROM internal_table [com.alksv1.InternalDao]");
+            }
+
+            @GetMapping("/redirect-unavailable")
+            String redirectUnavailable() {
+                throw RedirectUnavailableException.campaignNotActive("PAUSED");
             }
         }
 
@@ -191,5 +199,18 @@ class GlobalExceptionHandlerTest {
 
         mvc.perform(delete("/api/campaigns"))
                 .andExpect(status().isMethodNotAllowed());
+    }
+
+    @Test
+    void returns410WithNoStoreAndProblemDetailForRedirectUnavailable() throws Exception {
+        mvc.perform(get("/test/errors/redirect-unavailable"))
+                .andExpect(status().isGone())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
+                .andExpect(header().doesNotExist(HttpHeaders.LOCATION))
+                .andExpect(jsonPath("$.title").value("Gone"))
+                .andExpect(jsonPath("$.status").value(410))
+                .andExpect(jsonPath("$.code").value("CAMPAIGN_PAUSED"))
+                .andExpect(jsonPath("$.detail").value("活动已暂停，当前状态为 PAUSED"));
     }
 }
