@@ -6,6 +6,7 @@ import com.alksv1.campaignlink.campaign.mapper.CampaignMapper;
 import com.alksv1.campaignlink.campaign.service.CampaignService;
 import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
+import com.alksv1.campaignlink.redirect.cache.RouteDistributedLock;
 import com.alksv1.campaignlink.redirect.cache.RouteSingleflight;
 import com.alksv1.campaignlink.redirect.dto.RedirectTarget;
 import com.alksv1.campaignlink.redirect.exception.RedirectUnavailableException;
@@ -39,7 +40,8 @@ import static org.mockito.Mockito.when;
         "spring.datasource.username=sa",
         "spring.datasource.password=",
         "campaign-link.cache.l1.enabled=false",
-        "campaign-link.cache.l2.enabled=false"
+        "campaign-link.cache.l2.enabled=false",
+        "campaign-link.cache.lock.enabled=false"
 })
 @Transactional
 class RedirectServiceTest {
@@ -70,6 +72,9 @@ class RedirectServiceTest {
     private RouteSingleflight routeSingleflight;
 
     @Autowired
+    private RouteDistributedLock routeDistributedLock;
+
+    @Autowired
     private RedirectService springRedirectService;
 
     private RedirectService redirectService;
@@ -77,7 +82,13 @@ class RedirectServiceTest {
     @BeforeEach
     void setUp() {
         redirectService = new RedirectServiceImpl(
-                trackingLinkService, campaignService, localRouteCache, redisRouteCache, routeSingleflight, FIXED_CLOCK
+                trackingLinkService,
+                campaignService,
+                localRouteCache,
+                redisRouteCache,
+                routeSingleflight,
+                routeDistributedLock,
+                FIXED_CLOCK
         );
     }
 
@@ -146,6 +157,7 @@ class RedirectServiceTest {
                 localRouteCache,
                 redisRouteCache,
                 routeSingleflight,
+                routeDistributedLock,
                 FIXED_CLOCK
         );
 

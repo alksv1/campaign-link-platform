@@ -40,7 +40,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "spring.datasource.username=sa",
         "spring.datasource.password=",
         "campaign-link.cache.l1.enabled=false",
-        "campaign-link.cache.l2.enabled=false"
+        "campaign-link.cache.l2.enabled=false",
+        "campaign-link.cache.lock.enabled=false"
 })
 @AutoConfigureMockMvc
 @Transactional

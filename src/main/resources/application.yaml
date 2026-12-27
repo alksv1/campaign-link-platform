@@ -71,3 +71,9 @@ campaign-link:
       jitter-seconds: ${CACHE_L2_JITTER_SECONDS:60}
     singleflight:
       enabled: ${SINGLEFLIGHT_ENABLED:true}
+    lock:
+      enabled: ${CACHE_LOCK_ENABLED:true}
+      key-prefix: "cl:lock:route:"
+      lease-ms: ${CACHE_LOCK_LEASE_MS:3000}
+      retry-max-attempts: ${CACHE_LOCK_RETRY_MAX_ATTEMPTS:5}
+      retry-wait-ms: ${CACHE_LOCK_RETRY_WAIT_MS:30}

@@ -204,8 +204,8 @@ echo "Final GET /api/campaigns/${CREATED_ID}/stats response: ${FINAL_STATS_BODY}
 printf '%s' "${FINAL_STATS_BODY}" | jq -e --argjson id "${CREATED_ID}" \
   '.campaignId == $id and .totalClicks == 3 and (.channelStats | length == 1) and .channelStats[0].channel == "douyin" and .channelStats[0].clicks == 3' > /dev/null
 
-if grep -E "WARN.*LocalRouteCache|ERROR.*LocalRouteCache|WARN.*RedisRouteCache|ERROR.*RedisRouteCache|WARN.*RouteCacheInvalidationListener|ERROR.*RouteCacheInvalidationListener|L2 Redis 路由缓存|L1 本地路由缓存" "${APP_LOG}"; then
-  echo "Unexpected L1/L2 route cache warning/error found in application log!"
+if grep -E "WARN.*LocalRouteCache|ERROR.*LocalRouteCache|WARN.*RedisRouteCache|ERROR.*RedisRouteCache|WARN.*RouteCacheInvalidationListener|ERROR.*RouteCacheInvalidationListener|WARN.*RouteDistributedLock|ERROR.*RouteDistributedLock|L2 Redis 路由缓存|L1 本地路由缓存|路由分布式锁" "${APP_LOG}"; then
+  echo "Unexpected L1/L2 route cache or distributed lock warning/error found in application log!"
   exit 1
 fi
 
