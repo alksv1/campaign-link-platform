@@ -53,6 +53,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -87,6 +88,7 @@ class RedirectServiceCacheTest {
     void setUp() {
         routeSingleflight = new RouteSingleflight(new SingleflightProperties(true), new SimpleMeterRegistry());
         recordedBackoffWaits = new ArrayList<>();
+        lenient().when(redisRouteCache.isEnabled()).thenReturn(true);
         redirectService = new RedirectServiceImpl(
                 routeSnapshotMapper,
                 localRouteCache,
@@ -708,6 +710,103 @@ class RedirectServiceCacheTest {
         verify(routeDistributedLock, never()).recordFallback();
         verify(routeDistributedLock, never()).release(any(), any());
         verify(routeSnapshotMapper, times(1)).selectByShortCode("ContEr01");
+    }
+
+    @Test
+    void bypassesDistributedLockCompletelyWhenL2CacheIsDisabled() {
+        when(localRouteCache.get("L2Off001")).thenReturn(Optional.empty());
+        when(localRouteCache.currentInvalidationGeneration()).thenReturn(61L);
+        when(redisRouteCache.get("L2Off001")).thenReturn(Optional.empty());
+        when(redisRouteCache.isEnabled()).thenReturn(false);
+        RouteSnapshot expectedSnapshot = new RouteSnapshot(
+                23L, 33L, "L2Off001", "wechat", "https://example.com/l2-off-db",
+                "ACTIVE", "ACTIVE", FIXED_NOW.minusDays(1), FIXED_NOW.plusDays(1)
+        );
+        when(routeSnapshotMapper.selectByShortCode("L2Off001")).thenReturn(expectedSnapshot);
+
+        RedirectTarget target = redirectService.resolve("L2Off001");
+
+        assertThat(target).isEqualTo(new RedirectTarget(
+                23L, 33L, "L2Off001", "wechat", "https://example.com/l2-off-db"
+        ));
+        verifyNoInteractions(routeDistributedLock);
+        assertThat(recordedBackoffWaits).isEmpty();
+
+        InOrder order = inOrder(localRouteCache, redisRouteCache, routeSnapshotMapper);
+        order.verify(localRouteCache).get("L2Off001");
+        order.verify(localRouteCache).currentInvalidationGeneration();
+        order.verify(redisRouteCache).get("L2Off001");
+        order.verify(redisRouteCache).isEnabled();
+        order.verify(routeSnapshotMapper).selectByShortCode("L2Off001");
+        order.verify(redisRouteCache).put(expectedSnapshot);
+        order.verify(localRouteCache).putIfUnchanged(expectedSnapshot, 61L);
+        verify(routeSnapshotMapper, times(1)).selectByShortCode("L2Off001");
+    }
+
+    @Test
+    void skipsRedisLockAndBackoffWithRealDisabledL2CacheEvenWhenLockIsEnabled() {
+        StringRedisTemplate untouchedTemplate = mock(StringRedisTemplate.class);
+        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+        LocalRouteCache realLocalCache = new LocalRouteCache(
+                new L1RouteCacheProperties(true, 1000, 30),
+                meterRegistry
+        );
+        RedisRouteCache disabledRedisCache = new RedisRouteCache(
+                untouchedTemplate,
+                JsonMapper.builder().build(),
+                new L2RouteCacheProperties(false, "cl:route:", 300, 60),
+                meterRegistry
+        );
+        RouteSingleflight realSingleflight = new RouteSingleflight(
+                new SingleflightProperties(true),
+                meterRegistry
+        );
+        RouteDistributedLock enabledDistributedLock = new RouteDistributedLock(
+                untouchedTemplate,
+                new DistributedLockProperties(true, "cl:lock:route:", 3000, 5, 30),
+                meterRegistry
+        );
+        RedirectService serviceWithRealCaches = new RedirectServiceImpl(
+                routeSnapshotMapper,
+                realLocalCache,
+                disabledRedisCache,
+                realSingleflight,
+                enabledDistributedLock,
+                FIXED_CLOCK,
+                recordedBackoffWaits::add
+        );
+
+        when(routeSnapshotMapper.selectByShortCode("L2Off002"))
+                .thenReturn(new RouteSnapshot(
+                        24L, 34L, "L2Off002", "douyin", "https://example.com/l2-off-real",
+                        "ACTIVE", "ACTIVE", FIXED_NOW.minusDays(1), FIXED_NOW.plusDays(1)
+                ));
+
+        RedirectTarget first = serviceWithRealCaches.resolve("L2Off002");
+        RedirectTarget second = serviceWithRealCaches.resolve("L2Off002");
+
+        assertThat(first).isEqualTo(new RedirectTarget(
+                24L, 34L, "L2Off002", "douyin", "https://example.com/l2-off-real"
+        ));
+        assertThat(second).isEqualTo(first);
+        verifyNoInteractions(untouchedTemplate);
+        assertThat(recordedBackoffWaits).isEmpty();
+        verify(routeSnapshotMapper, times(1)).selectByShortCode("L2Off002");
+        assertThat(meterRegistry.get(LocalRouteCache.REQUESTS_METRIC)
+                .tag(LocalRouteCache.RESULT_TAG, "miss").counter().count()).isEqualTo(1.0);
+        assertThat(meterRegistry.get(LocalRouteCache.REQUESTS_METRIC)
+                .tag(LocalRouteCache.RESULT_TAG, "hit").counter().count()).isEqualTo(1.0);
+        assertThat(meterRegistry.get(RedisRouteCache.REQUESTS_METRIC)
+                .tag(RedisRouteCache.RESULT_TAG, "bypass").counter().count()).isEqualTo(1.0);
+        assertThat(meterRegistry.get(RouteDistributedLock.ACQUIRE_REQUESTS_METRIC)
+                .tag(RouteDistributedLock.RESULT_TAG, "acquired").counter().count()).isZero();
+        assertThat(meterRegistry.get(RouteDistributedLock.ACQUIRE_REQUESTS_METRIC)
+                .tag(RouteDistributedLock.RESULT_TAG, "contended").counter().count()).isZero();
+        assertThat(meterRegistry.get(RouteDistributedLock.ACQUIRE_REQUESTS_METRIC)
+                .tag(RouteDistributedLock.RESULT_TAG, "bypass").counter().count()).isZero();
+        assertThat(meterRegistry.get(RouteDistributedLock.ACQUIRE_REQUESTS_METRIC)
+                .tag(RouteDistributedLock.RESULT_TAG, "error").counter().count()).isZero();
+        assertThat(meterRegistry.get(RouteDistributedLock.FALLBACK_METRIC).counter().count()).isZero();
     }
 
     @Test

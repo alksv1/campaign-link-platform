@@ -74,8 +74,9 @@ public class RedirectServiceImpl implements RedirectService {
      * 链路解析路由快照，并逐级回填缓存：
      * 1. L1 命中：零锁、0 次查 Redis、0 次查 MySQL，直接校验状态与时间窗后返回；
      * 2. L1 未命中：按 {@code shortCode} 进入单机 Singleflight 合并同机并发回源，仅由领跑线程执行后续链路；
-     * 3. 领跑线程先查 L2 Redis，命中则直接回填 L1 返回（完全不触碰分布式锁）；
-     * 4. L2 未命中时争抢跨实例分布式锁：持锁后 Double-Check L2 再回源 MySQL 并在 {@code finally} 原子释放锁，
+     * 3. 领跑线程先查 L2 Redis，命中则直接回填 L1 返回（完全不触碰分布式锁）；若 L2 缓存开关已关闭，
+     *    则在记录 L2 bypass 后直接跳过分布式锁回源 MySQL，避免竞争实例退避后反复 Double-Check 已旁路的 L2；
+     * 4. L2 开启且未命中时争抢跨实例分布式锁：持锁后 Double-Check L2 再回源 MySQL 并在 {@code finally} 原子释放锁，
      *    竞争失败则有界短暂退避 + 重查 L2 + 重试抢锁，Redis 故障或重试耗尽时 fail-open 回源保障 302 可用性。
      */
     @Override
@@ -94,6 +95,11 @@ public class RedirectServiceImpl implements RedirectService {
         if (cached.isPresent()) {
             localRouteCache.putIfUnchanged(cached.get(), generation);
             return cached.get();
+        }
+        // L2 Redis 缓存已关闭时跳过跨实例分布式锁：持锁回源不会回填共享 L2，
+        // 竞争实例退避后 Double-Check L2 也必然继续旁路为空，直接回源可避免白白浪费退避延迟。
+        if (!redisRouteCache.isEnabled()) {
+            return loadFromDatabaseAndPopulateCaches(shortCode, generation);
         }
 
         // L2 MISS：尝试获取跨实例原生 Redis 分布式锁，防止多实例并发回源击穿 MySQL
