@@ -162,4 +162,59 @@ class TrackingLinkServiceTest {
 
         verifyNoInteractions(campaignService, shortCodeGenerator, trackingLinkMapper);
     }
+
+    @Test
+    void returnsTrackingLinkWhenShortCodeMatchesExactly() {
+        TrackingLink persisted = createTrackingLink("DyCode01");
+        when(trackingLinkMapper.selectByShortCode("DyCode01")).thenReturn(persisted);
+
+        TrackingLinkResponse response = trackingLinkService.getByShortCode("DyCode01");
+
+        assertThat(response.id()).isEqualTo(20L);
+        assertThat(response.shortCode()).isEqualTo("DyCode01");
+    }
+
+    @Test
+    void throwsNotFoundWhenMapperReturnsNullForShortCode() {
+        when(trackingLinkMapper.selectByShortCode("NoSuch01")).thenReturn(null);
+
+        assertThatThrownBy(() -> trackingLinkService.getByShortCode("NoSuch01"))
+                .isInstanceOf(TrackingLinkNotFoundException.class)
+                .hasMessageContaining("NoSuch01");
+    }
+
+    @Test
+    void throwsNotFoundWhenShortCodeHasTrailingSpaceDespiteMapperReturningPaddedMatch() {
+        // Simulate MySQL utf8mb4_bin PAD SPACE semantics where 'DyCode01 ' matches 'DyCode01'
+        TrackingLink persisted = createTrackingLink("DyCode01");
+        when(trackingLinkMapper.selectByShortCode("DyCode01 ")).thenReturn(persisted);
+
+        assertThatThrownBy(() -> trackingLinkService.getByShortCode("DyCode01 "))
+                .isInstanceOf(TrackingLinkNotFoundException.class)
+                .hasMessageContaining("DyCode01 ");
+    }
+
+    @Test
+    void throwsNotFoundWhenShortCodeCaseMismatchesMapperResult() {
+        TrackingLink persisted = createTrackingLink("DyCode01");
+        when(trackingLinkMapper.selectByShortCode("dycode01")).thenReturn(persisted);
+
+        assertThatThrownBy(() -> trackingLinkService.getByShortCode("dycode01"))
+                .isInstanceOf(TrackingLinkNotFoundException.class)
+                .hasMessageContaining("dycode01");
+    }
+
+    private TrackingLink createTrackingLink(String shortCode) {
+        LocalDateTime now = LocalDateTime.of(2026, 6, 15, 12, 0, 0);
+        TrackingLink link = new TrackingLink();
+        link.setId(20L);
+        link.setCampaignId(10L);
+        link.setChannel("douyin");
+        link.setShortCode(shortCode);
+        link.setTargetUrl("https://example.com/landing");
+        link.setStatus("ACTIVE");
+        link.setCreatedAt(now);
+        link.setUpdatedAt(now);
+        return link;
+    }
 }

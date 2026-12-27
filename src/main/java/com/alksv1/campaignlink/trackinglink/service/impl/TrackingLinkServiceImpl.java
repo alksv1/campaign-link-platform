@@ -22,6 +22,7 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.List;
+import java.util.Objects;
 
 @Service
 public class TrackingLinkServiceImpl implements TrackingLinkService {
@@ -93,7 +94,7 @@ public class TrackingLinkServiceImpl implements TrackingLinkService {
     @Override
     public TrackingLinkResponse getByShortCode(String shortCode) {
         TrackingLink trackingLink = trackingLinkMapper.selectByShortCode(shortCode);
-        if (trackingLink == null) {
+        if (trackingLink == null || !Objects.equals(shortCode, trackingLink.getShortCode())) {
             throw new TrackingLinkNotFoundException(shortCode);
         }
         return TrackingLinkResponse.from(trackingLink);

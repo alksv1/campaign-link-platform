@@ -356,6 +356,28 @@ class TrackingLinkControllerTest {
     }
 
     @Test
+    void returnsNotFoundForShortCodeWithTrailingSpaceOrCaseMismatch() throws Exception {
+        long campaignId = createCampaign("短码精确匹配活动");
+        insertLink(campaignId, "wechat", "AbCd1234");
+
+        mvc.perform(get("/api/tracking-links/code/{shortCode}", "AbCd1234"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.shortCode").value("AbCd1234"));
+
+        mvc.perform(get("/api/tracking-links/code/{shortCode}", "AbCd1234 "))
+                .andExpect(status().isNotFound())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.code").value("TRACKING_LINK_NOT_FOUND"))
+                .andExpect(jsonPath("$.detail").value(containsString("AbCd1234 ")));
+
+        mvc.perform(get("/api/tracking-links/code/{shortCode}", "abcd1234"))
+                .andExpect(status().isNotFound())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.code").value("TRACKING_LINK_NOT_FOUND"))
+                .andExpect(jsonPath("$.detail").value(containsString("abcd1234")));
+    }
+
+    @Test
     void rejectsInvalidPathVariables() throws Exception {
         mvc.perform(post("/api/campaigns/0/tracking-links")
                         .contentType(MediaType.APPLICATION_JSON)
