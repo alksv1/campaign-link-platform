@@ -4,6 +4,7 @@ import com.alksv1.campaignlink.redirect.dto.RedirectTarget;
 import com.alksv1.campaignlink.redirect.service.RedirectService;
 import com.alksv1.campaignlink.stats.dto.ClickEventRecordCommand;
 import com.alksv1.campaignlink.stats.service.ClickEventRecorder;
+import com.alksv1.campaignlink.trackinglink.validation.TargetUrlNormalizer;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.headers.Header;
 import io.swagger.v3.oas.annotations.media.Content;
@@ -25,6 +26,8 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RestController;
+
+import java.net.URI;
 
 @Tag(name = "Redirect", description = "短链 302 跳转：校验短链与活动状态及时间窗口，返回 302 Found 并记录点击事件")
 @RestController
@@ -76,11 +79,23 @@ public class RedirectController {
             HttpServletRequest request
     ) {
         RedirectTarget target = redirectService.resolve(shortCode);
+        URI location = resolveRedirectLocation(target);
         recordClickSafely(target, request);
         return ResponseEntity.status(HttpStatus.FOUND)
-                .header(HttpHeaders.LOCATION, target.targetUrl())
+                .location(location)
                 .cacheControl(CacheControl.noStore())
                 .build();
+    }
+
+    private static URI resolveRedirectLocation(RedirectTarget target) {
+        try {
+            return TargetUrlNormalizer.toRedirectUri(target.targetUrl());
+        } catch (IllegalArgumentException exception) {
+            throw new IllegalStateException(
+                    "Invalid redirect target URL for shortCode=" + target.shortCode(),
+                    exception
+            );
+        }
     }
 
     private void recordClickSafely(RedirectTarget target, HttpServletRequest request) {

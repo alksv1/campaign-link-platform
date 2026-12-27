@@ -310,6 +310,52 @@ class TrackingLinkControllerTest {
     }
 
     @Test
+    void normalizesChineseTargetUrlToAsciiOnCreateAndPersistsEncodedUrl() throws Exception {
+        long campaignId = createCampaign("中文路径活动");
+        String expectedAsciiUrl = "https://example.com/%E6%B4%BB%E5%8A%A8?tag=%E6%98%A5%E6%8B%9B";
+
+        MvcResult createdResult = mvc.perform(post("/api/campaigns/{campaignId}/tracking-links", campaignId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"channel":"wechat","targetUrl":"https://example.com/活动?tag=春招","status":"ACTIVE"}
+                                """))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.targetUrl").value(expectedAsciiUrl))
+                .andReturn();
+
+        String location = createdResult.getResponse().getHeader("Location");
+        String shortCode = extractShortCode(createdResult.getResponse().getContentAsString());
+
+        mvc.perform(get(location))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.targetUrl").value(expectedAsciiUrl));
+
+        mvc.perform(get("/api/tracking-links/code/{shortCode}", shortCode))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.targetUrl").value(expectedAsciiUrl));
+    }
+
+    @Test
+    void rejectsTargetUrlWhenRawLengthIsWithinLimitButPercentEncodedLengthExceeds2048() throws Exception {
+        long campaignId = createCampaign("编码超长校验活动");
+        // Raw length = 20 + 250 = 270 (<= 2048), UTF-8 percent-encoded length = 20 + 250 * 9 = 2270 (> 2048)
+        String rawUrl = "https://example.com/" + "活".repeat(250);
+
+        mvc.perform(post("/api/campaigns/{campaignId}/tracking-links", campaignId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"channel\":\"wechat\",\"targetUrl\":\"" + rawUrl + "\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.status").value(400))
+                .andExpect(jsonPath("$.code").value("VALIDATION_FAILED"));
+
+        mvc.perform(get("/api/campaigns/{campaignId}/tracking-links", campaignId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items").isEmpty())
+                .andExpect(jsonPath("$.total").value(0));
+    }
+
+    @Test
     void rejectsInvalidPathVariables() throws Exception {
         mvc.perform(post("/api/campaigns/0/tracking-links")
                         .contentType(MediaType.APPLICATION_JSON)
