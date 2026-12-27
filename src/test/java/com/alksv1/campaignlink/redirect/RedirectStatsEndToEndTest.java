@@ -23,6 +23,7 @@ import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.head;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
@@ -289,6 +290,75 @@ class RedirectStatsEndToEndTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.totalClicks").value(0))
                 .andExpect(jsonPath("$.channelStats").isEmpty());
+    }
+
+    @Test
+    void doesNotIncrementStatsOnHeadRequestsWhileGetRequestsRecordNormally() throws Exception {
+        MvcResult campaignResult = mvc.perform(post("/api/campaigns")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "name": "HEAD 探测不计点击活动",
+                                  "status": "ACTIVE",
+                                  "startAt": "2026-06-14T00:00:00",
+                                  "endAt": "2026-06-20T23:59:59"
+                                }
+                                """))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long campaignId = extractLongField(campaignResult.getResponse().getContentAsString(), "id");
+
+        MvcResult linkResult = mvc.perform(post("/api/campaigns/{campaignId}/tracking-links", campaignId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "channel": "wechat",
+                                  "targetUrl": "https://example.com/head-check",
+                                  "status": "ACTIVE"
+                                }
+                                """))
+                .andExpect(status().isCreated())
+                .andReturn();
+        String shortCode = extractStringField(linkResult.getResponse().getContentAsString(), "shortCode");
+
+        mvc.perform(head("/r/{shortCode}", shortCode)
+                        .header(HttpHeaders.REFERER, "https://example.com/bot")
+                        .header(HttpHeaders.USER_AGENT, "UptimeProbe/1.0"))
+                .andExpect(status().isFound())
+                .andExpect(header().string(HttpHeaders.LOCATION, "https://example.com/head-check"))
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"));
+
+        mvc.perform(get("/api/campaigns/{campaignId}/stats", campaignId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalClicks").value(0))
+                .andExpect(jsonPath("$.channelStats").isEmpty());
+
+        mvc.perform(get("/r/{shortCode}", shortCode)
+                        .header(HttpHeaders.REFERER, "https://mp.weixin.qq.com/s/real-click")
+                        .header(HttpHeaders.USER_AGENT, "MicroMessenger/8.0"))
+                .andExpect(status().isFound())
+                .andExpect(header().string(HttpHeaders.LOCATION, "https://example.com/head-check"))
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"));
+
+        mvc.perform(head("/r/{shortCode}", shortCode)
+                        .header(HttpHeaders.USER_AGENT, "LinkPreviewBot/2.0"))
+                .andExpect(status().isFound())
+                .andExpect(header().string(HttpHeaders.LOCATION, "https://example.com/head-check"))
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"));
+
+        mvc.perform(get("/api/campaigns/{campaignId}/stats", campaignId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalClicks").value(1))
+                .andExpect(jsonPath("$.channelStats.length()").value(1))
+                .andExpect(jsonPath("$.channelStats[0].channel").value("wechat"))
+                .andExpect(jsonPath("$.channelStats[0].clicks").value(1));
+
+        Integer recordedCount = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM click_event WHERE campaign_id = ?",
+                Integer.class,
+                campaignId
+        );
+        assertThat(recordedCount).isEqualTo(1);
     }
 
     private static long extractLongField(String json, String fieldName) {
