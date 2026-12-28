@@ -179,8 +179,9 @@ def seed_tracking_links(
     campaign_id: int,
     count: int,
     target_url_prefix: str,
-) -> tuple[list[str], int]:
+) -> tuple[list[str], int, list[dict[str, int | str]]]:
     short_codes: list[str] = []
+    hot_links: list[dict[str, int | str]] = []
     activated_via_patch = 0
     prefix = target_url_prefix.rstrip("/")
 
@@ -233,9 +234,12 @@ def seed_tracking_links(
                 )
             activated_via_patch += 1
 
-        short_codes.append(str(short_code))
+        short_code_str = str(short_code)
+        short_codes.append(short_code_str)
+        if len(hot_links) < 10:
+            hot_links.append({"id": int(link_id), "shortCode": short_code_str})
 
-    return short_codes, activated_via_patch
+    return short_codes, activated_via_patch, hot_links
 
 
 def extract_tracking_link_count(
@@ -345,7 +349,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         wait_for_health(client, args.health_timeout)
         campaign_id, campaign_name = create_active_campaign(client)
-        short_codes, activated_via_patch = seed_tracking_links(
+        short_codes, activated_via_patch, hot_links = seed_tracking_links(
             client,
             campaign_id=campaign_id,
             count=args.count,
@@ -377,6 +381,7 @@ def main(argv: list[str] | None = None) -> int:
         "verified_count": verified_count,
         "activated_via_patch_count": activated_via_patch,
         "channels": list(CHANNELS),
+        "hotLinks": hot_links,
         "output": str(output_path),
         "elapsed_seconds": elapsed,
     }

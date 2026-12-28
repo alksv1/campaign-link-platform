@@ -18,7 +18,19 @@ on:
           - uniform
           - hotkey
           - penetration
+          - breakdown
           - all
+      cache_profile:
+        description: 'Cache and protection feature-flag preset (v0.2.0+; ignored by v0.1.0)'
+        required: false
+        default: 'default'
+        type: choice
+        options:
+          - default
+          - l2-only
+          - l2-protected
+          - l1-l2-unprotected
+          - mysql-only
       connections:
         description: 'Number of concurrent HTTP connections for wrk'
         required: true
@@ -53,6 +65,7 @@ jobs:
   benchmark:
     name: benchmark
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -62,6 +75,7 @@ jobs:
         env:
           IMAGE_TAG: ${{ inputs.image_tag }}
           SCENARIO_PRESET: ${{ inputs.scenario }}
+          CACHE_PROFILE: ${{ inputs.cache_profile }}
           CONNECTIONS: ${{ inputs.connections }}
           THREADS: ${{ inputs.threads }}
           WARMUP_SECONDS: ${{ inputs.warmup_seconds }}
@@ -90,16 +104,54 @@ jobs:
 
           case "${SCENARIO_PRESET}" in
             baseline)
-              SCENARIOS="uniform,hotkey"
-              ;;
-            all)
               SCENARIOS="uniform,hotkey,penetration"
               ;;
-            uniform|hotkey|penetration)
+            all)
+              SCENARIOS="uniform,hotkey,penetration,breakdown"
+              ;;
+            uniform|hotkey|penetration|breakdown)
               SCENARIOS="${SCENARIO_PRESET}"
               ;;
             *)
               echo "Unsupported scenario preset: ${SCENARIO_PRESET}" >&2
+              exit 1
+              ;;
+          esac
+
+          CACHE_PROFILE="${CACHE_PROFILE:-default}"
+          case "${CACHE_PROFILE}" in
+            default)
+              CACHE_L1_ENABLED="true"
+              CACHE_L2_ENABLED="true"
+              SINGLEFLIGHT_ENABLED="true"
+              CACHE_LOCK_ENABLED="true"
+              ;;
+            l2-only)
+              CACHE_L1_ENABLED="false"
+              CACHE_L2_ENABLED="true"
+              SINGLEFLIGHT_ENABLED="false"
+              CACHE_LOCK_ENABLED="false"
+              ;;
+            l2-protected)
+              CACHE_L1_ENABLED="false"
+              CACHE_L2_ENABLED="true"
+              SINGLEFLIGHT_ENABLED="true"
+              CACHE_LOCK_ENABLED="true"
+              ;;
+            l1-l2-unprotected)
+              CACHE_L1_ENABLED="true"
+              CACHE_L2_ENABLED="true"
+              SINGLEFLIGHT_ENABLED="false"
+              CACHE_LOCK_ENABLED="false"
+              ;;
+            mysql-only)
+              CACHE_L1_ENABLED="false"
+              CACHE_L2_ENABLED="false"
+              SINGLEFLIGHT_ENABLED="false"
+              CACHE_LOCK_ENABLED="false"
+              ;;
+            *)
+              echo "Unsupported cache_profile: ${CACHE_PROFILE}" >&2
               exit 1
               ;;
           esac
@@ -116,11 +168,20 @@ jobs:
           {
             printf 'APP_IMAGE=%s\n' "${APP_IMAGE}"
             printf 'SCENARIOS=%s\n' "${SCENARIOS}"
+            printf 'CACHE_PROFILE=%s\n' "${CACHE_PROFILE}"
+            printf 'CACHE_L1_ENABLED=%s\n' "${CACHE_L1_ENABLED}"
+            printf 'CACHE_L2_ENABLED=%s\n' "${CACHE_L2_ENABLED}"
+            printf 'SINGLEFLIGHT_ENABLED=%s\n' "${SINGLEFLIGHT_ENABLED}"
+            printf 'CACHE_LOCK_ENABLED=%s\n' "${CACHE_LOCK_ENABLED}"
           } >> "${GITHUB_ENV}"
-          printf 'safe_image_tag=%s\n' "${SAFE_IMAGE_TAG}" >> "${GITHUB_OUTPUT}"
+          {
+            printf 'safe_image_tag=%s\n' "${SAFE_IMAGE_TAG}"
+            printf 'cache_profile=%s\n' "${CACHE_PROFILE}"
+          } >> "${GITHUB_OUTPUT}"
 
           echo "Resolved APP_IMAGE=${APP_IMAGE}"
           echo "Resolved SCENARIOS=${SCENARIOS}"
+          echo "Resolved CACHE_PROFILE=${CACHE_PROFILE} (L1=${CACHE_L1_ENABLED}, L2=${CACHE_L2_ENABLED}, SF=${SINGLEFLIGHT_ENABLED}, LOCK=${CACHE_LOCK_ENABLED})"
 
       - name: Install wrk
         run: |
@@ -198,6 +259,8 @@ jobs:
           bash scripts/bench/run_bench.sh \
             --base-url "http://127.0.0.1:8080" \
             --codes-file "bench-results/short_codes.txt" \
+            --meta-file "bench-results/seed_meta.json" \
+            --cache-profile "${CACHE_PROFILE}" \
             --scenarios "${SCENARIOS}" \
             --threads "${THREADS}" \
             --connections "${CONNECTIONS}" \
@@ -227,7 +290,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: benchmark-results-${{ steps.config.outputs.safe_image_tag || 'unknown' }}-${{ inputs.scenario }}
+          name: benchmark-results-${{ steps.config.outputs.safe_image_tag || 'unknown' }}-${{ steps.config.outputs.cache_profile || 'default' }}-${{ inputs.scenario }}
           path: bench-results/**
           retention-days: 30
           if-no-files-found: warn
