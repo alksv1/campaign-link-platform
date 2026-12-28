@@ -19,6 +19,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.CacheControl;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ProblemDetail;
@@ -80,7 +81,9 @@ public class RedirectController {
     ) {
         RedirectTarget target = redirectService.resolve(shortCode);
         URI location = resolveRedirectLocation(target);
-        recordClickSafely(target, request);
+        if (HttpMethod.GET.matches(request.getMethod())) {
+            recordClickSafely(target, request);
+        }
         return ResponseEntity.status(HttpStatus.FOUND)
                 .location(location)
                 .cacheControl(CacheControl.noStore())

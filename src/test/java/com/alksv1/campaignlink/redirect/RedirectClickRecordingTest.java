@@ -29,6 +29,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.head;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -231,5 +232,47 @@ class RedirectClickRecordingTest {
                 .andExpect(jsonPath("$.code").value("INTERNAL_SERVER_ERROR"));
 
         verifyNoInteractions(clickEventRecorder);
+    }
+
+    @Test
+    void doesNotRecordClickForHeadRequestWhileStillReturning302WithHeaders() throws Exception {
+        RedirectTarget target = new RedirectTarget(
+                18L,
+                33L,
+                "Head302A",
+                "wechat",
+                "https://example.com/head-probe"
+        );
+        when(redirectService.resolve("Head302A")).thenReturn(target);
+
+        mvc.perform(head("/r/Head302A")
+                        .header(HttpHeaders.REFERER, "https://example.com/preview")
+                        .header(HttpHeaders.USER_AGENT, "LinkPreviewBot/1.0")
+                        .with(request -> {
+                            request.setRemoteAddr("198.51.100.55");
+                            return request;
+                        }))
+                .andExpect(status().isFound())
+                .andExpect(header().string(HttpHeaders.LOCATION, "https://example.com/head-probe"))
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"));
+
+        verify(redirectService).resolve("Head302A");
+        verifyNoInteractions(clickEventRecorder);
+
+        mvc.perform(get("/r/Head302A")
+                        .header(HttpHeaders.REFERER, "https://example.com/click")
+                        .header(HttpHeaders.USER_AGENT, "Mozilla/5.0")
+                        .with(request -> {
+                            request.setRemoteAddr("198.51.100.56");
+                            return request;
+                        }))
+                .andExpect(status().isFound())
+                .andExpect(header().string(HttpHeaders.LOCATION, "https://example.com/head-probe"))
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"));
+
+        ArgumentCaptor<ClickEventRecordCommand> captor = ArgumentCaptor.forClass(ClickEventRecordCommand.class);
+        verify(clickEventRecorder).record(captor.capture());
+        assertThat(captor.getValue().shortCode()).isEqualTo("Head302A");
+        assertThat(captor.getValue().clientIp()).isEqualTo("198.51.100.56");
     }
 }
