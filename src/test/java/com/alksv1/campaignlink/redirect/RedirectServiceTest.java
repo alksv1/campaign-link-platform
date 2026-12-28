@@ -1,22 +1,20 @@
 package com.alksv1.campaignlink.redirect;
 
 import com.alksv1.campaignlink.campaign.entity.Campaign;
-import com.alksv1.campaignlink.campaign.exception.CampaignNotFoundException;
 import com.alksv1.campaignlink.campaign.mapper.CampaignMapper;
-import com.alksv1.campaignlink.campaign.service.CampaignService;
 import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RouteDistributedLock;
 import com.alksv1.campaignlink.redirect.cache.RouteSingleflight;
+import com.alksv1.campaignlink.redirect.cache.RouteSnapshot;
 import com.alksv1.campaignlink.redirect.dto.RedirectTarget;
 import com.alksv1.campaignlink.redirect.exception.RedirectUnavailableException;
+import com.alksv1.campaignlink.redirect.mapper.RouteSnapshotMapper;
 import com.alksv1.campaignlink.redirect.service.RedirectService;
 import com.alksv1.campaignlink.redirect.service.impl.RedirectServiceImpl;
-import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkResponse;
 import com.alksv1.campaignlink.trackinglink.entity.TrackingLink;
 import com.alksv1.campaignlink.trackinglink.exception.TrackingLinkNotFoundException;
 import com.alksv1.campaignlink.trackinglink.mapper.TrackingLinkMapper;
-import com.alksv1.campaignlink.trackinglink.service.TrackingLinkService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -57,10 +55,7 @@ class RedirectServiceTest {
     private TrackingLinkMapper trackingLinkMapper;
 
     @Autowired
-    private TrackingLinkService trackingLinkService;
-
-    @Autowired
-    private CampaignService campaignService;
+    private RouteSnapshotMapper routeSnapshotMapper;
 
     @Autowired
     private LocalRouteCache localRouteCache;
@@ -82,8 +77,7 @@ class RedirectServiceTest {
     @BeforeEach
     void setUp() {
         redirectService = new RedirectServiceImpl(
-                trackingLinkService,
-                campaignService,
+                routeSnapshotMapper,
                 localRouteCache,
                 redisRouteCache,
                 routeSingleflight,
@@ -142,18 +136,18 @@ class RedirectServiceTest {
     }
 
     @Test
-    void throwsCampaignNotFoundWhenOwningCampaignIsMissing() {
-        TrackingLinkService mockedTrackingLinkService = mock(TrackingLinkService.class);
-        CampaignService mockedCampaignService = mock(CampaignService.class);
-        TrackingLinkResponse orphanLink = new TrackingLinkResponse(
-                10L, 999L, "wechat", "Orphan01", "https://example.com/orphan", "ACTIVE", FIXED_NOW, FIXED_NOW
-        );
-        when(mockedTrackingLinkService.getByShortCode("Orphan01")).thenReturn(orphanLink);
-        when(mockedCampaignService.getById(999L)).thenThrow(new CampaignNotFoundException(999L));
+    void throwsTrackingLinkNotFoundWhenSnapshotIsNullOrShortCodeDoesNotStrictlyMatch() {
+        RouteSnapshotMapper mockedMapper = mock(RouteSnapshotMapper.class);
+        when(mockedMapper.selectByShortCode("Absent01")).thenReturn(null);
+        when(mockedMapper.selectByShortCode("AbCd1234")).thenReturn(new RouteSnapshot(
+                10L, 20L, "abcd1234", "wechat", "https://example.com/lower", "ACTIVE", "ACTIVE", null, null
+        ));
+        when(mockedMapper.selectByShortCode("Trim0001 ")).thenReturn(new RouteSnapshot(
+                10L, 21L, "Trim0001", "wechat", "https://example.com/trimmed", "ACTIVE", "ACTIVE", null, null
+        ));
 
         RedirectService isolatedService = new RedirectServiceImpl(
-                mockedTrackingLinkService,
-                mockedCampaignService,
+                mockedMapper,
                 localRouteCache,
                 redisRouteCache,
                 routeSingleflight,
@@ -161,9 +155,15 @@ class RedirectServiceTest {
                 FIXED_CLOCK
         );
 
-        assertThatThrownBy(() -> isolatedService.resolve("Orphan01"))
-                .isInstanceOf(CampaignNotFoundException.class)
-                .hasMessageContaining("999");
+        assertThatThrownBy(() -> isolatedService.resolve("Absent01"))
+                .isInstanceOf(TrackingLinkNotFoundException.class)
+                .hasMessageContaining("Absent01");
+        assertThatThrownBy(() -> isolatedService.resolve("AbCd1234"))
+                .isInstanceOf(TrackingLinkNotFoundException.class)
+                .hasMessageContaining("AbCd1234");
+        assertThatThrownBy(() -> isolatedService.resolve("Trim0001 "))
+                .isInstanceOf(TrackingLinkNotFoundException.class)
+                .hasMessageContaining("Trim0001 ");
     }
 
     @ParameterizedTest

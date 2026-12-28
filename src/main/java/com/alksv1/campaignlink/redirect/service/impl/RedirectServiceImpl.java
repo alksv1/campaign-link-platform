@@ -1,7 +1,5 @@
 package com.alksv1.campaignlink.redirect.service.impl;
 
-import com.alksv1.campaignlink.campaign.dto.CampaignResponse;
-import com.alksv1.campaignlink.campaign.service.CampaignService;
 import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RouteDistributedLock;
@@ -9,10 +7,9 @@ import com.alksv1.campaignlink.redirect.cache.RouteSingleflight;
 import com.alksv1.campaignlink.redirect.cache.RouteSnapshot;
 import com.alksv1.campaignlink.redirect.dto.RedirectTarget;
 import com.alksv1.campaignlink.redirect.exception.RedirectUnavailableException;
+import com.alksv1.campaignlink.redirect.mapper.RouteSnapshotMapper;
 import com.alksv1.campaignlink.redirect.service.RedirectService;
-import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkResponse;
 import com.alksv1.campaignlink.trackinglink.exception.TrackingLinkNotFoundException;
-import com.alksv1.campaignlink.trackinglink.service.TrackingLinkService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -26,8 +23,7 @@ public class RedirectServiceImpl implements RedirectService {
 
     private static final String STATUS_ACTIVE = "ACTIVE";
 
-    private final TrackingLinkService trackingLinkService;
-    private final CampaignService campaignService;
+    private final RouteSnapshotMapper routeSnapshotMapper;
     private final LocalRouteCache localRouteCache;
     private final RedisRouteCache redisRouteCache;
     private final RouteSingleflight routeSingleflight;
@@ -37,8 +33,7 @@ public class RedirectServiceImpl implements RedirectService {
 
     @Autowired
     public RedirectServiceImpl(
-            TrackingLinkService trackingLinkService,
-            CampaignService campaignService,
+            RouteSnapshotMapper routeSnapshotMapper,
             LocalRouteCache localRouteCache,
             RedisRouteCache redisRouteCache,
             RouteSingleflight routeSingleflight,
@@ -46,8 +41,7 @@ public class RedirectServiceImpl implements RedirectService {
             Clock clock
     ) {
         this(
-                trackingLinkService,
-                campaignService,
+                routeSnapshotMapper,
                 localRouteCache,
                 redisRouteCache,
                 routeSingleflight,
@@ -58,8 +52,7 @@ public class RedirectServiceImpl implements RedirectService {
     }
 
     public RedirectServiceImpl(
-            TrackingLinkService trackingLinkService,
-            CampaignService campaignService,
+            RouteSnapshotMapper routeSnapshotMapper,
             LocalRouteCache localRouteCache,
             RedisRouteCache redisRouteCache,
             RouteSingleflight routeSingleflight,
@@ -67,8 +60,7 @@ public class RedirectServiceImpl implements RedirectService {
             Clock clock,
             BackoffSleeper backoffSleeper
     ) {
-        this.trackingLinkService = trackingLinkService;
-        this.campaignService = campaignService;
+        this.routeSnapshotMapper = Objects.requireNonNull(routeSnapshotMapper, "routeSnapshotMapper must not be null");
         this.localRouteCache = Objects.requireNonNull(localRouteCache, "localRouteCache must not be null");
         this.redisRouteCache = Objects.requireNonNull(redisRouteCache, "redisRouteCache must not be null");
         this.routeSingleflight = Objects.requireNonNull(routeSingleflight, "routeSingleflight must not be null");
@@ -180,13 +172,11 @@ public class RedirectServiceImpl implements RedirectService {
     }
 
     private RouteSnapshot loadFromDatabaseAndPopulateCaches(String shortCode, long generation) {
-        TrackingLinkResponse trackingLink = trackingLinkService.getByShortCode(shortCode);
-        if (!Objects.equals(shortCode, trackingLink.shortCode())) {
+        RouteSnapshot snapshot = routeSnapshotMapper.selectByShortCode(shortCode);
+        if (snapshot == null || !Objects.equals(shortCode, snapshot.shortCode())) {
             throw new TrackingLinkNotFoundException(shortCode);
         }
 
-        CampaignResponse campaign = campaignService.getById(trackingLink.campaignId());
-        RouteSnapshot snapshot = RouteSnapshot.from(trackingLink, campaign);
         // 先回填共享 L2 Redis，再按失效代次条件回填本机 L1 Caffeine，与写失效“先删 L2 再删 L1”的层级顺序保持一致
         redisRouteCache.put(snapshot);
         localRouteCache.putIfUnchanged(snapshot, generation);
