@@ -66,7 +66,7 @@
 
 1. **MySQL 读/写拆解（`MySQL SELECT/s` vs `MySQL INSERT/s`）**
    - 除总 `Questions`（`MySQL QPS`）外，同时采集 `Com_select` 与 `Com_insert` 增量速率。
-   - 在 `v0.2.0` 开启多级缓存后，可以直观观察到路由查询带来的 `MySQL SELECT/s` 大幅下降乃至趋近于 `0`，而同步落库点击明细（`INSERT INTO click_event`）对应的 `MySQL INSERT/s` 会凸显为下一阶段（`v0.4.0` 异步统计）的主要写瓶颈。
+   - 在 `v0.2.0` 开启多级缓存后，除去每次同步 `click_event` `INSERT` 伴随的 JDBC 会话状态探测外，路由业务读库在 `uniform`/`hotkey` 几乎降为 `0`（净业务读放大可由 `MySQL SELECT/s - MySQL INSERT/s` 直观识别，例如 `penetration` 中的无效短码穿透），而同步落库点击明细（`INSERT INTO click_event`）对应的 `MySQL INSERT/s` 会凸显为下一阶段（`v0.4.0` 异步统计）的主要写瓶颈。
 2. **Cache & Coalescing Telemetry（Micrometer 计数器增量）**
    - 每个场景正式采样前后分别采集 `/actuator/metrics/*` 计数器并计算窗口增量（若旧镜像未暴露 `/actuator/metrics` 返回 `404` 或指标不存在，优雅展示 `N/A` 且绝不中断压测）：
      - **L1（Caffeine）**：`campaignlink.cache.l1.requests`（`result:hit` / `miss` / `bypass`）及 `L1 Hit Rate`；
@@ -207,6 +207,7 @@ docker compose -f scripts/bench/docker-compose.bench.yaml down -v
 >
 > 已归档版本压测报告：
 > - **`v0.1.0`**：[`v0.1.0-baseline.md`](./v0.1.0-baseline.md)（常态档 `-c 100`：[Run #51073928819](https://github.com/alksv1/campaign-link-platform/actions/runs/51073928819)；高压拐点档 `-c 300`：[Run #51076353271](https://github.com/alksv1/campaign-link-platform/actions/runs/51076353271)）
+> - **`v0.2.0`**：[`v0.2.0-cache.md`](./v0.2.0-cache.md)（常态档 `default -c 100`：[Run #52307817739](https://github.com/alksv1/campaign-link-platform/actions/runs/52307817739)；消融对照 `l2-only -c 100`：[Run #52307823753](https://github.com/alksv1/campaign-link-platform/actions/runs/52307823753)；高压拐点档 `default -c 300`：[Run #52307831015](https://github.com/alksv1/campaign-link-platform/actions/runs/52307831015)）
 
 ### A. 常态档（`-t4 -c100`，`warmup=10s`，`duration=30s`）
 
@@ -215,7 +216,8 @@ docker compose -f scripts/bench/docker-compose.bench.yaml down -v
 | 版本 | 架构阶段 | QPS (req/s) | Avg Latency | P50 | P90 | P99 | 异常错误数 | MySQL QPS | Redis OPS | 报告 / Run 链接 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `v0.1.0` | 纯 MySQL 基线 | 4041.45 | 26.43ms | 23.32ms | 50.92ms | 86.98ms | 0 | 16187.53 | 0.43 | [报告](./v0.1.0-baseline.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/51073928819) |
-| `v0.2.0` | 多级缓存 + 防击穿（L1/L2/Singleflight/分布式锁） | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待补充 |
+| `v0.2.0` (`l2-only`) | 纯 L2 Redis 消融对照（无 L1/防击穿） | 2574.83 | 39.18ms | 37.34ms | 62.01ms | 92.14ms | 0 | 5161.67 | 2581.10 | [报告](./v0.2.0-cache.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52307823753) |
+| `v0.2.0` (`default`) | 多级缓存 + 防击穿（L1/L2/Singleflight/分布式锁） | 4622.46 | 23.83ms | 19.69ms | 48.80ms | 84.47ms | 0 | 9256.93 | 33.77 | [报告](./v0.2.0-cache.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52307817739) |
 | `v0.3.0` | 异常保护（防穿透 / 雪崩与容错） | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待补充 |
 | `v0.4.0` | 异步统计与热点晋升 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待补充 |
 
@@ -224,7 +226,8 @@ docker compose -f scripts/bench/docker-compose.bench.yaml down -v
 | 版本 | 架构阶段 | QPS (req/s) | Avg Latency | P50 | P90 | P99 | 异常错误数 | MySQL QPS | Redis OPS | 报告 / Run 链接 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `v0.1.0` | 纯 MySQL 基线 | 4353.87 | 24.32ms | 21.83ms | 46.20ms | 77.49ms | 0 | 17436.33 | 0.43 | [报告](./v0.1.0-baseline.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/51073928819) |
-| `v0.2.0` | 多级缓存 + 防击穿（L1/L2/Singleflight/分布式锁） | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待补充 |
+| `v0.2.0` (`l2-only`) | 纯 L2 Redis 消融对照（无 L1/防击穿） | 4057.47 | 25.19ms | 24.05ms | 42.70ms | 66.64ms | 0 | 8129.27 | 4064.90 | [报告](./v0.2.0-cache.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52307823753) |
+| `v0.2.0` (`default`) | 多级缓存 + 防击穿（L1/L2/Singleflight/分布式锁） | 5554.34 | 18.85ms | 17.86ms | 35.14ms | 56.46ms | 0 | 11122.97 | 33.77 | [报告](./v0.2.0-cache.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52307817739) |
 | `v0.3.0` | 异常保护（防穿透 / 雪崩与容错） | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待补充 |
 | `v0.4.0` | 异步统计与热点晋升 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待补充 |
 
@@ -233,7 +236,8 @@ docker compose -f scripts/bench/docker-compose.bench.yaml down -v
 | 版本 | 架构阶段 | QPS (req/s) | Avg Latency | P50 | P90 | P99 | HTTP 404 | 异常错误数 | MySQL QPS | Redis OPS | 报告 / Run 链接 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `v0.1.0` | 纯 MySQL 基线 | 4535.79 | 23.89ms | 21.30ms | 47.00ms | 82.93ms | 13748 | 0 | 16790.97 | 0.43 | [报告](./v0.1.0-baseline.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/51073928819) |
-| `v0.2.0` | 多级缓存 + 防击穿（L1/L2/Singleflight/分布式锁） | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待补充 |
+| `v0.2.0` (`l2-only`) | 纯 L2 Redis 消融对照（无 L1/防击穿） | 4029.84 | 25.31ms | 23.95ms | 42.62ms | 66.23ms | 11994 | 0 | 7672.70 | 4036.60 | [报告](./v0.2.0-cache.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52307823753) |
+| `v0.2.0` (`default`) | 多级缓存 + 防击穿（L1/L2/Singleflight/分布式锁） | 5192.12 | 20.13ms | 19.15ms | 37.33ms | 60.19ms | 15677 | 0 | 9874.30 | 3171.10 | [报告](./v0.2.0-cache.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52307817739) |
 | `v0.3.0` | 异常保护（防穿透 / 雪崩与容错） | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待补充 |
 | `v0.4.0` | 异步统计与热点晋升 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待补充 |
 
@@ -241,19 +245,19 @@ docker compose -f scripts/bench/docker-compose.bench.yaml down -v
 
 | 版本 / `cache_profile` | 架构阶段 | QPS (req/s) | Avg Latency | P50 | P90 | P99 | 异常错误数 | MySQL SELECT/s | MySQL INSERT/s | Redis OPS | 报告 / Run 链接 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| `v0.2.0` / `l2-only` | 纯 L2 缓存（无防击穿保护） | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待补充 |
+| `v0.2.0` / `l2-only` | 纯 L2 缓存（无防击穿保护） | 3940.35 | 25.90ms | 24.36ms | 43.73ms | 68.40ms | 0 | 3961.20 | 3948.13 | 3960.67 | [报告](./v0.2.0-cache.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52307823753) |
 | `v0.2.0` / `l2-protected` | L2 + Singleflight + 分布式锁 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待补充 |
 | `v0.2.0` / `l1-l2-unprotected` | L1 + L2（无防击穿保护） | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待补充 |
-| `v0.2.0` / `default` | L1 + L2 + Singleflight + 分布式锁 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待补充 |
+| `v0.2.0` / `default` | L1 + L2 + Singleflight + 分布式锁 | 5548.18 | 18.95ms | 17.72ms | 35.21ms | 58.15ms | 0 | 5557.60 | 5554.77 | 7.93 | [报告](./v0.2.0-cache.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52307817739) |
 
-### B. 高压拐点档（`-t4 -c300`，`warmup=15s`，`duration=60s`）
+### B. 高压拐点档（`-t4 -c300`，`duration=60s`，`warmup=15s`（`v0.1.0`）/ `10s`（`v0.2.0`））
 
 #### 1. `uniform` 场景（1,000 短码均匀随机访问）
 
 | 版本 | 架构阶段 | QPS (req/s) | Avg Latency | P50 | P90 | P99 | 异常错误数 | MySQL QPS | Redis OPS | 报告 / Run 链接 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `v0.1.0` | 纯 MySQL 基线 | 2956.52 | 103.28ms | 96.34ms | 175.71ms | 264.67ms | 0 | 11856.45 | 0.40 | [报告](./v0.1.0-baseline.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/51076353271) |
-| `v0.2.0` | 多级缓存 + 防击穿（L1/L2/Singleflight/分布式锁） | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待补充 |
+| `v0.2.0` (`default`) | 多级缓存 + 防击穿（L1/L2/Singleflight/分布式锁） | 3504.67 | 99.23ms | 73.12ms | 203.86ms | 406.05ms | 0 | 7030.27 | 33.73 | [报告](./v0.2.0-cache.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52307831015) |
 | `v0.3.0` | 异常保护（防穿透 / 雪崩与容错） | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待补充 |
 | `v0.4.0` | 异步统计与热点晋升 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待补充 |
 
@@ -262,7 +266,7 @@ docker compose -f scripts/bench/docker-compose.bench.yaml down -v
 | 版本 | 架构阶段 | QPS (req/s) | Avg Latency | P50 | P90 | P99 | 异常错误数 | MySQL QPS | Redis OPS | 报告 / Run 链接 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `v0.1.0` | 纯 MySQL 基线 | 3198.58 | 96.63ms | 89.32ms | 161.78ms | 250.27ms | 0 | 12823.60 | 0.38 | [报告](./v0.1.0-baseline.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/51076353271) |
-| `v0.2.0` | 多级缓存 + 防击穿（L1/L2/Singleflight/分布式锁） | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待补充 |
+| `v0.2.0` (`default`) | 多级缓存 + 防击穿（L1/L2/Singleflight/分布式锁） | 4197.15 | 76.96ms | 50.06ms | 158.31ms | 250.32ms | 0 | 8413.20 | 33.73 | [报告](./v0.2.0-cache.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52307831015) |
 | `v0.3.0` | 异常保护（防穿透 / 雪崩与容错） | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待补充 |
 | `v0.4.0` | 异步统计与热点晋升 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待补充 |
 
@@ -271,6 +275,12 @@ docker compose -f scripts/bench/docker-compose.bench.yaml down -v
 | 版本 | 架构阶段 | QPS (req/s) | Avg Latency | P50 | P90 | P99 | HTTP 404 | 异常错误数 | MySQL QPS | Redis OPS | 报告 / Run 链接 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `v0.1.0` | 纯 MySQL 基线 | 3252.01 | 94.21ms | 87.50ms | 163.52ms | 247.92ms | 19251 | 0 | 12073.88 | 0.42 | [报告](./v0.1.0-baseline.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/51076353271) |
-| `v0.2.0` | 多级缓存 + 防击穿（L1/L2/Singleflight/分布式锁） | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待补充 |
+| `v0.2.0` (`default`) | 多级缓存 + 防击穿（L1/L2/Singleflight/分布式锁） | 3980.21 | 81.23ms | 55.44ms | 164.91ms | 266.33ms | 23991 | 0 | 7579.43 | 2436.72 | [报告](./v0.2.0-cache.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52307831015) |
 | `v0.3.0` | 异常保护（防穿透 / 雪崩与容错） | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待补充 |
 | `v0.4.0` | 异步统计与热点晋升 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待补充 |
+
+#### 4. `breakdown` 场景（100% Top-2 热点 + 周期性热点失效，`breakdown_interval=2s`）
+
+| 版本 / `cache_profile` | 架构阶段 | QPS (req/s) | Avg Latency | P50 | P90 | P99 | 异常错误数 | MySQL SELECT/s | MySQL INSERT/s | Redis OPS | 报告 / Run 链接 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `v0.2.0` / `default` | L1 + L2 + Singleflight + 分布式锁 | 4213.44 | 76.76ms | 50.50ms | 157.61ms | 249.87ms | 0 | 4224.82 | 4222.12 | 7.52 | [报告](./v0.2.0-cache.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52307831015) |
