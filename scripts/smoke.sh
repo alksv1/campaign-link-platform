@@ -158,7 +158,9 @@ printf '%s\n' "${DISABLED_REDIRECT_RESPONSE}"
 DISABLED_STATUS_LINE=$(printf '%s\n' "${DISABLED_REDIRECT_RESPONSE}" | head -n 1)
 printf '%s' "${DISABLED_STATUS_LINE}" | grep -Eq '^HTTP/[0-9.]+ 410([[:space:]]|$)'
 DISABLED_LOCATION_HEADER=$(printf '%s\n' "${DISABLED_REDIRECT_RESPONSE}" | awk 'tolower($0) ~ /^location:/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')
+DISABLED_CACHE_CONTROL_HEADER=$(printf '%s\n' "${DISABLED_REDIRECT_RESPONSE}" | awk 'tolower($0) ~ /^cache-control:/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')
 test -z "${DISABLED_LOCATION_HEADER}"
+printf '%s' "${DISABLED_CACHE_CONTROL_HEADER}" | grep -iq "no-store"
 DISABLED_BODY=$(printf '%s\n' "${DISABLED_REDIRECT_RESPONSE}" | awk 'found {print} /^$/ {found=1}')
 printf '%s' "${DISABLED_BODY}" | jq -e '.code == "TRACKING_LINK_DISABLED"' > /dev/null
 
@@ -195,7 +197,9 @@ printf '%s\n' "${PAUSED_CAMPAIGN_REDIRECT_RESPONSE}"
 PAUSED_STATUS_LINE=$(printf '%s\n' "${PAUSED_CAMPAIGN_REDIRECT_RESPONSE}" | head -n 1)
 printf '%s' "${PAUSED_STATUS_LINE}" | grep -Eq '^HTTP/[0-9.]+ 410([[:space:]]|$)'
 PAUSED_LOCATION_HEADER=$(printf '%s\n' "${PAUSED_CAMPAIGN_REDIRECT_RESPONSE}" | awk 'tolower($0) ~ /^location:/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')
+PAUSED_CACHE_CONTROL_HEADER=$(printf '%s\n' "${PAUSED_CAMPAIGN_REDIRECT_RESPONSE}" | awk 'tolower($0) ~ /^cache-control:/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')
 test -z "${PAUSED_LOCATION_HEADER}"
+printf '%s' "${PAUSED_CACHE_CONTROL_HEADER}" | grep -iq "no-store"
 PAUSED_BODY=$(printf '%s\n' "${PAUSED_CAMPAIGN_REDIRECT_RESPONSE}" | awk 'found {print} /^$/ {found=1}')
 printf '%s' "${PAUSED_BODY}" | jq -e '.code == "CAMPAIGN_PAUSED"' > /dev/null
 

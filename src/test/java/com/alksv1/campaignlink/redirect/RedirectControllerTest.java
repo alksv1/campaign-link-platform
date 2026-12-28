@@ -30,6 +30,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -130,7 +131,11 @@ class RedirectControllerTest {
 
         mvc.perform(get("/r/Link410A"))
                 .andExpect(status().isGone())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
                 .andExpect(header().doesNotExist(HttpHeaders.LOCATION))
+                .andExpect(jsonPath("$.title").value("Gone"))
+                .andExpect(jsonPath("$.status").value(410))
                 .andExpect(jsonPath("$.code").value(expectedCode))
                 .andExpect(jsonPath("$.detail").value(containsString(linkStatus)));
     }
@@ -148,7 +153,11 @@ class RedirectControllerTest {
 
         mvc.perform(get("/r/Camp410A"))
                 .andExpect(status().isGone())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
                 .andExpect(header().doesNotExist(HttpHeaders.LOCATION))
+                .andExpect(jsonPath("$.title").value("Gone"))
+                .andExpect(jsonPath("$.status").value(410))
                 .andExpect(jsonPath("$.code").value(expectedCode))
                 .andExpect(jsonPath("$.detail").value(containsString(campaignStatus)));
     }
@@ -160,7 +169,11 @@ class RedirectControllerTest {
 
         mvc.perform(get("/r/NotStrt1"))
                 .andExpect(status().isGone())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
                 .andExpect(header().doesNotExist(HttpHeaders.LOCATION))
+                .andExpect(jsonPath("$.title").value("Gone"))
+                .andExpect(jsonPath("$.status").value(410))
                 .andExpect(jsonPath("$.code").value("CAMPAIGN_NOT_STARTED"));
 
         long endedCampaign = insertCampaign("已结束活动", "ACTIVE", FIXED_NOW.minusDays(2), FIXED_NOW.minusHours(1));
@@ -168,7 +181,11 @@ class RedirectControllerTest {
 
         mvc.perform(get("/r/Expired1"))
                 .andExpect(status().isGone())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
                 .andExpect(header().doesNotExist(HttpHeaders.LOCATION))
+                .andExpect(jsonPath("$.title").value("Gone"))
+                .andExpect(jsonPath("$.status").value(410))
                 .andExpect(jsonPath("$.code").value("CAMPAIGN_EXPIRED"));
     }
 
@@ -190,6 +207,8 @@ class RedirectControllerTest {
 
         mvc.perform(get("/r/{shortCode}", shortCode))
                 .andExpect(status().isGone())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
                 .andExpect(header().doesNotExist(HttpHeaders.LOCATION))
                 .andExpect(jsonPath("$.code").value("TRACKING_LINK_NOT_ACTIVE"));
 
@@ -216,6 +235,8 @@ class RedirectControllerTest {
 
         mvc.perform(get("/r/{shortCode}", shortCode))
                 .andExpect(status().isGone())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
                 .andExpect(header().doesNotExist(HttpHeaders.LOCATION))
                 .andExpect(jsonPath("$.code").value("TRACKING_LINK_PAUSED"));
     }

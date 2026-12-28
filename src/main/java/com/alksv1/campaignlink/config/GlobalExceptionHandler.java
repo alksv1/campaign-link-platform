@@ -10,6 +10,7 @@ import jakarta.validation.Path;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.MessageSourceResolvable;
+import org.springframework.http.CacheControl;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ProblemDetail;
@@ -52,8 +53,12 @@ public class GlobalExceptionHandler {
     }
 
     @ExceptionHandler(RedirectUnavailableException.class)
-    public ProblemDetail handleRedirectUnavailable(RedirectUnavailableException exception) {
-        return createProblemDetail(HttpStatus.GONE, exception.getMessage(), exception.getCode());
+    public ResponseEntity<ProblemDetail> handleRedirectUnavailable(RedirectUnavailableException exception) {
+        ProblemDetail problem = createProblemDetail(HttpStatus.GONE, exception.getMessage(), exception.getCode());
+        return ResponseEntity.status(HttpStatus.GONE)
+                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .cacheControl(CacheControl.noStore())
+                .body(problem);
     }
 
     @ExceptionHandler(ShortCodeGenerationException.class)
