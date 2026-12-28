@@ -1,6 +1,7 @@
 package com.alksv1.campaignlink.trackinglink;
 
 import com.alksv1.campaignlink.campaign.service.CampaignService;
+import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkCreateRequest;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkResponse;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkStatusUpdateRequest;
 import com.alksv1.campaignlink.trackinglink.entity.TrackingLink;
@@ -12,6 +13,7 @@ import com.alksv1.campaignlink.trackinglink.service.impl.TrackingLinkServiceImpl
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.context.ApplicationEventPublisher;
@@ -22,6 +24,8 @@ import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -106,5 +110,56 @@ class TrackingLinkServiceTest {
         assertThat(shortCodes).containsExactly("Code0001", "Code0002");
         verify(trackingLinkMapper).selectShortCodesByCampaignId(10L);
         verifyNoInteractions(campaignService);
+    }
+
+    @Test
+    void normalizesNonAsciiTargetUrlToAsciiBeforeGeneratingShortCodeAndPersisting() {
+        String rawUrl = "https://example.com/活动?tag=春招";
+        String expectedAsciiUrl = "https://example.com/%E6%B4%BB%E5%8A%A8?tag=%E6%98%A5%E6%8B%9B";
+        LocalDateTime now = LocalDateTime.of(2026, 6, 15, 12, 0, 0);
+
+        when(shortCodeGenerator.generate(10L, expectedAsciiUrl)).thenReturn("CnUrl001");
+        doAnswer(invocation -> {
+            TrackingLink link = invocation.getArgument(0);
+            link.setId(30L);
+            return 1;
+        }).when(trackingLinkMapper).insert(any(TrackingLink.class));
+
+        TrackingLink saved = new TrackingLink();
+        saved.setId(30L);
+        saved.setCampaignId(10L);
+        saved.setChannel("wechat");
+        saved.setShortCode("CnUrl001");
+        saved.setTargetUrl(expectedAsciiUrl);
+        saved.setStatus("ACTIVE");
+        saved.setCreatedAt(now);
+        saved.setUpdatedAt(now);
+        when(trackingLinkMapper.selectById(30L)).thenReturn(saved);
+
+        TrackingLinkResponse response = trackingLinkService.create(
+                10L,
+                new TrackingLinkCreateRequest("wechat", rawUrl, "ACTIVE")
+        );
+
+        assertThat(response.targetUrl()).isEqualTo(expectedAsciiUrl);
+        verify(shortCodeGenerator).generate(10L, expectedAsciiUrl);
+        ArgumentCaptor<TrackingLink> captor = ArgumentCaptor.forClass(TrackingLink.class);
+        verify(trackingLinkMapper).insert(captor.capture());
+        assertThat(captor.getValue().getTargetUrl()).isEqualTo(expectedAsciiUrl);
+    }
+
+    @Test
+    void rejectsTargetUrlWhoseEncodedLengthExceedsLimitBeforeDatabaseAccess() {
+        String overEncodedLimit = "https://example.com/" + "活".repeat(250);
+        assertThat(overEncodedLimit.length()).isLessThan(2048);
+
+        assertThatThrownBy(() -> trackingLinkService.create(
+                10L,
+                new TrackingLinkCreateRequest("wechat", overEncodedLimit, "ACTIVE")
+        ))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("2048");
+
+        verifyNoInteractions(campaignService, shortCodeGenerator, trackingLinkMapper);
     }
 }

@@ -12,6 +12,9 @@ import com.alksv1.campaignlink.trackinglink.exception.TrackingLinkNotFoundExcept
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -180,6 +183,52 @@ class RedirectClickRecordingTest {
                 .andExpect(status().isGone())
                 .andExpect(header().doesNotExist(HttpHeaders.LOCATION))
                 .andExpect(jsonPath("$.code").value("TRACKING_LINK_PAUSED"));
+
+        verifyNoInteractions(clickEventRecorder);
+    }
+
+    @Test
+    void encodesLegacyNonAsciiTargetUrlToAsciiBeforeRecordingClick() throws Exception {
+        RedirectTarget target = new RedirectTarget(
+                16L,
+                31L,
+                "CnLeg001",
+                "wechat",
+                "https://example.com/活动?tag=春招"
+        );
+        when(redirectService.resolve("CnLeg001")).thenReturn(target);
+
+        mvc.perform(get("/r/CnLeg001"))
+                .andExpect(status().isFound())
+                .andExpect(header().string(HttpHeaders.LOCATION, "https://example.com/%E6%B4%BB%E5%8A%A8?tag=%E6%98%A5%E6%8B%9B"))
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"));
+
+        verify(clickEventRecorder).record(any(ClickEventRecordCommand.class));
+    }
+
+    @ParameterizedTest
+    @NullAndEmptySource
+    @ValueSource(strings = {
+            "   ",
+            "https://example.com/invalid path",
+            "ftp://example.com/file",
+            "https:///missing-host",
+            "https://example.com/bad\r\nX-Injected: 1"
+    })
+    void doesNotRecordClickWhenResolvedTargetUrlIsInvalid(String invalidTargetUrl) throws Exception {
+        RedirectTarget target = new RedirectTarget(
+                17L,
+                32L,
+                "BadUrl01",
+                "wechat",
+                invalidTargetUrl
+        );
+        when(redirectService.resolve("BadUrl01")).thenReturn(target);
+
+        mvc.perform(get("/r/BadUrl01"))
+                .andExpect(status().isInternalServerError())
+                .andExpect(header().doesNotExist(HttpHeaders.LOCATION))
+                .andExpect(jsonPath("$.code").value("INTERNAL_SERVER_ERROR"));
 
         verifyNoInteractions(clickEventRecorder);
     }

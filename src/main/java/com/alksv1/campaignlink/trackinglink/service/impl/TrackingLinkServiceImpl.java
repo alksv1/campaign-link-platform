@@ -12,6 +12,7 @@ import com.alksv1.campaignlink.trackinglink.exception.TrackingLinkNotFoundExcept
 import com.alksv1.campaignlink.trackinglink.mapper.TrackingLinkMapper;
 import com.alksv1.campaignlink.trackinglink.service.ShortCodeGenerator;
 import com.alksv1.campaignlink.trackinglink.service.TrackingLinkService;
+import com.alksv1.campaignlink.trackinglink.validation.TargetUrlNormalizer;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
@@ -52,16 +53,20 @@ public class TrackingLinkServiceImpl implements TrackingLinkService {
 
     @Override
     public TrackingLinkResponse create(long campaignId, TrackingLinkCreateRequest request) {
+        if (request == null) {
+            throw new IllegalArgumentException("创建短链请求不能为空");
+        }
+        String normalizedTargetUrl = TargetUrlNormalizer.normalize(request.targetUrl());
         campaignService.getById(campaignId);
 
         DuplicateKeyException lastCollision = null;
         for (int attempt = 1; attempt <= MAX_SHORT_CODE_ATTEMPTS; attempt++) {
-            String shortCode = shortCodeGenerator.generate(campaignId, request.targetUrl());
+            String shortCode = shortCodeGenerator.generate(campaignId, normalizedTargetUrl);
             TrackingLink trackingLink = new TrackingLink();
             trackingLink.setCampaignId(campaignId);
             trackingLink.setChannel(request.channel());
             trackingLink.setShortCode(shortCode);
-            trackingLink.setTargetUrl(request.targetUrl());
+            trackingLink.setTargetUrl(normalizedTargetUrl);
             trackingLink.setStatus(request.status());
             try {
                 TrackingLink saved = attemptTransactionTemplate.execute(status -> {

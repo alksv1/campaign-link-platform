@@ -227,6 +227,53 @@ class RedirectControllerTest {
     }
 
     @Test
+    void normalizesChineseTargetUrlOnCreateAndRedirectsWithPureAsciiLocationHeader() throws Exception {
+        long campaignId = insertCampaign("春招活动", "ACTIVE", FIXED_NOW.minusDays(1), FIXED_NOW.plusDays(1));
+        String expectedAsciiUrl = "https://example.com/%E6%B4%BB%E5%8A%A8?tag=%E6%98%A5%E6%8B%9B";
+
+        MvcResult created = mvc.perform(post("/api/campaigns/{campaignId}/tracking-links", campaignId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"channel":"wechat","targetUrl":"https://example.com/活动?tag=春招","status":"ACTIVE"}
+                                """))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.targetUrl").value(expectedAsciiUrl))
+                .andReturn();
+
+        String shortCode = extractShortCode(created.getResponse().getContentAsString());
+
+        MvcResult redirectResult = mvc.perform(get("/r/{shortCode}", shortCode))
+                .andExpect(status().isFound())
+                .andExpect(header().string(HttpHeaders.LOCATION, expectedAsciiUrl))
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
+                .andReturn();
+
+        String locationHeader = redirectResult.getResponse().getHeader(HttpHeaders.LOCATION);
+        assertThat(locationHeader).isNotNull();
+        assertThat(locationHeader.chars().allMatch(ch -> ch >= 0x21 && ch <= 0x7E)).isTrue();
+    }
+
+    @Test
+    void encodesLegacyNonAsciiDatabaseTargetUrlToAsciiLocationBeforeRecordingClick() throws Exception {
+        long campaignId = insertCampaign("历史中文链接活动", "ACTIVE", FIXED_NOW.minusDays(1), FIXED_NOW.plusDays(1));
+        insertTrackingLink(campaignId, "wechat", "LegacyCn", "https://example.com/活动?tag=春招", "ACTIVE");
+        String expectedAsciiUrl = "https://example.com/%E6%B4%BB%E5%8A%A8?tag=%E6%98%A5%E6%8B%9B";
+
+        mvc.perform(get("/r/LegacyCn"))
+                .andExpect(status().isFound())
+                .andExpect(header().string(HttpHeaders.LOCATION, expectedAsciiUrl))
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"));
+
+        Integer clickCount = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM click_event WHERE campaign_id = ? AND short_code = ?",
+                Integer.class,
+                campaignId,
+                "LegacyCn"
+        );
+        assertThat(clickCount).isEqualTo(1);
+    }
+
+    @Test
     void ignoresSpoofedXForwardedForUnderDefaultConfigAndRecordsRemoteAddr() throws Exception {
         assertThat(environment.getProperty("server.forward-headers-strategy")).isEqualTo("none");
 
