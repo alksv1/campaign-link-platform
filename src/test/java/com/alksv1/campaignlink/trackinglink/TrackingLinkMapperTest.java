@@ -189,6 +189,27 @@ class TrackingLinkMapperTest {
         assertThat(trackingLinkMapper.selectShortCodesByCampaignId(999_999L)).isEmpty();
     }
 
+    @Test
+    void paginatesShortCodesAfterIdInAscendingIdOrder() {
+        long campaignA = createCampaign("布隆预热活动A");
+        long campaignB = createCampaign("布隆预热活动B");
+
+        long id1 = insertLink(campaignA, "wechat", "WarmA001");
+        long id2 = insertLink(campaignA, "douyin", "WarmA002");
+        long id3 = insertLink(campaignB, "weibo", "WarmB001");
+
+        List<TrackingLink> page1 = trackingLinkMapper.selectShortCodePageAfterId(0L, 2);
+        assertThat(page1).extracting(TrackingLink::getId).containsExactly(id1, id2);
+        assertThat(page1).extracting(TrackingLink::getShortCode).containsExactly("WarmA001", "WarmA002");
+
+        List<TrackingLink> page2 = trackingLinkMapper.selectShortCodePageAfterId(id2, 2);
+        assertThat(page2).extracting(TrackingLink::getId).containsExactly(id3);
+        assertThat(page2).extracting(TrackingLink::getShortCode).containsExactly("WarmB001");
+
+        List<TrackingLink> page3 = trackingLinkMapper.selectShortCodePageAfterId(id3, 2);
+        assertThat(page3).isEmpty();
+    }
+
     private long createCampaign(String name) {
         Campaign campaign = new Campaign();
         campaign.setName(name);

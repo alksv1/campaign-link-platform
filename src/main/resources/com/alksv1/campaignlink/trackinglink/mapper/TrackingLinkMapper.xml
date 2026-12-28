@@ -54,6 +54,14 @@
         WHERE campaign_id = #{campaignId}
     </select>
 
+    <select id="selectShortCodePageAfterId" resultMap="trackingLinkMap">
+        SELECT id, short_code
+        FROM tracking_link
+        WHERE id &gt; #{afterId}
+        ORDER BY id ASC
+        LIMIT #{limit}
+    </select>
+
     <update id="updateStatusById">
         UPDATE tracking_link
         SET status = #{status},

@@ -60,6 +60,13 @@ server:
 
 campaign-link:
   cache:
+    bloom:
+      enabled: ${CACHE_BLOOM_ENABLED:true}
+      key: ${CACHE_BLOOM_KEY:cl:bloom:route}
+      expected-insertions: ${CACHE_BLOOM_EXPECTED_INSERTIONS:1000000}
+      fpp: ${CACHE_BLOOM_FPP:0.01}
+      warmup-on-startup: ${CACHE_BLOOM_WARMUP_ON_STARTUP:true}
+      warmup-batch-size: ${CACHE_BLOOM_WARMUP_BATCH_SIZE:1000}
     l1:
       enabled: ${CACHE_L1_ENABLED:true}
       max-size: ${CACHE_L1_MAX_SIZE:10000}

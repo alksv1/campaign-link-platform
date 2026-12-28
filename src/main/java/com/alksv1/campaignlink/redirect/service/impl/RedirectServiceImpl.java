@@ -2,6 +2,7 @@ package com.alksv1.campaignlink.redirect.service.impl;
 
 import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
+import com.alksv1.campaignlink.redirect.cache.RouteBloomFilter;
 import com.alksv1.campaignlink.redirect.cache.RouteDistributedLock;
 import com.alksv1.campaignlink.redirect.cache.RouteSingleflight;
 import com.alksv1.campaignlink.redirect.cache.RouteSnapshot;
@@ -25,6 +26,7 @@ public class RedirectServiceImpl implements RedirectService {
 
     private final RouteSnapshotMapper routeSnapshotMapper;
     private final LocalRouteCache localRouteCache;
+    private final RouteBloomFilter routeBloomFilter;
     private final RedisRouteCache redisRouteCache;
     private final RouteSingleflight routeSingleflight;
     private final RouteDistributedLock routeDistributedLock;
@@ -35,6 +37,7 @@ public class RedirectServiceImpl implements RedirectService {
     public RedirectServiceImpl(
             RouteSnapshotMapper routeSnapshotMapper,
             LocalRouteCache localRouteCache,
+            RouteBloomFilter routeBloomFilter,
             RedisRouteCache redisRouteCache,
             RouteSingleflight routeSingleflight,
             RouteDistributedLock routeDistributedLock,
@@ -43,6 +46,7 @@ public class RedirectServiceImpl implements RedirectService {
         this(
                 routeSnapshotMapper,
                 localRouteCache,
+                routeBloomFilter,
                 redisRouteCache,
                 routeSingleflight,
                 routeDistributedLock,
@@ -54,6 +58,7 @@ public class RedirectServiceImpl implements RedirectService {
     public RedirectServiceImpl(
             RouteSnapshotMapper routeSnapshotMapper,
             LocalRouteCache localRouteCache,
+            RouteBloomFilter routeBloomFilter,
             RedisRouteCache redisRouteCache,
             RouteSingleflight routeSingleflight,
             RouteDistributedLock routeDistributedLock,
@@ -62,6 +67,7 @@ public class RedirectServiceImpl implements RedirectService {
     ) {
         this.routeSnapshotMapper = Objects.requireNonNull(routeSnapshotMapper, "routeSnapshotMapper must not be null");
         this.localRouteCache = Objects.requireNonNull(localRouteCache, "localRouteCache must not be null");
+        this.routeBloomFilter = Objects.requireNonNull(routeBloomFilter, "routeBloomFilter must not be null");
         this.redisRouteCache = Objects.requireNonNull(redisRouteCache, "redisRouteCache must not be null");
         this.routeSingleflight = Objects.requireNonNull(routeSingleflight, "routeSingleflight must not be null");
         this.routeDistributedLock = Objects.requireNonNull(routeDistributedLock, "routeDistributedLock must not be null");
@@ -70,19 +76,26 @@ public class RedirectServiceImpl implements RedirectService {
     }
 
     /**
-     * 按 L1 Caffeine -> 单机 Singleflight 合并 -> L2 Redis -> 跨实例 Redis 分布式锁（含 Double-Check）-> MySQL
+     * 按 L1 Caffeine -> Redis BitMap 布隆过滤器 -> 单机 Singleflight 合并 -> L2 Redis -> 跨实例 Redis 分布式锁（含 Double-Check）-> MySQL
      * 链路解析路由快照，并逐级回填缓存：
      * 1. L1 命中：零锁、0 次查 Redis、0 次查 MySQL，直接校验状态与时间窗后返回；
-     * 2. L1 未命中：按 {@code shortCode} 进入单机 Singleflight 合并同机并发回源，仅由领跑线程执行后续链路；
-     * 3. 领跑线程先查 L2 Redis，命中则直接回填 L1 返回（完全不触碰分布式锁）；若 L2 缓存开关已关闭，
+     * 2. L1 未命中后先过 Redis BitMap 布隆过滤器：若判定一定不存在（返回 {@code false}），立刻抛出 404，
+     *    0 次进入 Singleflight / L2 Redis / 分布式锁 / MySQL，拦截随机不存在短码引起的缓存穿透；
+     * 3. 布隆过滤器放行后按 {@code shortCode} 进入单机 Singleflight 合并同机并发回源，仅由领跑线程执行后续链路；
+     * 4. 领跑线程先查 L2 Redis，命中则直接回填 L1 返回（完全不触碰分布式锁）；若 L2 缓存开关已关闭，
      *    则在记录 L2 bypass 后直接跳过分布式锁回源 MySQL，避免竞争实例退避后反复 Double-Check 已旁路的 L2；
-     * 4. L2 开启且未命中时争抢跨实例分布式锁：持锁后 Double-Check L2 再回源 MySQL 并在 {@code finally} 原子释放锁，
+     * 5. L2 开启且未命中时争抢跨实例分布式锁：持锁后 Double-Check L2 再回源 MySQL 并在 {@code finally} 原子释放锁，
      *    竞争失败则有界短暂退避 + 重查 L2 + 重试抢锁，Redis 故障或重试耗尽时 fail-open 回源保障 302 可用性。
      */
     @Override
     public RedirectTarget resolve(String shortCode) {
         RouteSnapshot snapshot = localRouteCache.get(shortCode)
-                .orElseGet(() -> routeSingleflight.execute(shortCode, () -> loadFromL2OrDatabase(shortCode)));
+                .orElseGet(() -> {
+                    if (!routeBloomFilter.mightContain(shortCode)) {
+                        throw new TrackingLinkNotFoundException(shortCode);
+                    }
+                    return routeSingleflight.execute(shortCode, () -> loadFromL2OrDatabase(shortCode));
+                });
 
         return validateAndBuildTarget(snapshot);
     }

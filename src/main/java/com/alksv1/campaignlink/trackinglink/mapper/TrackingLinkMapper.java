@@ -23,5 +23,7 @@ public interface TrackingLinkMapper {
 
     List<String> selectShortCodesByCampaignId(@Param("campaignId") Long campaignId);
 
+    List<TrackingLink> selectShortCodePageAfterId(@Param("afterId") long afterId, @Param("limit") int limit);
+
     int updateStatusById(@Param("id") long id, @Param("status") String status);
 }
