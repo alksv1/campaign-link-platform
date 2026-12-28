@@ -4,6 +4,7 @@ import com.alksv1.campaignlink.redirect.cache.BloomFilterProperties;
 import com.alksv1.campaignlink.redirect.cache.DistributedLockProperties;
 import com.alksv1.campaignlink.redirect.cache.L1RouteCacheProperties;
 import com.alksv1.campaignlink.redirect.cache.L2RouteCacheProperties;
+import com.alksv1.campaignlink.redirect.cache.RedisCircuitBreakerProperties;
 import com.alksv1.campaignlink.redirect.cache.SingleflightProperties;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -18,7 +19,8 @@ import java.time.Clock;
         L1RouteCacheProperties.class,
         L2RouteCacheProperties.class,
         SingleflightProperties.class,
-        DistributedLockProperties.class
+        DistributedLockProperties.class,
+        RedisCircuitBreakerProperties.class
 })
 public class RedirectConfig {
 

@@ -26,6 +26,10 @@ spring:
     redis:
       host: localhost
       port: 6379
+      timeout: ${REDIS_COMMAND_TIMEOUT:100ms}
+      connect-timeout: ${REDIS_CONNECT_TIMEOUT:500ms}
+      lettuce:
+        shutdown-timeout: 100ms
 
   flyway:
     enabled: true
@@ -84,3 +88,8 @@ campaign-link:
       lease-ms: ${CACHE_LOCK_LEASE_MS:3000}
       retry-max-attempts: ${CACHE_LOCK_RETRY_MAX_ATTEMPTS:5}
       retry-wait-ms: ${CACHE_LOCK_RETRY_WAIT_MS:30}
+    redis-circuit-breaker:
+      enabled: ${CACHE_REDIS_CB_ENABLED:true}
+      failure-threshold: ${CACHE_REDIS_CB_FAILURE_THRESHOLD:5}
+      open-duration: ${CACHE_REDIS_CB_OPEN_DURATION:10s}
+      half-open-max-probes: ${CACHE_REDIS_CB_HALF_OPEN_PROBES:2}

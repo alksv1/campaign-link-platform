@@ -52,30 +52,37 @@ public class RouteDistributedLock {
 
     private final StringRedisTemplate stringRedisTemplate;
     private final DistributedLockProperties properties;
+    private final RedisCircuitBreaker circuitBreaker;
     private final Counter acquireAcquiredCounter;
     private final Counter acquireContendedCounter;
     private final Counter acquireBypassCounter;
+    private final Counter acquireCircuitOpenCounter;
     private final Counter acquireErrorCounter;
     private final Counter releaseReleasedCounter;
     private final Counter releaseExpiredCounter;
+    private final Counter releaseCircuitOpenCounter;
     private final Counter releaseErrorCounter;
     private final Counter fallbackCounter;
 
     public RouteDistributedLock(
             StringRedisTemplate stringRedisTemplate,
             DistributedLockProperties properties,
+            RedisCircuitBreaker circuitBreaker,
             MeterRegistry meterRegistry
     ) {
         this.stringRedisTemplate = Objects.requireNonNull(stringRedisTemplate, "stringRedisTemplate must not be null");
         this.properties = Objects.requireNonNull(properties, "properties must not be null");
+        this.circuitBreaker = Objects.requireNonNull(circuitBreaker, "circuitBreaker must not be null");
         Objects.requireNonNull(meterRegistry, "meterRegistry must not be null");
 
         this.acquireAcquiredCounter = registerAcquireCounter(meterRegistry, "acquired");
         this.acquireContendedCounter = registerAcquireCounter(meterRegistry, "contended");
         this.acquireBypassCounter = registerAcquireCounter(meterRegistry, "bypass");
+        this.acquireCircuitOpenCounter = registerAcquireCounter(meterRegistry, "circuit_open");
         this.acquireErrorCounter = registerAcquireCounter(meterRegistry, "error");
         this.releaseReleasedCounter = registerReleaseCounter(meterRegistry, "released");
         this.releaseExpiredCounter = registerReleaseCounter(meterRegistry, "expired");
+        this.releaseCircuitOpenCounter = registerReleaseCounter(meterRegistry, "circuit_open");
         this.releaseErrorCounter = registerReleaseCounter(meterRegistry, "error");
         this.fallbackCounter = Counter.builder(FALLBACK_METRIC)
                 .description("Number of route cache loads that fell back to database after exhausting distributed lock retries")
@@ -98,12 +105,21 @@ public class RouteDistributedLock {
             return LockAttempt.bypassed();
         }
 
+        // Redis 熔断打开时直接短路并返回 CIRCUIT_OPEN，由调用方 0 退避立即 fail-open 回源
+        if (!circuitBreaker.tryAcquirePermission()) {
+            acquireCircuitOpenCounter.increment();
+            log.debug("Redis 熔断器已打开，短路跳过 L2 Redis 路由分布式锁获取，立即降级回源数据库: shortCode={}", shortCode);
+            return LockAttempt.circuitOpen();
+        }
+
         String key = buildKey(shortCode);
         String token = UUID.randomUUID().toString();
         Duration lease = Duration.ofMillis(properties.leaseMs());
         try {
             // 底层发送单条原子命令 SET key token PX leaseMs NX，避免 SETNX + EXPIRE 拆分导致的崩溃死锁风险
             Boolean acquired = stringRedisTemplate.opsForValue().setIfAbsent(key, token, lease);
+            // 无论是成功抢锁还是发生锁竞争（CONTENDED），都说明 Redis 正常响应，必须记录熔断器成功
+            circuitBreaker.onSuccess();
             if (Boolean.TRUE.equals(acquired)) {
                 acquireAcquiredCounter.increment();
                 return LockAttempt.acquired(token);
@@ -111,6 +127,7 @@ public class RouteDistributedLock {
             acquireContendedCounter.increment();
             return LockAttempt.contended();
         } catch (RuntimeException exception) {
+            circuitBreaker.onFailure();
             acquireErrorCounter.increment();
             log.warn(
                     "获取 L2 Redis 路由分布式锁失败，立即降级回源数据库: shortCode={}, key={}, leaseMs={}",
@@ -135,9 +152,16 @@ public class RouteDistributedLock {
             return;
         }
 
+        if (!circuitBreaker.tryAcquirePermission()) {
+            releaseCircuitOpenCounter.increment();
+            log.debug("Redis 熔断器已打开，短路跳过 L2 Redis 路由分布式锁释放，依赖租约 PX 自动过期: shortCode={}", shortCode);
+            return;
+        }
+
         String key = buildKey(shortCode);
         try {
             Long deleted = stringRedisTemplate.execute(UNLOCK_SCRIPT, List.of(key), token);
+            circuitBreaker.onSuccess();
             if (deleted != null && deleted > 0L) {
                 releaseReleasedCounter.increment();
             } else {
@@ -149,6 +173,7 @@ public class RouteDistributedLock {
                 );
             }
         } catch (RuntimeException exception) {
+            circuitBreaker.onFailure();
             releaseErrorCounter.increment();
             log.warn(
                     "释放 L2 Redis 路由分布式锁失败，已忽略并依赖租约自动过期: shortCode={}, key={}",
@@ -203,6 +228,7 @@ public class RouteDistributedLock {
         ACQUIRED,
         CONTENDED,
         BYPASSED,
+        CIRCUIT_OPEN,
         ERROR
     }
 
@@ -221,6 +247,10 @@ public class RouteDistributedLock {
 
         public static LockAttempt bypassed() {
             return new LockAttempt(Status.BYPASSED, null);
+        }
+
+        public static LockAttempt circuitOpen() {
+            return new LockAttempt(Status.CIRCUIT_OPEN, null);
         }
 
         public static LockAttempt error() {

@@ -54,6 +54,8 @@ class BloomFilterConfigTest {
         assertThat(meterRegistry.find(RouteBloomFilter.REQUESTS_METRIC)
                 .tag(RouteBloomFilter.RESULT_TAG, "not_ready").counter()).isNotNull();
         assertThat(meterRegistry.find(RouteBloomFilter.REQUESTS_METRIC)
+                .tag(RouteBloomFilter.RESULT_TAG, "circuit_open").counter()).isNotNull();
+        assertThat(meterRegistry.find(RouteBloomFilter.REQUESTS_METRIC)
                 .tag(RouteBloomFilter.RESULT_TAG, "error").counter()).isNotNull();
         assertThat(meterRegistry.find(RouteBloomFilter.WRITE_FAILED_METRIC).counter()).isNotNull();
     }

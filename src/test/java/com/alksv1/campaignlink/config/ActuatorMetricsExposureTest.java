@@ -1,5 +1,6 @@
 package com.alksv1.campaignlink.config;
 
+import com.alksv1.campaignlink.redirect.cache.RedisCircuitBreaker;
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RouteBloomFilter;
 import com.alksv1.campaignlink.stats.service.impl.DatabaseClickEventRecorder;
@@ -74,12 +75,19 @@ class ActuatorMetricsExposureTest {
                             RedisRouteCache.EVICT_FAILED_METRIC,
                             RouteBloomFilter.REQUESTS_METRIC,
                             RouteBloomFilter.WRITE_FAILED_METRIC,
+                            RedisCircuitBreaker.STATE_METRIC,
+                            RedisCircuitBreaker.CALLS_METRIC,
+                            RedisCircuitBreaker.TRANSITIONS_METRIC,
                             DatabaseClickEventRecorder.CLICK_RECORD_FAILED_METRIC
                     )));
 
             mvc.perform(get("/actuator/metrics/{metric}", RedisRouteCache.REQUESTS_METRIC))
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$.name").value(RedisRouteCache.REQUESTS_METRIC));
+
+            mvc.perform(get("/actuator/metrics/{metric}", RedisCircuitBreaker.STATE_METRIC))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value(RedisCircuitBreaker.STATE_METRIC));
 
             mvc.perform(get("/actuator/metrics/{metric}", DatabaseClickEventRecorder.CLICK_RECORD_FAILED_METRIC))
                     .andExpect(status().isOk())

@@ -12,6 +12,7 @@ import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.RedisScript;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -37,16 +38,21 @@ class RouteBloomFilterTest {
     private StringRedisTemplate stringRedisTemplate;
 
     private SimpleMeterRegistry meterRegistry;
+    private RedisCircuitBreaker circuitBreaker;
 
     @BeforeEach
     void setUp() {
         meterRegistry = new SimpleMeterRegistry();
+        circuitBreaker = new RedisCircuitBreaker(
+                new RedisCircuitBreakerProperties(true, 5, Duration.ofSeconds(10), 2),
+                meterRegistry
+        );
     }
 
     @Test
     void computesOptimalBitSizeAndHashFunctionsWithinSafetyBounds() {
         BloomFilterProperties defaults = new BloomFilterProperties(true, "cl:bloom:route", 1_000_000L, 0.01, true, 1000);
-        RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, defaults, meterRegistry);
+        RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, defaults, circuitBreaker, meterRegistry);
 
         assertThat(filter.bitSize()).isEqualTo(9_585_059L);
         assertThat(filter.hashFunctions()).isEqualTo(7);
@@ -64,7 +70,7 @@ class RouteBloomFilterTest {
     @Test
     void computesDeterministicNonNegativeBitOffsetsInBounds() {
         BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1_000_000L, 0.01, false, 1000);
-        RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, meterRegistry);
+        RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, circuitBreaker, meterRegistry);
 
         long[] first = filter.computeBitOffsets("AbCd1234");
         long[] second = filter.computeBitOffsets("AbCd1234");
@@ -86,7 +92,7 @@ class RouteBloomFilterTest {
     @Test
     void bypassesRedisCompletelyWhenDisabled() {
         BloomFilterProperties disabledProps = new BloomFilterProperties(false, "cl:bloom:route", 1_000_000L, 0.01, true, 1000);
-        RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, disabledProps, meterRegistry);
+        RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, disabledProps, circuitBreaker, meterRegistry);
 
         assertThat(filter.isEnabled()).isFalse();
         assertThat(filter.mightContain("AbCd1234")).isTrue();
@@ -106,7 +112,7 @@ class RouteBloomFilterTest {
     @Test
     void passesNullOrBlankShortCodeWithoutTouchingRedisOrPollutingMetrics() {
         BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1_000_000L, 0.01, false, 1000);
-        RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, meterRegistry);
+        RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, circuitBreaker, meterRegistry);
 
         assertThat(filter.mightContain(null)).isTrue();
         assertThat(filter.mightContain("")).isTrue();
@@ -130,7 +136,7 @@ class RouteBloomFilterTest {
     @Test
     void failsOpenWithNotReadyBeforeWarmupCompletes() {
         BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1_000_000L, 0.01, true, 1000);
-        RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, meterRegistry);
+        RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, circuitBreaker, meterRegistry);
 
         assertThat(filter.isReady()).isFalse();
         assertThat(filter.mightContain("NoWarm01")).isTrue();
@@ -150,7 +156,7 @@ class RouteBloomFilterTest {
                 .contains("return 1");
 
         BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1_000_000L, 0.01, true, 1000);
-        RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, meterRegistry);
+        RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, circuitBreaker, meterRegistry);
         filter.markReady();
         assertThat(filter.isReady()).isTrue();
 
@@ -173,7 +179,7 @@ class RouteBloomFilterTest {
     @SuppressWarnings("unchecked")
     void failsOpenAndIncrementsErrorOnRedisExceptionOrNullResultDuringCheck() {
         BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1_000_000L, 0.01, false, 1000);
-        RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, meterRegistry);
+        RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, circuitBreaker, meterRegistry);
 
         when(stringRedisTemplate.execute(same(RouteBloomFilter.CHECK_BITS_SCRIPT), anyList(), any(Object[].class)))
                 .thenThrow(new RedisConnectionFailureException("Simulated Redis outage"))
@@ -195,7 +201,7 @@ class RouteBloomFilterTest {
                 .contains("return 1");
 
         BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1_000_000L, 0.01, false, 1000);
-        RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, meterRegistry);
+        RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, circuitBreaker, meterRegistry);
         Object[] expectedArgs = toArgs(filter.computeBitOffsets("AddOne01"));
 
         when(stringRedisTemplate.execute(same(RouteBloomFilter.ADD_BITS_SCRIPT), eq(List.of("cl:bloom:route")), eq(expectedArgs)))
@@ -212,7 +218,7 @@ class RouteBloomFilterTest {
     @SuppressWarnings("unchecked")
     void marksNotReadyOnAddFailureToPreventSilentFalseNegatives() {
         BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1_000_000L, 0.01, false, 1000);
-        RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, meterRegistry);
+        RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, circuitBreaker, meterRegistry);
         assertThat(filter.isReady()).isTrue();
 
         when(stringRedisTemplate.execute(same(RouteBloomFilter.ADD_BITS_SCRIPT), anyList(), any(Object[].class)))
@@ -233,7 +239,7 @@ class RouteBloomFilterTest {
     @SuppressWarnings("unchecked")
     void chunksAddAllIntoBoundedLuaEvalBatchesAndDeduplicatesInputs() {
         BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1_000_000L, 0.01, true, 1000);
-        RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, meterRegistry);
+        RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, circuitBreaker, meterRegistry);
         assertThat(filter.hashFunctions()).isEqualTo(7);
 
         // 300 个唯一短码 * 7 个哈希位 = 2100 个偏移，按 ADD_BATCH_MAX_OFFSETS=2000 切分为 2 次 Lua EVAL（2000 + 100）
@@ -265,7 +271,7 @@ class RouteBloomFilterTest {
     @SuppressWarnings("unchecked")
     void returnsFalseAndMarksNotReadyWhenAddAllFailsOnRedisException() {
         BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1_000_000L, 0.01, false, 1000);
-        RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, meterRegistry);
+        RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, circuitBreaker, meterRegistry);
         assertThat(filter.isReady()).isTrue();
 
         when(stringRedisTemplate.execute(same(RouteBloomFilter.ADD_BITS_SCRIPT), anyList(), any(Object[].class)))
@@ -279,7 +285,7 @@ class RouteBloomFilterTest {
     @Test
     void checksRedisConnectivitySafely() {
         BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1_000_000L, 0.01, true, 1000);
-        RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, meterRegistry);
+        RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, circuitBreaker, meterRegistry);
 
         when(stringRedisTemplate.hasKey("cl:bloom:route"))
                 .thenReturn(Boolean.FALSE)
@@ -334,6 +340,78 @@ class RouteBloomFilterTest {
         doThrow(new RuntimeException("unexpected failure")).when(mockFilter).add("Evnt0002");
         assertThatCode(() -> listener.onTrackingLinkCreated(new TrackingLinkCreatedEvent(11L, "Evnt0002")))
                 .doesNotThrowAnyException();
+    }
+
+    @Test
+    void shortCircuitsLookupWriteAndConnectivityWhenCircuitBreakerIsOpen() {
+        RedisCircuitBreaker openBreaker = new RedisCircuitBreaker(
+                new RedisCircuitBreakerProperties(true, 1, Duration.ofSeconds(10), 1),
+                meterRegistry,
+                () -> 1_000_000_000L
+        );
+        openBreaker.onFailure();
+        assertThat(openBreaker.isOpen()).isTrue();
+
+        BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1_000_000L, 0.01, false, 1000);
+        RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, openBreaker, meterRegistry);
+        assertThat(filter.isReady()).isTrue();
+
+        // 1. mightContain 熔断短路必须 strict fail-open 返回 true 且 0 次访问 Redis
+        assertThat(filter.mightContain("OpenBl01")).isTrue();
+        assertThat(requestCount("circuit_open")).isEqualTo(1.0);
+        assertThat(filter.isReady()).isTrue();
+
+        // 2. add 熔断短路必须返回 false、记录写失败指标，并将 ready 翻转为 false（防止零假阴性被破坏）
+        assertThat(filter.add("NewOpen1")).isFalse();
+        assertThat(filter.isReady()).isFalse();
+        assertThat(writeFailedCount()).isEqualTo(1.0);
+
+        // 3. 重新置为 ready 后验证 addAll 短路同样返回 false、记录写失败并将 ready 翻转为 false
+        filter.markReady();
+        assertThat(filter.addAll(List.of("BatchO01", "BatchO02"))).isFalse();
+        assertThat(filter.isReady()).isFalse();
+        assertThat(writeFailedCount()).isEqualTo(2.0);
+
+        // 4. checkConnectivity 短路返回 false
+        assertThat(filter.checkConnectivity()).isFalse();
+
+        verifyNoInteractions(stringRedisTemplate);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void normalLuaResponsesResetFailuresWhileRepeatedRedisErrorsTripCircuitBreaker() {
+        RedisCircuitBreaker breaker = new RedisCircuitBreaker(
+                new RedisCircuitBreakerProperties(true, 2, Duration.ofSeconds(10), 1),
+                meterRegistry,
+                () -> 1_000_000_000L
+        );
+        BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1_000_000L, 0.01, false, 1000);
+        RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, breaker, meterRegistry);
+
+        when(stringRedisTemplate.execute(same(RouteBloomFilter.CHECK_BITS_SCRIPT), anyList(), any(Object[].class)))
+                .thenReturn(0L)
+                .thenReturn(1L)
+                .thenThrow(new RedisConnectionFailureException("Redis timeout 1"))
+                .thenThrow(new RedisConnectionFailureException("Redis timeout 2"));
+
+        // 先有 1 次失败，随后 Lua 返回 0L 与 1L 都证明 Redis 健康，重置失败计数不触发熔断
+        breaker.onFailure();
+        assertThat(filter.mightContain("MissOk01")).isFalse();
+        breaker.onFailure();
+        assertThat(filter.mightContain("HitOk001")).isTrue();
+        assertThat(breaker.state()).isEqualTo(RedisCircuitBreaker.State.CLOSED);
+
+        // 连续 2 次 Redis 异常触发熔断打开，第 3 次查询直接短路返回 true（0 次访问 Redis）
+        assertThat(filter.mightContain("Fail0001")).isTrue();
+        assertThat(filter.mightContain("Fail0002")).isTrue();
+        assertThat(breaker.isOpen()).isTrue();
+
+        assertThat(filter.mightContain("Short001")).isTrue();
+        verify(stringRedisTemplate, times(4))
+                .execute(same(RouteBloomFilter.CHECK_BITS_SCRIPT), anyList(), any(Object[].class));
+        assertThat(requestCount("error")).isEqualTo(2.0);
+        assertThat(requestCount("circuit_open")).isEqualTo(1.0);
     }
 
     private static Object[] toArgs(long[] offsets) {
