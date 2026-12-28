@@ -1,11 +1,14 @@
 package com.alksv1.campaignlink.trackinglink;
 
+import com.alksv1.campaignlink.campaign.exception.CampaignNotFoundException;
 import com.alksv1.campaignlink.campaign.service.CampaignService;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkCreateRequest;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkResponse;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkStatusUpdateRequest;
 import com.alksv1.campaignlink.trackinglink.entity.TrackingLink;
+import com.alksv1.campaignlink.trackinglink.event.TrackingLinkCreatedEvent;
 import com.alksv1.campaignlink.trackinglink.event.TrackingLinkStatusUpdatedEvent;
+import com.alksv1.campaignlink.trackinglink.exception.ShortCodeGenerationException;
 import com.alksv1.campaignlink.trackinglink.exception.TrackingLinkNotFoundException;
 import com.alksv1.campaignlink.trackinglink.mapper.TrackingLinkMapper;
 import com.alksv1.campaignlink.trackinglink.service.ShortCodeGenerator;
@@ -17,6 +20,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.transaction.PlatformTransactionManager;
 
 import java.time.LocalDateTime;
@@ -146,6 +150,33 @@ class TrackingLinkServiceTest {
         ArgumentCaptor<TrackingLink> captor = ArgumentCaptor.forClass(TrackingLink.class);
         verify(trackingLinkMapper).insert(captor.capture());
         assertThat(captor.getValue().getTargetUrl()).isEqualTo(expectedAsciiUrl);
+        verify(eventPublisher).publishEvent(new TrackingLinkCreatedEvent(30L, "CnUrl001"));
+    }
+
+    @Test
+    void doesNotPublishCreatedEventWhenCampaignDoesNotExist() {
+        when(campaignService.getById(404L)).thenThrow(new CampaignNotFoundException(404L));
+
+        assertThatThrownBy(() -> trackingLinkService.create(
+                404L,
+                new TrackingLinkCreateRequest("wechat", "https://example.com/missing-campaign", "ACTIVE")
+        )).isInstanceOf(CampaignNotFoundException.class);
+
+        verifyNoInteractions(shortCodeGenerator, trackingLinkMapper, eventPublisher);
+    }
+
+    @Test
+    void doesNotPublishCreatedEventWhenShortCodeCollisionsExhaustRetries() {
+        when(shortCodeGenerator.generate(10L, "https://example.com/collide")).thenReturn("DupCode1");
+        when(trackingLinkMapper.insert(any(TrackingLink.class)))
+                .thenThrow(new DuplicateKeyException("duplicate short_code"));
+
+        assertThatThrownBy(() -> trackingLinkService.create(
+                10L,
+                new TrackingLinkCreateRequest("douyin", "https://example.com/collide", "ACTIVE")
+        )).isInstanceOf(ShortCodeGenerationException.class);
+
+        verifyNoInteractions(eventPublisher);
     }
 
     @Test

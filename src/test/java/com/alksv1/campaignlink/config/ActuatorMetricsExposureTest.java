@@ -1,6 +1,7 @@
 package com.alksv1.campaignlink.config;
 
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
+import com.alksv1.campaignlink.redirect.cache.RouteBloomFilter;
 import com.alksv1.campaignlink.stats.service.impl.DatabaseClickEventRecorder;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -22,7 +23,8 @@ class ActuatorMetricsExposureTest {
             "spring.datasource.driver-class-name=org.h2.Driver",
             "spring.datasource.username=sa",
             "spring.datasource.password=",
-            "management.health.redis.enabled=false"
+            "management.health.redis.enabled=false",
+            "campaign-link.cache.bloom.warmup-on-startup=false"
     })
     @AutoConfigureMockMvc
     class DefaultExposure {
@@ -48,6 +50,7 @@ class ActuatorMetricsExposureTest {
             "spring.datasource.username=sa",
             "spring.datasource.password=",
             "management.health.redis.enabled=false",
+            "campaign-link.cache.bloom.warmup-on-startup=false",
             "MANAGEMENT_ENDPOINTS_INCLUDE=health,metrics"
     })
     @AutoConfigureMockMvc
@@ -69,6 +72,8 @@ class ActuatorMetricsExposureTest {
                             RedisRouteCache.WRITE_FAILED_METRIC,
                             RedisRouteCache.EVICT_REQUESTS_METRIC,
                             RedisRouteCache.EVICT_FAILED_METRIC,
+                            RouteBloomFilter.REQUESTS_METRIC,
+                            RouteBloomFilter.WRITE_FAILED_METRIC,
                             DatabaseClickEventRecorder.CLICK_RECORD_FAILED_METRIC
                     )));
 

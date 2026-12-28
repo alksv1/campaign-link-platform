@@ -1,10 +1,12 @@
 package com.alksv1.campaignlink.redirect;
 
+import com.alksv1.campaignlink.redirect.cache.BloomFilterProperties;
 import com.alksv1.campaignlink.redirect.cache.DistributedLockProperties;
 import com.alksv1.campaignlink.redirect.cache.L1RouteCacheProperties;
 import com.alksv1.campaignlink.redirect.cache.L2RouteCacheProperties;
 import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
+import com.alksv1.campaignlink.redirect.cache.RouteBloomFilter;
 import com.alksv1.campaignlink.redirect.cache.RouteDistributedLock;
 import com.alksv1.campaignlink.redirect.cache.RouteSingleflight;
 import com.alksv1.campaignlink.redirect.cache.RouteSnapshot;
@@ -50,7 +52,9 @@ import java.util.function.BooleanSupplier;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.lenient;
@@ -75,6 +79,9 @@ class RedirectServiceCacheTest {
     private LocalRouteCache localRouteCache;
 
     @Mock
+    private RouteBloomFilter routeBloomFilter;
+
+    @Mock
     private RedisRouteCache redisRouteCache;
 
     @Mock
@@ -88,10 +95,12 @@ class RedirectServiceCacheTest {
     void setUp() {
         routeSingleflight = new RouteSingleflight(new SingleflightProperties(true), new SimpleMeterRegistry());
         recordedBackoffWaits = new ArrayList<>();
+        lenient().when(routeBloomFilter.mightContain(anyString())).thenReturn(true);
         lenient().when(redisRouteCache.isEnabled()).thenReturn(true);
         redirectService = new RedirectServiceImpl(
                 routeSnapshotMapper,
                 localRouteCache,
+                routeBloomFilter,
                 redisRouteCache,
                 routeSingleflight,
                 routeDistributedLock,
@@ -103,11 +112,13 @@ class RedirectServiceCacheTest {
     @Test
     void servesActiveRedirectFromL1CacheWithZeroRedisAndZeroDatabaseCalls() {
         RouteSnapshotMapper mockedMapper = mock(RouteSnapshotMapper.class);
+        RouteBloomFilter mockedBloomFilter = mock(RouteBloomFilter.class);
         RouteSingleflight mockedRouteSingleflight = mock(RouteSingleflight.class);
         RouteDistributedLock mockedRouteDistributedLock = mock(RouteDistributedLock.class);
         RedirectService service = new RedirectServiceImpl(
                 mockedMapper,
                 localRouteCache,
+                mockedBloomFilter,
                 redisRouteCache,
                 mockedRouteSingleflight,
                 mockedRouteDistributedLock,
@@ -133,9 +144,44 @@ class RedirectServiceCacheTest {
                 10L, 20L, "L1Hit001", "douyin", "https://example.com/l1-cached-target"
         ));
         verifyNoInteractions(
+                mockedBloomFilter,
                 mockedRouteSingleflight,
                 mockedRouteDistributedLock,
                 redisRouteCache,
+                mockedMapper
+        );
+        verify(localRouteCache, never()).putIfUnchanged(any(), anyLong());
+    }
+
+    @Test
+    void rejectsMissingShortCodeImmediatelyAtBloomFilterWithZeroDownstreamCalls() {
+        RouteSnapshotMapper mockedMapper = mock(RouteSnapshotMapper.class);
+        RouteBloomFilter mockedBloomFilter = mock(RouteBloomFilter.class);
+        RouteSingleflight mockedRouteSingleflight = mock(RouteSingleflight.class);
+        RouteDistributedLock mockedRouteDistributedLock = mock(RouteDistributedLock.class);
+        RedirectService service = new RedirectServiceImpl(
+                mockedMapper,
+                localRouteCache,
+                mockedBloomFilter,
+                redisRouteCache,
+                mockedRouteSingleflight,
+                mockedRouteDistributedLock,
+                FIXED_CLOCK
+        );
+        when(localRouteCache.get("MissBl01")).thenReturn(Optional.empty());
+        when(mockedBloomFilter.mightContain("MissBl01")).thenReturn(false);
+
+        assertThatThrownBy(() -> service.resolve("MissBl01"))
+                .isInstanceOf(TrackingLinkNotFoundException.class)
+                .hasMessageContaining("MissBl01");
+
+        InOrder order = inOrder(localRouteCache, mockedBloomFilter);
+        order.verify(localRouteCache).get("MissBl01");
+        order.verify(mockedBloomFilter).mightContain("MissBl01");
+        verifyNoInteractions(
+                mockedRouteSingleflight,
+                redisRouteCache,
+                mockedRouteDistributedLock,
                 mockedMapper
         );
         verify(localRouteCache, never()).putIfUnchanged(any(), anyLong());
@@ -149,11 +195,13 @@ class RedirectServiceCacheTest {
     })
     void validatesLinkStatusInMemoryOnL1HitWithoutTouchingRedisOrDatabase(String linkStatus, String expectedCode) {
         RouteSnapshotMapper mockedMapper = mock(RouteSnapshotMapper.class);
+        RouteBloomFilter mockedBloomFilter = mock(RouteBloomFilter.class);
         RouteSingleflight mockedRouteSingleflight = mock(RouteSingleflight.class);
         RouteDistributedLock mockedRouteDistributedLock = mock(RouteDistributedLock.class);
         RedirectService service = new RedirectServiceImpl(
                 mockedMapper,
                 localRouteCache,
+                mockedBloomFilter,
                 redisRouteCache,
                 mockedRouteSingleflight,
                 mockedRouteDistributedLock,
@@ -170,6 +218,7 @@ class RedirectServiceCacheTest {
                 .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo(expectedCode));
 
         verifyNoInteractions(
+                mockedBloomFilter,
                 mockedRouteSingleflight,
                 mockedRouteDistributedLock,
                 redisRouteCache,
@@ -187,11 +236,13 @@ class RedirectServiceCacheTest {
     })
     void validatesCampaignStatusInMemoryOnL1HitWithoutTouchingRedisOrDatabase(String campaignStatus, String expectedCode) {
         RouteSnapshotMapper mockedMapper = mock(RouteSnapshotMapper.class);
+        RouteBloomFilter mockedBloomFilter = mock(RouteBloomFilter.class);
         RouteSingleflight mockedRouteSingleflight = mock(RouteSingleflight.class);
         RouteDistributedLock mockedRouteDistributedLock = mock(RouteDistributedLock.class);
         RedirectService service = new RedirectServiceImpl(
                 mockedMapper,
                 localRouteCache,
+                mockedBloomFilter,
                 redisRouteCache,
                 mockedRouteSingleflight,
                 mockedRouteDistributedLock,
@@ -208,6 +259,7 @@ class RedirectServiceCacheTest {
                 .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo(expectedCode));
 
         verifyNoInteractions(
+                mockedBloomFilter,
                 mockedRouteSingleflight,
                 mockedRouteDistributedLock,
                 redisRouteCache,
@@ -219,11 +271,13 @@ class RedirectServiceCacheTest {
     @Test
     void validatesCampaignTimeWindowInMemoryOnL1HitWithoutTouchingRedisOrDatabase() {
         RouteSnapshotMapper mockedMapper = mock(RouteSnapshotMapper.class);
+        RouteBloomFilter mockedBloomFilter = mock(RouteBloomFilter.class);
         RouteSingleflight mockedRouteSingleflight = mock(RouteSingleflight.class);
         RouteDistributedLock mockedRouteDistributedLock = mock(RouteDistributedLock.class);
         RedirectService service = new RedirectServiceImpl(
                 mockedMapper,
                 localRouteCache,
+                mockedBloomFilter,
                 redisRouteCache,
                 mockedRouteSingleflight,
                 mockedRouteDistributedLock,
@@ -251,6 +305,7 @@ class RedirectServiceCacheTest {
                 .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo("CAMPAIGN_EXPIRED"));
 
         verifyNoInteractions(
+                mockedBloomFilter,
                 mockedRouteSingleflight,
                 mockedRouteDistributedLock,
                 redisRouteCache,
@@ -606,6 +661,7 @@ class RedirectServiceCacheTest {
         RedirectService interruptingService = new RedirectServiceImpl(
                 routeSnapshotMapper,
                 localRouteCache,
+                routeBloomFilter,
                 redisRouteCache,
                 routeSingleflight,
                 routeDistributedLock,
@@ -766,9 +822,15 @@ class RedirectServiceCacheTest {
                 new DistributedLockProperties(true, "cl:lock:route:", 3000, 5, 30),
                 meterRegistry
         );
+        RouteBloomFilter disabledBloomFilter = new RouteBloomFilter(
+                untouchedTemplate,
+                new BloomFilterProperties(false, "cl:bloom:route", 1_000_000L, 0.01, false, 1000),
+                meterRegistry
+        );
         RedirectService serviceWithRealCaches = new RedirectServiceImpl(
                 routeSnapshotMapper,
                 realLocalCache,
+                disabledBloomFilter,
                 disabledRedisCache,
                 realSingleflight,
                 enabledDistributedLock,
@@ -823,6 +885,7 @@ class RedirectServiceCacheTest {
         RedirectService service = new RedirectServiceImpl(
                 routeSnapshotMapper,
                 realLocalCache,
+                routeBloomFilter,
                 redisRouteCache,
                 realSingleflight,
                 routeDistributedLock,
@@ -899,6 +962,7 @@ class RedirectServiceCacheTest {
         RedirectService service = new RedirectServiceImpl(
                 routeSnapshotMapper,
                 realLocalCache,
+                routeBloomFilter,
                 redisRouteCache,
                 realSingleflight,
                 routeDistributedLock,
@@ -973,9 +1037,17 @@ class RedirectServiceCacheTest {
         org.mockito.Mockito.doThrow(new RedisConnectionFailureException("Redis write timeout"))
                 .when(failingOps).set(any(), any(), any(Duration.class));
 
+        when(failingTemplate.execute(any(), anyList(), any(Object[].class)))
+                .thenThrow(new RedisConnectionFailureException("Redis bloom timeout"));
+
         SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
         LocalRouteCache realLocalCache = new LocalRouteCache(
                 new L1RouteCacheProperties(true, 1000, 30),
+                meterRegistry
+        );
+        RouteBloomFilter realBloomFilter = new RouteBloomFilter(
+                failingTemplate,
+                new BloomFilterProperties(true, "cl:bloom:route", 1_000_000L, 0.01, false, 1000),
                 meterRegistry
         );
         RedisRouteCache realRedisCache = new RedisRouteCache(
@@ -996,6 +1068,7 @@ class RedirectServiceCacheTest {
         RedirectService serviceWithRealCaches = new RedirectServiceImpl(
                 routeSnapshotMapper,
                 realLocalCache,
+                realBloomFilter,
                 realRedisCache,
                 realSingleflight,
                 realDistributedLock,
@@ -1021,6 +1094,8 @@ class RedirectServiceCacheTest {
                 .tag(LocalRouteCache.RESULT_TAG, "miss").counter().count()).isEqualTo(1.0);
         assertThat(meterRegistry.get(LocalRouteCache.REQUESTS_METRIC)
                 .tag(LocalRouteCache.RESULT_TAG, "hit").counter().count()).isEqualTo(1.0);
+        assertThat(meterRegistry.get(RouteBloomFilter.REQUESTS_METRIC)
+                .tag(RouteBloomFilter.RESULT_TAG, "error").counter().count()).isEqualTo(1.0);
         assertThat(meterRegistry.get(RedisRouteCache.REQUESTS_METRIC)
                 .tag(RedisRouteCache.RESULT_TAG, "error").counter().count()).isEqualTo(1.0);
         assertThat(meterRegistry.get(RedisRouteCache.WRITE_FAILED_METRIC).counter().count()).isEqualTo(1.0);
@@ -1045,6 +1120,7 @@ class RedirectServiceCacheTest {
         RedirectService service = new RedirectServiceImpl(
                 mockedMapper,
                 realLocalCache,
+                routeBloomFilter,
                 redisRouteCache,
                 realSingleflight,
                 routeDistributedLock,
@@ -1139,6 +1215,7 @@ class RedirectServiceCacheTest {
         RedirectService service = new RedirectServiceImpl(
                 mockedMapper,
                 realLocalCache,
+                routeBloomFilter,
                 redisRouteCache,
                 realSingleflight,
                 routeDistributedLock,

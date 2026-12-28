@@ -203,13 +203,26 @@ printf '%s' "${PAUSED_CACHE_CONTROL_HEADER}" | grep -iq "no-store"
 PAUSED_BODY=$(printf '%s\n' "${PAUSED_CAMPAIGN_REDIRECT_RESPONSE}" | awk 'found {print} /^$/ {found=1}')
 printf '%s' "${PAUSED_BODY}" | jq -e '.code == "CAMPAIGN_PAUSED"' > /dev/null
 
+# Verify missing short code returns 404 (intercepted by Redis BitMap Bloom filter)
+MISSING_REDIRECT_RESPONSE=$(curl_with_timeout -sS -i "${BASE_URL}/r/zzNonExist99" | tr -d '\r')
+echo "GET /r/zzNonExist99 response:"
+printf '%s\n' "${MISSING_REDIRECT_RESPONSE}"
+MISSING_STATUS_LINE=$(printf '%s\n' "${MISSING_REDIRECT_RESPONSE}" | head -n 1)
+printf '%s' "${MISSING_STATUS_LINE}" | grep -Eq '^HTTP/[0-9.]+ 404([[:space:]]|$)'
+MISSING_LOCATION_HEADER=$(printf '%s\n' "${MISSING_REDIRECT_RESPONSE}" | awk 'tolower($0) ~ /^location:/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')
+test -z "${MISSING_LOCATION_HEADER}"
+MISSING_BODY=$(printf '%s\n' "${MISSING_REDIRECT_RESPONSE}" | awk 'found {print} /^$/ {found=1}')
+printf '%s' "${MISSING_BODY}" | jq -e '.code == "TRACKING_LINK_NOT_FOUND"' > /dev/null
+
 FINAL_STATS_BODY=$(curl_with_timeout -fsS "${BASE_URL}/api/campaigns/${CREATED_ID}/stats")
 echo "Final GET /api/campaigns/${CREATED_ID}/stats response: ${FINAL_STATS_BODY}"
 printf '%s' "${FINAL_STATS_BODY}" | jq -e --argjson id "${CREATED_ID}" \
   '.campaignId == $id and .totalClicks == 3 and (.channelStats | length == 1) and .channelStats[0].channel == "douyin" and .channelStats[0].clicks == 3' > /dev/null
 
-if grep -E "WARN.*LocalRouteCache|ERROR.*LocalRouteCache|WARN.*RedisRouteCache|ERROR.*RedisRouteCache|WARN.*RouteCacheInvalidationListener|ERROR.*RouteCacheInvalidationListener|WARN.*RouteDistributedLock|ERROR.*RouteDistributedLock|L2 Redis 路由缓存|L1 本地路由缓存|路由分布式锁" "${APP_LOG}"; then
-  echo "Unexpected L1/L2 route cache or distributed lock warning/error found in application log!"
+grep -q "启动预热 Redis 布隆过滤器完成" "${APP_LOG}"
+
+if grep -E "WARN.*LocalRouteCache|ERROR.*LocalRouteCache|WARN.*RedisRouteCache|ERROR.*RedisRouteCache|WARN.*RouteCacheInvalidationListener|ERROR.*RouteCacheInvalidationListener|WARN.*RouteDistributedLock|ERROR.*RouteDistributedLock|WARN.*RouteBloomFilter|ERROR.*RouteBloomFilter|L2 Redis 路由缓存|L1 本地路由缓存|路由分布式锁|布隆过滤器失败|布隆过滤器中断|布隆过滤器返回异常|校验 Redis 布隆过滤器连通性失败" "${APP_LOG}"; then
+  echo "Unexpected L1/L2 route cache, Bloom filter, or distributed lock warning/error found in application log!"
   exit 1
 fi
 

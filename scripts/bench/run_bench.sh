@@ -372,6 +372,7 @@ query_actuator_metric() {
 
 capture_cache_metrics() {
   local l1_hit l1_miss l1_bypass
+  local bloom_passed bloom_rejected bloom_bypass bloom_not_ready bloom_error
   local l2_hit l2_miss l2_bypass l2_error
   local sf_leader sf_coalesced sf_bypass
   local lock_acquired lock_contended lock_bypass lock_error lock_fallback
@@ -379,6 +380,12 @@ capture_cache_metrics() {
   l1_hit="$(query_actuator_metric "campaignlink.cache.l1.requests" "result:hit")"
   l1_miss="$(query_actuator_metric "campaignlink.cache.l1.requests" "result:miss")"
   l1_bypass="$(query_actuator_metric "campaignlink.cache.l1.requests" "result:bypass")"
+
+  bloom_passed="$(query_actuator_metric "campaignlink.cache.bloom.requests" "result:passed")"
+  bloom_rejected="$(query_actuator_metric "campaignlink.cache.bloom.requests" "result:rejected")"
+  bloom_bypass="$(query_actuator_metric "campaignlink.cache.bloom.requests" "result:bypass")"
+  bloom_not_ready="$(query_actuator_metric "campaignlink.cache.bloom.requests" "result:not_ready")"
+  bloom_error="$(query_actuator_metric "campaignlink.cache.bloom.requests" "result:error")"
 
   l2_hit="$(query_actuator_metric "campaignlink.cache.l2.requests" "result:hit")"
   l2_miss="$(query_actuator_metric "campaignlink.cache.l2.requests" "result:miss")"
@@ -395,8 +402,9 @@ capture_cache_metrics() {
   lock_error="$(query_actuator_metric "campaignlink.cache.lock.acquire.requests" "result:error")"
   lock_fallback="$(query_actuator_metric "campaignlink.cache.lock.fallback" "")"
 
-  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
+  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
     "${l1_hit}" "${l1_miss}" "${l1_bypass}" \
+    "${bloom_passed}" "${bloom_rejected}" "${bloom_bypass}" "${bloom_not_ready}" "${bloom_error}" \
     "${l2_hit}" "${l2_miss}" "${l2_bypass}" "${l2_error}" \
     "${sf_leader}" "${sf_coalesced}" "${sf_bypass}" \
     "${lock_acquired}" "${lock_contended}" "${lock_bypass}" "${lock_error}" "${lock_fallback}"
@@ -703,11 +711,13 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
 
   IFS='|' read -r \
     B_L1_HIT B_L1_MISS B_L1_BYPASS \
+    B_BLOOM_PASS B_BLOOM_REJ B_BLOOM_BYPASS B_BLOOM_NR B_BLOOM_ERR \
     B_L2_HIT B_L2_MISS B_L2_BYPASS B_L2_ERR \
     B_SF_LEADER B_SF_COALESCED B_SF_BYPASS \
     B_LOCK_ACQ B_LOCK_CONT B_LOCK_BYPASS B_LOCK_ERR B_LOCK_FB <<< "${METRICS_BEFORE}"
   IFS='|' read -r \
     A_L1_HIT A_L1_MISS A_L1_BYPASS \
+    A_BLOOM_PASS A_BLOOM_REJ A_BLOOM_BYPASS A_BLOOM_NR A_BLOOM_ERR \
     A_L2_HIT A_L2_MISS A_L2_BYPASS A_L2_ERR \
     A_SF_LEADER A_SF_COALESCED A_SF_BYPASS \
     A_LOCK_ACQ A_LOCK_CONT A_LOCK_BYPASS A_LOCK_ERR A_LOCK_FB <<< "${METRICS_AFTER}"
@@ -715,6 +725,12 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   D_L1_HIT="$(calc_delta "${B_L1_HIT}" "${A_L1_HIT}")"
   D_L1_MISS="$(calc_delta "${B_L1_MISS}" "${A_L1_MISS}")"
   D_L1_BYPASS="$(calc_delta "${B_L1_BYPASS}" "${A_L1_BYPASS}")"
+
+  D_BLOOM_PASS="$(calc_delta "${B_BLOOM_PASS}" "${A_BLOOM_PASS}")"
+  D_BLOOM_REJ="$(calc_delta "${B_BLOOM_REJ}" "${A_BLOOM_REJ}")"
+  D_BLOOM_BYPASS="$(calc_delta "${B_BLOOM_BYPASS}" "${A_BLOOM_BYPASS}")"
+  D_BLOOM_NR="$(calc_delta "${B_BLOOM_NR}" "${A_BLOOM_NR}")"
+  D_BLOOM_ERR="$(calc_delta "${B_BLOOM_ERR}" "${A_BLOOM_ERR}")"
 
   D_L2_HIT="$(calc_delta "${B_L2_HIT}" "${A_L2_HIT}")"
   D_L2_MISS="$(calc_delta "${B_L2_MISS}" "${A_L2_MISS}")"
@@ -735,6 +751,7 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   L2_HIT_RATE="$(calc_hit_rate "${D_L2_HIT}" "${D_L2_MISS}" "${D_L2_ERR}")"
 
   L1_SUMMARY="$(format_tuple "${D_L1_HIT}" "${D_L1_MISS}" "${D_L1_BYPASS}")"
+  BLOOM_SUMMARY="$(format_tuple "${D_BLOOM_PASS}" "${D_BLOOM_REJ}" "${D_BLOOM_BYPASS}" "${D_BLOOM_NR}" "${D_BLOOM_ERR}")"
   L2_SUMMARY="$(format_tuple "${D_L2_HIT}" "${D_L2_MISS}" "${D_L2_BYPASS}" "${D_L2_ERR}")"
   SF_SUMMARY="$(format_tuple "${D_SF_LEADER}" "${D_SF_COALESCED}" "${D_SF_BYPASS}")"
   LOCK_SUMMARY="$(format_tuple "${D_LOCK_ACQ}" "${D_LOCK_CONT}" "${D_LOCK_BYPASS}" "${D_LOCK_ERR}" "${D_LOCK_FB}")"
@@ -798,10 +815,11 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
     "${MYSQL_INSERT_PS}" \
     "${REDIS_OPS}" >> "${SUMMARY_FILE}"
 
-  printf '| `%s` | %s | %s | %s | %s | %s | %s | %s |\n' \
+  printf '| `%s` | %s | %s | %s | %s | %s | %s | %s | %s |\n' \
     "${SCENARIO}" \
     "${L1_HIT_RATE}" \
     "${L1_SUMMARY}" \
+    "${BLOOM_SUMMARY}" \
     "${L2_HIT_RATE}" \
     "${L2_SUMMARY}" \
     "${SF_SUMMARY}" \
@@ -825,8 +843,8 @@ done
 
 {
   printf '\n## Cache & Coalescing Telemetry\n\n'
-  printf '| Scenario | L1 Hit Rate | L1 (hit / miss / bypass) | L2 Hit Rate | L2 (hit / miss / bypass / err) | Singleflight (leader / coalesced / bypass) | Dist Lock (acq / cont / bypass / err / fb) | Invalidation Waves |\n'
-  printf '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n'
+  printf '| Scenario | L1 Hit Rate | L1 (hit / miss / bypass) | Bloom (pass / rej / bypass / nr / err) | L2 Hit Rate | L2 (hit / miss / bypass / err) | Singleflight (leader / coalesced / bypass) | Dist Lock (acq / cont / bypass / err / fb) | Invalidation Waves |\n'
+  printf '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n'
   cat "${TELEMETRY_SECTION_FILE}"
   printf '\n## Container Resource Snapshots (`docker stats --no-stream`)\n\n'
   cat "${STATS_SECTION_FILE}"

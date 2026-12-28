@@ -4,6 +4,7 @@ import com.alksv1.campaignlink.campaign.entity.Campaign;
 import com.alksv1.campaignlink.campaign.mapper.CampaignMapper;
 import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
+import com.alksv1.campaignlink.redirect.cache.RouteBloomFilter;
 import com.alksv1.campaignlink.redirect.cache.RouteDistributedLock;
 import com.alksv1.campaignlink.redirect.cache.RouteSingleflight;
 import com.alksv1.campaignlink.redirect.cache.RouteSnapshot;
@@ -37,6 +38,7 @@ import static org.mockito.Mockito.when;
         "spring.datasource.driver-class-name=org.h2.Driver",
         "spring.datasource.username=sa",
         "spring.datasource.password=",
+        "campaign-link.cache.bloom.enabled=false",
         "campaign-link.cache.l1.enabled=false",
         "campaign-link.cache.l2.enabled=false",
         "campaign-link.cache.lock.enabled=false"
@@ -61,6 +63,9 @@ class RedirectServiceTest {
     private LocalRouteCache localRouteCache;
 
     @Autowired
+    private RouteBloomFilter routeBloomFilter;
+
+    @Autowired
     private RedisRouteCache redisRouteCache;
 
     @Autowired
@@ -79,6 +84,7 @@ class RedirectServiceTest {
         redirectService = new RedirectServiceImpl(
                 routeSnapshotMapper,
                 localRouteCache,
+                routeBloomFilter,
                 redisRouteCache,
                 routeSingleflight,
                 routeDistributedLock,
@@ -149,6 +155,7 @@ class RedirectServiceTest {
         RedirectService isolatedService = new RedirectServiceImpl(
                 mockedMapper,
                 localRouteCache,
+                routeBloomFilter,
                 redisRouteCache,
                 routeSingleflight,
                 routeDistributedLock,

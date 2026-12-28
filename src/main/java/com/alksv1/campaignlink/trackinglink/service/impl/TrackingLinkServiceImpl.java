@@ -6,6 +6,7 @@ import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkCreateRequest;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkResponse;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkStatusUpdateRequest;
 import com.alksv1.campaignlink.trackinglink.entity.TrackingLink;
+import com.alksv1.campaignlink.trackinglink.event.TrackingLinkCreatedEvent;
 import com.alksv1.campaignlink.trackinglink.event.TrackingLinkStatusUpdatedEvent;
 import com.alksv1.campaignlink.trackinglink.exception.ShortCodeGenerationException;
 import com.alksv1.campaignlink.trackinglink.exception.TrackingLinkNotFoundException;
@@ -74,7 +75,10 @@ public class TrackingLinkServiceImpl implements TrackingLinkService {
                     trackingLinkMapper.insert(trackingLink);
                     return trackingLinkMapper.selectById(trackingLink.getId());
                 });
-                return TrackingLinkResponse.from(saved);
+                TrackingLinkResponse response = TrackingLinkResponse.from(saved);
+                // 短链持久化成功后同步发布创建事件，由布隆过滤器监听器在 HTTP 201 返回前写入位图
+                eventPublisher.publishEvent(new TrackingLinkCreatedEvent(response.id(), response.shortCode()));
+                return response;
             } catch (DuplicateKeyException exception) {
                 lastCollision = exception;
             }
