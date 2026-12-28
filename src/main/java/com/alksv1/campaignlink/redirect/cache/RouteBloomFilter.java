@@ -76,6 +76,7 @@ public class RouteBloomFilter {
 
     private final StringRedisTemplate stringRedisTemplate;
     private final BloomFilterProperties properties;
+    private final RedisCircuitBreaker circuitBreaker;
     private final long bitSize;
     private final int hashFunctions;
     private final AtomicBoolean ready;
@@ -84,16 +85,19 @@ public class RouteBloomFilter {
     private final Counter rejectedCounter;
     private final Counter bypassCounter;
     private final Counter notReadyCounter;
+    private final Counter circuitOpenCounter;
     private final Counter errorCounter;
     private final Counter writeFailedCounter;
 
     public RouteBloomFilter(
             StringRedisTemplate stringRedisTemplate,
             BloomFilterProperties properties,
+            RedisCircuitBreaker circuitBreaker,
             MeterRegistry meterRegistry
     ) {
         this.stringRedisTemplate = Objects.requireNonNull(stringRedisTemplate, "stringRedisTemplate must not be null");
         this.properties = Objects.requireNonNull(properties, "properties must not be null");
+        this.circuitBreaker = Objects.requireNonNull(circuitBreaker, "circuitBreaker must not be null");
         Objects.requireNonNull(meterRegistry, "meterRegistry must not be null");
 
         this.bitSize = optimalBitSize(properties.expectedInsertions(), properties.fpp());
@@ -104,6 +108,7 @@ public class RouteBloomFilter {
         this.rejectedCounter = registerRequestCounter(meterRegistry, "rejected");
         this.bypassCounter = registerRequestCounter(meterRegistry, "bypass");
         this.notReadyCounter = registerRequestCounter(meterRegistry, "not_ready");
+        this.circuitOpenCounter = registerRequestCounter(meterRegistry, "circuit_open");
         this.errorCounter = registerRequestCounter(meterRegistry, "error");
         this.writeFailedCounter = Counter.builder(WRITE_FAILED_METRIC)
                 .description("Number of failed Redis BitMap Bloom filter write attempts")
@@ -130,11 +135,19 @@ public class RouteBloomFilter {
             notReadyCounter.increment();
             return true;
         }
+        // Redis 熔断打开时严格 fail-open 放行，确保零假阴性且不等待超时
+        if (!circuitBreaker.tryAcquirePermission()) {
+            circuitOpenCounter.increment();
+            log.debug("Redis 熔断器已打开，短路跳过 Redis 布隆过滤器查询并 fail-open 放行: shortCode={}", shortCode);
+            return true;
+        }
 
         long[] offsets = computeBitOffsets(shortCode);
         Object[] args = toStringArgs(offsets);
         try {
             Long result = stringRedisTemplate.execute(CHECK_BITS_SCRIPT, List.of(properties.key()), args);
+            // 无论位图命中（1）还是判定不存在（0），均代表 Redis 正常响应，记录熔断器成功
+            circuitBreaker.onSuccess();
             if (Long.valueOf(0L).equals(result)) {
                 rejectedCounter.increment();
                 return false;
@@ -152,6 +165,7 @@ public class RouteBloomFilter {
             );
             return true;
         } catch (RuntimeException exception) {
+            circuitBreaker.onFailure();
             errorCounter.increment();
             log.warn(
                     "查询 Redis 布隆过滤器失败，已 fail-open 放行回源下游链路: shortCode={}, key={}",
@@ -166,18 +180,35 @@ public class RouteBloomFilter {
     /**
      * 将单个新建短码写入 Redis BitMap 布隆过滤器（单次 Lua RTT 设置全部 {@code k} 个位）。
      * <p>
-     * 若写入期间 Redis 发生异常，除记录告警与指标外，会主动将 {@code ready} 置为 {@code false}（fail-open），
+     * 若熔断器已打开或写入期间 Redis 发生异常，除记录指标外，会主动将 {@code ready} 置为 {@code false}（fail-open），
      * 防止 Redis 恢复后对该新建短码产生假阴性误判（404）。
+     *
+     * @param shortCode 新建短码
+     * @return {@code true} 表示写入成功（或开关关闭/输入为空）；{@code false} 表示被熔断短路或发生 Redis 写入失败
      */
-    public void add(String shortCode) {
+    public boolean add(String shortCode) {
         if (!properties.enabled() || shortCode == null || shortCode.isBlank()) {
-            return;
+            return true;
+        }
+        // 熔断打开时不得静默跳过而不置位 ready=false，否则 Redis 恢复后该新短码将遭遇假阴性 404
+        if (!circuitBreaker.tryAcquirePermission()) {
+            writeFailedCounter.increment();
+            ready.set(false);
+            log.debug(
+                    "Redis 熔断器已打开，短路跳过写入 Redis 布隆过滤器并降级为 not_ready（fail-open）: shortCode={}, key={}",
+                    shortCode,
+                    properties.key()
+            );
+            return false;
         }
         long[] offsets = computeBitOffsets(shortCode);
         Object[] args = toStringArgs(offsets);
         try {
             stringRedisTemplate.execute(ADD_BITS_SCRIPT, List.of(properties.key()), args);
+            circuitBreaker.onSuccess();
+            return true;
         } catch (RuntimeException exception) {
+            circuitBreaker.onFailure();
             writeFailedCounter.increment();
             ready.set(false);
             log.warn(
@@ -186,6 +217,7 @@ public class RouteBloomFilter {
                     properties.key(),
                     exception
             );
+            return false;
         }
     }
 
@@ -238,10 +270,19 @@ public class RouteBloomFilter {
         if (!properties.enabled()) {
             return true;
         }
+        if (!circuitBreaker.tryAcquirePermission()) {
+            log.debug(
+                    "Redis 熔断器已打开，短路跳过 Redis 布隆过滤器连通性校验，保持 fail-open（not_ready）状态: key={}",
+                    properties.key()
+            );
+            return false;
+        }
         try {
             stringRedisTemplate.hasKey(properties.key());
+            circuitBreaker.onSuccess();
             return true;
         } catch (RuntimeException exception) {
+            circuitBreaker.onFailure();
             log.warn(
                     "校验 Redis 布隆过滤器连通性失败，保持 fail-open（not_ready）状态: key={}",
                     properties.key(),
@@ -308,11 +349,24 @@ public class RouteBloomFilter {
     }
 
     private boolean executeAddBatch(List<String> offsetBatch, String sampleShortCode) {
+        if (!circuitBreaker.tryAcquirePermission()) {
+            writeFailedCounter.increment();
+            ready.set(false);
+            log.debug(
+                    "Redis 熔断器已打开，短路跳过批量写入 Redis 布隆过滤器并降级为 not_ready（fail-open）: batchOffsets={}, sampleShortCode={}, key={}",
+                    offsetBatch.size(),
+                    sampleShortCode,
+                    properties.key()
+            );
+            return false;
+        }
         Object[] args = offsetBatch.toArray(Object[]::new);
         try {
             stringRedisTemplate.execute(ADD_BITS_SCRIPT, List.of(properties.key()), args);
+            circuitBreaker.onSuccess();
             return true;
         } catch (RuntimeException exception) {
+            circuitBreaker.onFailure();
             writeFailedCounter.increment();
             ready.set(false);
             log.warn(

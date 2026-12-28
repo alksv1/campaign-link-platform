@@ -119,8 +119,8 @@ public class RedirectServiceImpl implements RedirectService {
         RouteDistributedLock.LockAttempt initialAttempt = routeDistributedLock.tryAcquire(shortCode);
         return switch (initialAttempt.status()) {
             case ACQUIRED -> loadUnderDistributedLock(shortCode, initialAttempt.token());
-            // 开关旁路或 Redis 故障时直接回源：Redis 已异常时继续退避空等只会白白拉高延迟，无法指望其他节点回填 L2
-            case BYPASSED, ERROR -> loadFromDatabaseAndPopulateCaches(shortCode, generation);
+            // 开关旁路、熔断打开或 Redis 故障时直接回源：Redis 已异常或熔断时继续退避空等只会白白拉高延迟，无法指望其他节点回填 L2
+            case BYPASSED, CIRCUIT_OPEN, ERROR -> loadFromDatabaseAndPopulateCaches(shortCode, generation);
             case CONTENDED -> waitAndRetryUnderContention(shortCode);
         };
     }
@@ -174,8 +174,8 @@ public class RedirectServiceImpl implements RedirectService {
                 case ACQUIRED -> {
                     return loadUnderDistributedLock(shortCode, retryAttempt.token());
                 }
-                case BYPASSED, ERROR -> {
-                    // Redis 在退避期间故障或锁已关闭，立即降级回源而非继续空等剩余重试次数
+                case BYPASSED, CIRCUIT_OPEN, ERROR -> {
+                    // Redis 在退避期间故障、熔断打开或锁已关闭，立即降级回源而非继续空等剩余重试次数
                     return loadFromDatabaseAndPopulateCaches(shortCode, retryGeneration);
                 }
                 case CONTENDED -> {

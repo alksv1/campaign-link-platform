@@ -38,16 +38,21 @@ class RouteDistributedLockTest {
     private ValueOperations<String, String> valueOperations;
 
     private SimpleMeterRegistry meterRegistry;
+    private RedisCircuitBreaker circuitBreaker;
 
     @BeforeEach
     void setUp() {
         meterRegistry = new SimpleMeterRegistry();
+        circuitBreaker = new RedisCircuitBreaker(
+                new RedisCircuitBreakerProperties(true, 5, Duration.ofSeconds(10), 2),
+                meterRegistry
+        );
     }
 
     @Test
     void bypassesRedisCompletelyWhenDisabled() {
         DistributedLockProperties disabledProps = new DistributedLockProperties(false, "cl:lock:route:", 3000, 5, 30);
-        RouteDistributedLock lock = new RouteDistributedLock(stringRedisTemplate, disabledProps, meterRegistry);
+        RouteDistributedLock lock = new RouteDistributedLock(stringRedisTemplate, disabledProps, circuitBreaker, meterRegistry);
 
         RouteDistributedLock.LockAttempt attempt = lock.tryAcquire("AbCd1234");
         lock.release("AbCd1234", "any-token");
@@ -67,7 +72,7 @@ class RouteDistributedLockTest {
     @Test
     void skipsRedisAndMetricsForNullOrBlankShortCodeAndBlankToken() {
         DistributedLockProperties props = new DistributedLockProperties(true, "cl:lock:route:", 3000, 5, 30);
-        RouteDistributedLock lock = new RouteDistributedLock(stringRedisTemplate, props, meterRegistry);
+        RouteDistributedLock lock = new RouteDistributedLock(stringRedisTemplate, props, circuitBreaker, meterRegistry);
 
         assertThat(lock.tryAcquire(null).status()).isEqualTo(RouteDistributedLock.Status.BYPASSED);
         assertThat(lock.tryAcquire("").status()).isEqualTo(RouteDistributedLock.Status.BYPASSED);
@@ -96,7 +101,7 @@ class RouteDistributedLockTest {
         when(valueOperations.setIfAbsent(eq("cl:lock:route:Hot00001"), any(String.class), eq(Duration.ofMillis(3000))))
                 .thenReturn(Boolean.TRUE);
         DistributedLockProperties props = new DistributedLockProperties(true, "cl:lock:route:", 3000, 5, 30);
-        RouteDistributedLock lock = new RouteDistributedLock(stringRedisTemplate, props, meterRegistry);
+        RouteDistributedLock lock = new RouteDistributedLock(stringRedisTemplate, props, circuitBreaker, meterRegistry);
 
         RouteDistributedLock.LockAttempt first = lock.tryAcquire("Hot00001");
         RouteDistributedLock.LockAttempt second = lock.tryAcquire("Hot00001");
@@ -125,7 +130,7 @@ class RouteDistributedLockTest {
                 .thenReturn(Boolean.FALSE)
                 .thenReturn(null);
         DistributedLockProperties props = new DistributedLockProperties(true, "cl:lock:route:", 3000, 5, 30);
-        RouteDistributedLock lock = new RouteDistributedLock(stringRedisTemplate, props, meterRegistry);
+        RouteDistributedLock lock = new RouteDistributedLock(stringRedisTemplate, props, circuitBreaker, meterRegistry);
 
         RouteDistributedLock.LockAttempt falseAttempt = lock.tryAcquire("Busy0001");
         RouteDistributedLock.LockAttempt nullAttempt = lock.tryAcquire("Busy0001");
@@ -145,7 +150,7 @@ class RouteDistributedLockTest {
         when(valueOperations.setIfAbsent(eq("cl:lock:route:ErrAcq01"), any(String.class), eq(Duration.ofMillis(3000))))
                 .thenThrow(new RedisConnectionFailureException("Simulated Redis timeout"));
         DistributedLockProperties props = new DistributedLockProperties(true, "cl:lock:route:", 3000, 5, 30);
-        RouteDistributedLock lock = new RouteDistributedLock(stringRedisTemplate, props, meterRegistry);
+        RouteDistributedLock lock = new RouteDistributedLock(stringRedisTemplate, props, circuitBreaker, meterRegistry);
 
         RouteDistributedLock.LockAttempt attempt = lock.tryAcquire("ErrAcq01");
 
@@ -170,7 +175,7 @@ class RouteDistributedLockTest {
                 eq("token-owner-1")
         )).thenReturn(1L);
         DistributedLockProperties props = new DistributedLockProperties(true, "cl:lock:route:", 3000, 5, 30);
-        RouteDistributedLock lock = new RouteDistributedLock(stringRedisTemplate, props, meterRegistry);
+        RouteDistributedLock lock = new RouteDistributedLock(stringRedisTemplate, props, circuitBreaker, meterRegistry);
 
         lock.release("Hot00001", "token-owner-1");
 
@@ -192,7 +197,7 @@ class RouteDistributedLockTest {
                 eq("stale-token")
         )).thenReturn(0L).thenReturn(null);
         DistributedLockProperties props = new DistributedLockProperties(true, "cl:lock:route:", 3000, 5, 30);
-        RouteDistributedLock lock = new RouteDistributedLock(stringRedisTemplate, props, meterRegistry);
+        RouteDistributedLock lock = new RouteDistributedLock(stringRedisTemplate, props, circuitBreaker, meterRegistry);
 
         assertThatCode(() -> lock.release("Exp00001", "stale-token")).doesNotThrowAnyException();
         assertThatCode(() -> lock.release("Exp00001", "stale-token")).doesNotThrowAnyException();
@@ -208,7 +213,7 @@ class RouteDistributedLockTest {
         when(stringRedisTemplate.execute(any(RedisScript.class), anyList(), any(Object[].class)))
                 .thenThrow(new RedisConnectionFailureException("Simulated Redis release failure"));
         DistributedLockProperties props = new DistributedLockProperties(true, "cl:lock:route:", 3000, 5, 30);
-        RouteDistributedLock lock = new RouteDistributedLock(stringRedisTemplate, props, meterRegistry);
+        RouteDistributedLock lock = new RouteDistributedLock(stringRedisTemplate, props, circuitBreaker, meterRegistry);
 
         assertThatCode(() -> lock.release("ErrRel01", "token-1")).doesNotThrowAnyException();
 
@@ -220,7 +225,7 @@ class RouteDistributedLockTest {
     @Test
     void exposesRetryConfigAndIncrementsFallbackCounter() {
         DistributedLockProperties props = new DistributedLockProperties(true, "cl:lock:route:", 2500, 4, 25);
-        RouteDistributedLock lock = new RouteDistributedLock(stringRedisTemplate, props, meterRegistry);
+        RouteDistributedLock lock = new RouteDistributedLock(stringRedisTemplate, props, circuitBreaker, meterRegistry);
 
         assertThat(lock.retryMaxAttempts()).isEqualTo(4);
         assertThat(lock.retryWaitMs()).isEqualTo(25L);
@@ -251,6 +256,67 @@ class RouteDistributedLockTest {
         // retryMaxAttempts == 0 是合法边界值（表示竞争时不做退避重试，直接 fail-open 回源）
         DistributedLockProperties zeroRetryProps = new DistributedLockProperties(true, "cl:lock:route:", 3000, 0, 30);
         assertThat(zeroRetryProps.retryMaxAttempts()).isZero();
+    }
+
+    @Test
+    void shortCircuitsAcquireAndReleaseWithZeroRedisCallsWhenCircuitBreakerIsOpen() {
+        RedisCircuitBreaker openBreaker = new RedisCircuitBreaker(
+                new RedisCircuitBreakerProperties(true, 1, Duration.ofSeconds(10), 1),
+                meterRegistry,
+                () -> 1_000_000_000L
+        );
+        openBreaker.onFailure();
+        assertThat(openBreaker.isOpen()).isTrue();
+
+        DistributedLockProperties props = new DistributedLockProperties(true, "cl:lock:route:", 3000, 5, 30);
+        RouteDistributedLock lock = new RouteDistributedLock(stringRedisTemplate, props, openBreaker, meterRegistry);
+
+        RouteDistributedLock.LockAttempt attempt = lock.tryAcquire("OpenLk01");
+        assertThatCode(() -> lock.release("OpenLk01", "tok-open")).doesNotThrowAnyException();
+
+        assertThat(attempt.status()).isEqualTo(RouteDistributedLock.Status.CIRCUIT_OPEN);
+        assertThat(attempt.token()).isNull();
+        verifyNoInteractions(stringRedisTemplate);
+        assertThat(acquireCount("circuit_open")).isEqualTo(1.0);
+        assertThat(acquireCount("error")).isZero();
+        assertThat(releaseCount("circuit_open")).isEqualTo(1.0);
+        assertThat(releaseCount("error")).isZero();
+    }
+
+    @Test
+    void contendedLockResponsesDoNotTripCircuitBreakerWhileRedisErrorsDo() {
+        when(stringRedisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.setIfAbsent(eq("cl:lock:route:Cont0001"), any(String.class), eq(Duration.ofMillis(3000))))
+                .thenReturn(Boolean.FALSE);
+
+        RedisCircuitBreaker breaker = new RedisCircuitBreaker(
+                new RedisCircuitBreakerProperties(true, 2, Duration.ofSeconds(10), 1),
+                meterRegistry,
+                () -> 1_000_000_000L
+        );
+        DistributedLockProperties props = new DistributedLockProperties(true, "cl:lock:route:", 3000, 5, 30);
+        RouteDistributedLock lock = new RouteDistributedLock(stringRedisTemplate, props, breaker, meterRegistry);
+
+        // 先制造 1 次故障，随后多次 CONTENDED 说明 Redis 正常响应，必须清零连续失败且绝不触发熔断
+        breaker.onFailure();
+        for (int i = 0; i < 5; i++) {
+            assertThat(lock.tryAcquire("Cont0001").status()).isEqualTo(RouteDistributedLock.Status.CONTENDED);
+        }
+        assertThat(breaker.state()).isEqualTo(RedisCircuitBreaker.State.CLOSED);
+        assertThat(acquireCount("contended")).isEqualTo(5.0);
+
+        // 连续 2 次 Redis 异常触发熔断打开，第 3 次短路不再访问 Redis
+        when(valueOperations.setIfAbsent(eq("cl:lock:route:ErrLk001"), any(String.class), eq(Duration.ofMillis(3000))))
+                .thenThrow(new RedisConnectionFailureException("Redis timeout"));
+        assertThat(lock.tryAcquire("ErrLk001").status()).isEqualTo(RouteDistributedLock.Status.ERROR);
+        assertThat(lock.tryAcquire("ErrLk001").status()).isEqualTo(RouteDistributedLock.Status.ERROR);
+        assertThat(breaker.isOpen()).isTrue();
+
+        assertThat(lock.tryAcquire("ErrLk001").status()).isEqualTo(RouteDistributedLock.Status.CIRCUIT_OPEN);
+        verify(valueOperations, times(2))
+                .setIfAbsent(eq("cl:lock:route:ErrLk001"), any(String.class), eq(Duration.ofMillis(3000)));
+        assertThat(acquireCount("error")).isEqualTo(2.0);
+        assertThat(acquireCount("circuit_open")).isEqualTo(1.0);
     }
 
     private double acquireCount(String result) {

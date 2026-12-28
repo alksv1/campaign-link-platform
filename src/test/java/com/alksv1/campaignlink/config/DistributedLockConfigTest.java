@@ -42,11 +42,15 @@ class DistributedLockConfigTest {
         assertThat(meterRegistry.find(RouteDistributedLock.ACQUIRE_REQUESTS_METRIC)
                 .tag(RouteDistributedLock.RESULT_TAG, "bypass").counter()).isNotNull();
         assertThat(meterRegistry.find(RouteDistributedLock.ACQUIRE_REQUESTS_METRIC)
+                .tag(RouteDistributedLock.RESULT_TAG, "circuit_open").counter()).isNotNull();
+        assertThat(meterRegistry.find(RouteDistributedLock.ACQUIRE_REQUESTS_METRIC)
                 .tag(RouteDistributedLock.RESULT_TAG, "error").counter()).isNotNull();
         assertThat(meterRegistry.find(RouteDistributedLock.RELEASE_REQUESTS_METRIC)
                 .tag(RouteDistributedLock.RESULT_TAG, "released").counter()).isNotNull();
         assertThat(meterRegistry.find(RouteDistributedLock.RELEASE_REQUESTS_METRIC)
                 .tag(RouteDistributedLock.RESULT_TAG, "expired").counter()).isNotNull();
+        assertThat(meterRegistry.find(RouteDistributedLock.RELEASE_REQUESTS_METRIC)
+                .tag(RouteDistributedLock.RESULT_TAG, "circuit_open").counter()).isNotNull();
         assertThat(meterRegistry.find(RouteDistributedLock.RELEASE_REQUESTS_METRIC)
                 .tag(RouteDistributedLock.RESULT_TAG, "error").counter()).isNotNull();
         assertThat(meterRegistry.find(RouteDistributedLock.FALLBACK_METRIC).counter()).isNotNull();

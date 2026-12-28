@@ -5,6 +5,8 @@ import com.alksv1.campaignlink.redirect.cache.DistributedLockProperties;
 import com.alksv1.campaignlink.redirect.cache.L1RouteCacheProperties;
 import com.alksv1.campaignlink.redirect.cache.L2RouteCacheProperties;
 import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
+import com.alksv1.campaignlink.redirect.cache.RedisCircuitBreaker;
+import com.alksv1.campaignlink.redirect.cache.RedisCircuitBreakerProperties;
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RouteBloomFilter;
 import com.alksv1.campaignlink.redirect.cache.RouteDistributedLock;
@@ -807,10 +809,15 @@ class RedirectServiceCacheTest {
                 new L1RouteCacheProperties(true, 1000, 30),
                 meterRegistry
         );
+        RedisCircuitBreaker realCircuitBreaker = new RedisCircuitBreaker(
+                new RedisCircuitBreakerProperties(true, 5, Duration.ofSeconds(10), 2),
+                meterRegistry
+        );
         RedisRouteCache disabledRedisCache = new RedisRouteCache(
                 untouchedTemplate,
                 JsonMapper.builder().build(),
                 new L2RouteCacheProperties(false, "cl:route:", 300, 60),
+                realCircuitBreaker,
                 meterRegistry
         );
         RouteSingleflight realSingleflight = new RouteSingleflight(
@@ -820,11 +827,13 @@ class RedirectServiceCacheTest {
         RouteDistributedLock enabledDistributedLock = new RouteDistributedLock(
                 untouchedTemplate,
                 new DistributedLockProperties(true, "cl:lock:route:", 3000, 5, 30),
+                realCircuitBreaker,
                 meterRegistry
         );
         RouteBloomFilter disabledBloomFilter = new RouteBloomFilter(
                 untouchedTemplate,
                 new BloomFilterProperties(false, "cl:bloom:route", 1_000_000L, 0.01, false, 1000),
+                realCircuitBreaker,
                 meterRegistry
         );
         RedirectService serviceWithRealCaches = new RedirectServiceImpl(
@@ -1041,6 +1050,10 @@ class RedirectServiceCacheTest {
                 .thenThrow(new RedisConnectionFailureException("Redis bloom timeout"));
 
         SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+        RedisCircuitBreaker realCircuitBreaker = new RedisCircuitBreaker(
+                new RedisCircuitBreakerProperties(true, 5, Duration.ofSeconds(10), 2),
+                meterRegistry
+        );
         LocalRouteCache realLocalCache = new LocalRouteCache(
                 new L1RouteCacheProperties(true, 1000, 30),
                 meterRegistry
@@ -1048,12 +1061,14 @@ class RedirectServiceCacheTest {
         RouteBloomFilter realBloomFilter = new RouteBloomFilter(
                 failingTemplate,
                 new BloomFilterProperties(true, "cl:bloom:route", 1_000_000L, 0.01, false, 1000),
+                realCircuitBreaker,
                 meterRegistry
         );
         RedisRouteCache realRedisCache = new RedisRouteCache(
                 failingTemplate,
                 JsonMapper.builder().build(),
                 new L2RouteCacheProperties(true, "cl:route:", 300, 60),
+                realCircuitBreaker,
                 meterRegistry
         );
         RouteSingleflight realSingleflight = new RouteSingleflight(
@@ -1063,6 +1078,7 @@ class RedirectServiceCacheTest {
         RouteDistributedLock realDistributedLock = new RouteDistributedLock(
                 failingTemplate,
                 new DistributedLockProperties(true, "cl:lock:route:", 3000, 5, 30),
+                realCircuitBreaker,
                 meterRegistry
         );
         RedirectService serviceWithRealCaches = new RedirectServiceImpl(
@@ -1277,6 +1293,135 @@ class RedirectServiceCacheTest {
             releaseDbLoad.countDown();
             executor.shutdownNow();
         }
+    }
+
+    @Test
+    void fallsBackImmediatelyWithZeroBackoffWhenLockReturnsCircuitOpen() {
+        when(localRouteCache.get("CbLock01")).thenReturn(Optional.empty());
+        when(localRouteCache.currentInvalidationGeneration()).thenReturn(70L);
+        when(redisRouteCache.get("CbLock01")).thenReturn(Optional.empty());
+        when(routeDistributedLock.tryAcquire("CbLock01"))
+                .thenReturn(RouteDistributedLock.LockAttempt.circuitOpen());
+        when(routeSnapshotMapper.selectByShortCode("CbLock01"))
+                .thenReturn(new RouteSnapshot(
+                        25L, 35L, "CbLock01", "wechat", "https://example.com/cb-lock-open",
+                        "ACTIVE", "ACTIVE", null, null
+                ));
+
+        RedirectTarget target = redirectService.resolve("CbLock01");
+
+        assertThat(target.targetUrl()).isEqualTo("https://example.com/cb-lock-open");
+        assertThat(recordedBackoffWaits).isEmpty();
+        verify(routeSnapshotMapper, times(1)).selectByShortCode("CbLock01");
+        verify(routeDistributedLock, never()).retryMaxAttempts();
+        verify(routeDistributedLock, never()).retryWaitMs();
+        verify(routeDistributedLock, never()).release(any(), any());
+        verify(routeDistributedLock, never()).recordFallback();
+    }
+
+    @Test
+    void exitsContentionRetryLoopImmediatelyWhenSubsequentAcquireReturnsCircuitOpen() {
+        when(localRouteCache.get("CbRetr01")).thenReturn(Optional.empty());
+        when(localRouteCache.currentInvalidationGeneration()).thenReturn(71L);
+        when(redisRouteCache.get("CbRetr01")).thenReturn(Optional.empty());
+        when(routeDistributedLock.tryAcquire("CbRetr01"))
+                .thenReturn(RouteDistributedLock.LockAttempt.contended())
+                .thenReturn(RouteDistributedLock.LockAttempt.circuitOpen());
+        when(routeDistributedLock.retryMaxAttempts()).thenReturn(5);
+        when(routeDistributedLock.retryWaitMs()).thenReturn(30L);
+        when(routeSnapshotMapper.selectByShortCode("CbRetr01"))
+                .thenReturn(new RouteSnapshot(
+                        26L, 36L, "CbRetr01", "douyin", "https://example.com/cb-retry-open",
+                        "ACTIVE", "ACTIVE", null, null
+                ));
+
+        RedirectTarget target = redirectService.resolve("CbRetr01");
+
+        assertThat(target.targetUrl()).isEqualTo("https://example.com/cb-retry-open");
+        assertThat(recordedBackoffWaits).containsExactly(30L);
+        verify(routeDistributedLock, times(2)).tryAcquire("CbRetr01");
+        verify(routeDistributedLock, never()).recordFallback();
+        verify(routeDistributedLock, never()).release(any(), any());
+        verify(routeSnapshotMapper, times(1)).selectByShortCode("CbRetr01");
+    }
+
+    @Test
+    void servesRedirectCleanlyViaDatabaseWithZeroRedisCallsWhenSharedCircuitBreakerIsOpen() {
+        StringRedisTemplate untouchedTemplate = mock(StringRedisTemplate.class);
+        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+        RedisCircuitBreaker openBreaker = new RedisCircuitBreaker(
+                new RedisCircuitBreakerProperties(true, 1, Duration.ofSeconds(10), 2),
+                meterRegistry,
+                () -> 1_000_000_000L
+        );
+        openBreaker.onFailure();
+        assertThat(openBreaker.isOpen()).isTrue();
+
+        LocalRouteCache realLocalCache = new LocalRouteCache(
+                new L1RouteCacheProperties(true, 1000, 30),
+                meterRegistry
+        );
+        RouteBloomFilter realBloomFilter = new RouteBloomFilter(
+                untouchedTemplate,
+                new BloomFilterProperties(true, "cl:bloom:route", 1_000_000L, 0.01, false, 1000),
+                openBreaker,
+                meterRegistry
+        );
+        RedisRouteCache realRedisCache = new RedisRouteCache(
+                untouchedTemplate,
+                JsonMapper.builder().build(),
+                new L2RouteCacheProperties(true, "cl:route:", 300, 60),
+                openBreaker,
+                meterRegistry
+        );
+        RouteSingleflight realSingleflight = new RouteSingleflight(
+                new SingleflightProperties(true),
+                meterRegistry
+        );
+        RouteDistributedLock realDistributedLock = new RouteDistributedLock(
+                untouchedTemplate,
+                new DistributedLockProperties(true, "cl:lock:route:", 3000, 5, 30),
+                openBreaker,
+                meterRegistry
+        );
+        RedirectService serviceWithOpenBreaker = new RedirectServiceImpl(
+                routeSnapshotMapper,
+                realLocalCache,
+                realBloomFilter,
+                realRedisCache,
+                realSingleflight,
+                realDistributedLock,
+                FIXED_CLOCK,
+                recordedBackoffWaits::add
+        );
+
+        when(routeSnapshotMapper.selectByShortCode("CbOpen01"))
+                .thenReturn(new RouteSnapshot(
+                        60L, 70L, "CbOpen01", "douyin", "https://example.com/circuit-open-ok",
+                        "ACTIVE", "ACTIVE", FIXED_NOW.minusDays(1), FIXED_NOW.plusDays(1)
+                ));
+
+        RedirectTarget first = serviceWithOpenBreaker.resolve("CbOpen01");
+        RedirectTarget second = serviceWithOpenBreaker.resolve("CbOpen01");
+
+        assertThat(first).isEqualTo(new RedirectTarget(
+                60L, 70L, "CbOpen01", "douyin", "https://example.com/circuit-open-ok"
+        ));
+        assertThat(second).isEqualTo(first);
+        // 熔断器打开期间全链路 0 次触碰 Redis、0 次退避等待，并成功回填 L1 供后续请求直接命中
+        verifyNoInteractions(untouchedTemplate);
+        assertThat(recordedBackoffWaits).isEmpty();
+        verify(routeSnapshotMapper, times(1)).selectByShortCode("CbOpen01");
+        assertThat(meterRegistry.get(RouteBloomFilter.REQUESTS_METRIC)
+                .tag(RouteBloomFilter.RESULT_TAG, "circuit_open").counter().count()).isEqualTo(1.0);
+        assertThat(meterRegistry.get(RedisRouteCache.REQUESTS_METRIC)
+                .tag(RedisRouteCache.RESULT_TAG, "circuit_open").counter().count()).isEqualTo(1.0);
+        assertThat(meterRegistry.get(RouteDistributedLock.ACQUIRE_REQUESTS_METRIC)
+                .tag(RouteDistributedLock.RESULT_TAG, "circuit_open").counter().count()).isEqualTo(1.0);
+        assertThat(meterRegistry.get(RedisCircuitBreaker.CALLS_METRIC)
+                .tag(RedisCircuitBreaker.OUTCOME_TAG, "short_circuited").counter().count()).isEqualTo(4.0);
+        assertThat(meterRegistry.get(LocalRouteCache.REQUESTS_METRIC)
+                .tag(LocalRouteCache.RESULT_TAG, "hit").counter().count()).isEqualTo(1.0);
     }
 
     private static void awaitUntil(BooleanSupplier condition) {

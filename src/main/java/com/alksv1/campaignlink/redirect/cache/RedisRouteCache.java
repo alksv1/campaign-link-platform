@@ -30,13 +30,16 @@ public class RedisRouteCache {
     private final StringRedisTemplate stringRedisTemplate;
     private final ObjectMapper objectMapper;
     private final L2RouteCacheProperties properties;
+    private final RedisCircuitBreaker circuitBreaker;
     private final Counter hitCounter;
     private final Counter missCounter;
     private final Counter bypassCounter;
+    private final Counter circuitOpenCounter;
     private final Counter errorCounter;
     private final Counter writeFailedCounter;
     private final Counter evictSuccessCounter;
     private final Counter evictBypassCounter;
+    private final Counter evictCircuitOpenCounter;
     private final Counter evictErrorCounter;
     private final Counter evictFailedCounter;
 
@@ -44,22 +47,26 @@ public class RedisRouteCache {
             StringRedisTemplate stringRedisTemplate,
             ObjectMapper objectMapper,
             L2RouteCacheProperties properties,
+            RedisCircuitBreaker circuitBreaker,
             MeterRegistry meterRegistry
     ) {
         this.stringRedisTemplate = Objects.requireNonNull(stringRedisTemplate, "stringRedisTemplate must not be null");
         this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper must not be null");
         this.properties = Objects.requireNonNull(properties, "properties must not be null");
+        this.circuitBreaker = Objects.requireNonNull(circuitBreaker, "circuitBreaker must not be null");
         Objects.requireNonNull(meterRegistry, "meterRegistry must not be null");
 
         this.hitCounter = registerRequestCounter(meterRegistry, "hit");
         this.missCounter = registerRequestCounter(meterRegistry, "miss");
         this.bypassCounter = registerRequestCounter(meterRegistry, "bypass");
+        this.circuitOpenCounter = registerRequestCounter(meterRegistry, "circuit_open");
         this.errorCounter = registerRequestCounter(meterRegistry, "error");
         this.writeFailedCounter = Counter.builder(WRITE_FAILED_METRIC)
                 .description("Number of failed L2 Redis route cache write attempts")
                 .register(meterRegistry);
         this.evictSuccessCounter = registerEvictCounter(meterRegistry, "success");
         this.evictBypassCounter = registerEvictCounter(meterRegistry, "bypass");
+        this.evictCircuitOpenCounter = registerEvictCounter(meterRegistry, "circuit_open");
         this.evictErrorCounter = registerEvictCounter(meterRegistry, "error");
         this.evictFailedCounter = Counter.builder(EVICT_FAILED_METRIC)
                 .description("Number of failed L2 Redis route cache eviction attempts")
@@ -80,11 +87,21 @@ public class RedisRouteCache {
             return Optional.empty();
         }
 
+        // Redis 熔断打开时直接短路返回，避免在超时窗口内阻塞跳转请求
+        if (!circuitBreaker.tryAcquirePermission()) {
+            circuitOpenCounter.increment();
+            log.debug("Redis 熔断器已打开，短路跳过 L2 Redis 路由缓存读取，直接降级回源数据库: shortCode={}", shortCode);
+            return Optional.empty();
+        }
+
         String key = buildKey(shortCode);
         String payload;
         try {
             payload = stringRedisTemplate.opsForValue().get(key);
+            // Redis 命令成功返回即视为底层 Redis 健康，后续 JSON 反序列化损坏不得误触发 Redis 熔断
+            circuitBreaker.onSuccess();
         } catch (RuntimeException exception) {
+            circuitBreaker.onFailure();
             errorCounter.increment();
             log.warn("读取 L2 Redis 路由缓存失败，降级回源数据库: shortCode={}, key={}", shortCode, key, exception);
             return Optional.empty();
@@ -118,10 +135,32 @@ public class RedisRouteCache {
 
         String key = buildKey(snapshot.shortCode());
         Duration ttl = computeTtl();
+        String payload;
         try {
-            String payload = objectMapper.writeValueAsString(snapshot);
-            stringRedisTemplate.opsForValue().set(key, payload, ttl);
+            // 先在本地完成 JSON 序列化，序列化异常不属于 Redis 故障，不消耗熔断器许可也不计入 Redis 失败
+            payload = objectMapper.writeValueAsString(snapshot);
         } catch (RuntimeException exception) {
+            writeFailedCounter.increment();
+            log.warn(
+                    "序列化 L2 Redis 路由缓存失败，已忽略以保障 302 跳转: shortCode={}, key={}, ttlSeconds={}",
+                    snapshot.shortCode(),
+                    key,
+                    ttl.toSeconds(),
+                    exception
+            );
+            return;
+        }
+
+        if (!circuitBreaker.tryAcquirePermission()) {
+            log.debug("Redis 熔断器已打开，短路跳过 L2 Redis 路由缓存写入: shortCode={}, key={}", snapshot.shortCode(), key);
+            return;
+        }
+
+        try {
+            stringRedisTemplate.opsForValue().set(key, payload, ttl);
+            circuitBreaker.onSuccess();
+        } catch (RuntimeException exception) {
+            circuitBreaker.onFailure();
             writeFailedCounter.increment();
             log.warn(
                     "写入 L2 Redis 路由缓存失败，已忽略以保障 302 跳转: shortCode={}, key={}, ttlSeconds={}",
@@ -146,11 +185,19 @@ public class RedisRouteCache {
             return;
         }
 
+        if (!circuitBreaker.tryAcquirePermission()) {
+            evictCircuitOpenCounter.increment();
+            log.debug("Redis 熔断器已打开，短路跳过 L2 Redis 路由缓存删除: shortCode={}", shortCode);
+            return;
+        }
+
         String key = buildKey(shortCode);
         try {
             stringRedisTemplate.delete(key);
+            circuitBreaker.onSuccess();
             evictSuccessCounter.increment();
         } catch (RuntimeException exception) {
+            circuitBreaker.onFailure();
             evictErrorCounter.increment();
             evictFailedCounter.increment();
             log.warn("删除 L2 Redis 路由缓存失败，已忽略以保障写接口成功响应: shortCode={}, key={}", shortCode, key, exception);
@@ -185,10 +232,22 @@ public class RedisRouteCache {
         for (int start = 0; start < keys.size(); start += EVICT_BATCH_SIZE) {
             int end = Math.min(start + EVICT_BATCH_SIZE, keys.size());
             List<String> batch = List.copyOf(keys.subList(start, end));
+            if (!circuitBreaker.tryAcquirePermission()) {
+                evictCircuitOpenCounter.increment();
+                log.debug(
+                        "Redis 熔断器已打开，短路跳过剩余 L2 Redis 路由缓存批量删除: remainingKeys={}, batchIndex={}/{}",
+                        keys.size() - start,
+                        (start / EVICT_BATCH_SIZE) + 1,
+                        totalBatches
+                );
+                break;
+            }
             try {
                 stringRedisTemplate.delete(batch);
+                circuitBreaker.onSuccess();
                 evictSuccessCounter.increment();
             } catch (RuntimeException exception) {
+                circuitBreaker.onFailure();
                 failedBatches++;
                 evictErrorCounter.increment();
                 evictFailedCounter.increment();
