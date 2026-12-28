@@ -66,6 +66,10 @@ public class RedisRouteCache {
                 .register(meterRegistry);
     }
 
+    public boolean isEnabled() {
+        return properties.enabled();
+    }
+
     public Optional<RouteSnapshot> get(String shortCode) {
         if (!properties.enabled()) {
             bypassCounter.increment();

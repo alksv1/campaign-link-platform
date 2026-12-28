@@ -64,6 +64,7 @@ class RedisRouteCacheTest {
         L2RouteCacheProperties disabledProps = new L2RouteCacheProperties(false, "cl:route:", 300, 60);
         RedisRouteCache cache = new RedisRouteCache(stringRedisTemplate, objectMapper, disabledProps, meterRegistry);
 
+        assertThat(cache.isEnabled()).isFalse();
         assertThat(cache.get("AbCd1234")).isEmpty();
         cache.put(sampleSnapshot("AbCd1234", LocalDateTime.of(2026, 6, 1, 0, 0, 0), LocalDateTime.of(2026, 6, 30, 23, 59, 59)));
         cache.evict("AbCd1234");
@@ -87,6 +88,7 @@ class RedisRouteCacheTest {
         L2RouteCacheProperties props = new L2RouteCacheProperties(true, "cl:route:", 300, 60);
         RedisRouteCache cache = new RedisRouteCache(stringRedisTemplate, objectMapper, props, meterRegistry);
 
+        assertThat(cache.isEnabled()).isTrue();
         LocalDateTime startAt = LocalDateTime.of(2026, 6, 15, 9, 30, 45);
         LocalDateTime endAt = LocalDateTime.of(2026, 6, 20, 23, 59, 59);
         RouteSnapshot original = sampleSnapshot("AbCd1234", startAt, endAt);
