@@ -55,6 +55,7 @@ function init(args)
   status_302 = 0
   status_404 = 0
   status_410 = 0
+  status_503 = 0
   status_5xx = 0
   status_other = 0
   total_responses = 0
@@ -73,6 +74,8 @@ function response(status, headers, body)
     status_404 = status_404 + 1
   elseif status == 410 then
     status_410 = status_410 + 1
+  elseif status == 503 then
+    status_503 = status_503 + 1
   elseif status >= 500 and status < 600 then
     status_5xx = status_5xx + 1
   else
@@ -84,6 +87,7 @@ function done(summary, latency, requests)
   local sum_302 = 0
   local sum_404 = 0
   local sum_410 = 0
+  local sum_503 = 0
   local sum_5xx = 0
   local sum_other = 0
   local sum_total = 0
@@ -92,6 +96,7 @@ function done(summary, latency, requests)
     sum_302 = sum_302 + (thread:get("status_302") or 0)
     sum_404 = sum_404 + (thread:get("status_404") or 0)
     sum_410 = sum_410 + (thread:get("status_410") or 0)
+    sum_503 = sum_503 + (thread:get("status_503") or 0)
     sum_5xx = sum_5xx + (thread:get("status_5xx") or 0)
     sum_other = sum_other + (thread:get("status_other") or 0)
     sum_total = sum_total + (thread:get("total_responses") or 0)
@@ -102,6 +107,7 @@ function done(summary, latency, requests)
   print("STATUS_302=" .. tostring(sum_302))
   print("STATUS_404=" .. tostring(sum_404))
   print("STATUS_410=" .. tostring(sum_410))
+  print("STATUS_503=" .. tostring(sum_503))
   print("STATUS_5XX=" .. tostring(sum_5xx))
   print("STATUS_OTHER=" .. tostring(sum_other))
   print("TOTAL_RESPONSES=" .. tostring(sum_total))
