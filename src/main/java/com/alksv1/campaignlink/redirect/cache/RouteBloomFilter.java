@@ -147,7 +147,8 @@ public class RouteBloomFilter {
             return true;
         }
         // Redis 熔断打开时严格 fail-open 放行，确保零假阴性且不等待超时
-        if (!circuitBreaker.tryAcquirePermission()) {
+        RedisCircuitBreaker.Permission permission = circuitBreaker.tryAcquirePermission();
+        if (!permission.permitted()) {
             circuitOpenCounter.increment();
             log.debug("Redis 熔断器已打开，短路跳过 Redis 布隆过滤器查询并 fail-open 放行: shortCode={}", shortCode);
             return true;
@@ -162,7 +163,7 @@ public class RouteBloomFilter {
                     args
             );
             // 无论位图命中（1）、判定不存在（0）还是就绪哨兵缺失（-1），均代表 Redis 正常响应，记录熔断器成功
-            circuitBreaker.onSuccess();
+            circuitBreaker.onSuccess(permission);
             if (Long.valueOf(CHECK_RESULT_NOT_READY).equals(result)) {
                 if (ready.compareAndSet(true, false)) {
                     log.warn(
@@ -193,7 +194,7 @@ public class RouteBloomFilter {
             );
             return true;
         } catch (RuntimeException exception) {
-            circuitBreaker.onFailure();
+            circuitBreaker.onFailure(permission);
             errorCounter.increment();
             log.warn(
                     "查询 Redis 布隆过滤器失败，已 fail-open 放行回源下游链路: shortCode={}, key={}, sentinelKey={}",
@@ -220,7 +221,8 @@ public class RouteBloomFilter {
             return true;
         }
         // 熔断打开时不得静默跳过而不置位 ready=false，否则 Redis 恢复后该新短码将遭遇假阴性 404
-        if (!circuitBreaker.tryAcquirePermission()) {
+        RedisCircuitBreaker.Permission permission = circuitBreaker.tryAcquirePermission();
+        if (!permission.permitted()) {
             writeFailedCounter.increment();
             ready.set(false);
             log.debug(
@@ -234,10 +236,10 @@ public class RouteBloomFilter {
         Object[] args = toStringArgs(offsets);
         try {
             stringRedisTemplate.execute(ADD_BITS_SCRIPT, List.of(properties.key()), args);
-            circuitBreaker.onSuccess();
+            circuitBreaker.onSuccess(permission);
             return true;
         } catch (RuntimeException exception) {
-            circuitBreaker.onFailure();
+            circuitBreaker.onFailure(permission);
             writeFailedCounter.increment();
             ready.set(false);
             log.warn(
@@ -299,7 +301,8 @@ public class RouteBloomFilter {
         if (!properties.enabled()) {
             return true;
         }
-        if (!circuitBreaker.tryAcquirePermission()) {
+        RedisCircuitBreaker.Permission permission = circuitBreaker.tryAcquirePermission();
+        if (!permission.permitted()) {
             log.debug(
                     "Redis 熔断器已打开，短路跳过 Redis 布隆过滤器连通性校验，保持 fail-open（not_ready）状态: key={}",
                     properties.key()
@@ -308,10 +311,10 @@ public class RouteBloomFilter {
         }
         try {
             stringRedisTemplate.hasKey(properties.key());
-            circuitBreaker.onSuccess();
+            circuitBreaker.onSuccess(permission);
             return true;
         } catch (RuntimeException exception) {
-            circuitBreaker.onFailure();
+            circuitBreaker.onFailure(permission);
             log.warn(
                     "校验 Redis 布隆过滤器连通性失败，保持 fail-open（not_ready）状态: key={}",
                     properties.key(),
@@ -345,7 +348,8 @@ public class RouteBloomFilter {
             ready.set(false);
             return false;
         }
-        if (!circuitBreaker.tryAcquirePermission()) {
+        RedisCircuitBreaker.Permission permission = circuitBreaker.tryAcquirePermission();
+        if (!permission.permitted()) {
             ready.set(false);
             log.warn(
                     "Redis 熔断器已打开，无法写入 Redis 布隆过滤器就绪哨兵键，保持 fail-open（not_ready）状态: key={}, sentinelKey={}",
@@ -356,11 +360,11 @@ public class RouteBloomFilter {
         }
         try {
             stringRedisTemplate.opsForValue().set(readySentinelKey, READY_SENTINEL_VALUE);
-            circuitBreaker.onSuccess();
+            circuitBreaker.onSuccess(permission);
             ready.set(true);
             return true;
         } catch (RuntimeException exception) {
-            circuitBreaker.onFailure();
+            circuitBreaker.onFailure(permission);
             ready.set(false);
             log.warn(
                     "写入 Redis 布隆过滤器就绪哨兵键失败，保持 fail-open（not_ready）状态: key={}, sentinelKey={}",
@@ -417,7 +421,8 @@ public class RouteBloomFilter {
     }
 
     private boolean executeAddBatch(List<String> offsetBatch, String sampleShortCode) {
-        if (!circuitBreaker.tryAcquirePermission()) {
+        RedisCircuitBreaker.Permission permission = circuitBreaker.tryAcquirePermission();
+        if (!permission.permitted()) {
             writeFailedCounter.increment();
             ready.set(false);
             log.debug(
@@ -431,10 +436,10 @@ public class RouteBloomFilter {
         Object[] args = offsetBatch.toArray(Object[]::new);
         try {
             stringRedisTemplate.execute(ADD_BITS_SCRIPT, List.of(properties.key()), args);
-            circuitBreaker.onSuccess();
+            circuitBreaker.onSuccess(permission);
             return true;
         } catch (RuntimeException exception) {
-            circuitBreaker.onFailure();
+            circuitBreaker.onFailure(permission);
             writeFailedCounter.increment();
             ready.set(false);
             log.warn(
