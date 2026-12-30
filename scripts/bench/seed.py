@@ -179,9 +179,11 @@ def seed_tracking_links(
     campaign_id: int,
     count: int,
     target_url_prefix: str,
+    hot_meta_count: int = 100,
 ) -> tuple[list[str], int, list[dict[str, int | str]]]:
     short_codes: list[str] = []
     hot_links: list[dict[str, int | str]] = []
+    effective_hot_meta_count = min(max(hot_meta_count, 0), count)
     activated_via_patch = 0
     prefix = target_url_prefix.rstrip("/")
 
@@ -236,7 +238,7 @@ def seed_tracking_links(
 
         short_code_str = str(short_code)
         short_codes.append(short_code_str)
-        if len(hot_links) < 10:
+        if len(hot_links) < effective_hot_meta_count:
             hot_links.append({"id": int(link_id), "shortCode": short_code_str})
 
     return short_codes, activated_via_patch, hot_links
@@ -323,6 +325,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional output JSON file path for seed metadata",
     )
     parser.add_argument(
+        "--hot-meta-count",
+        type=int,
+        default=100,
+        help="Number of leading tracking links to record in seed metadata hotLinks (default: 100, capped by --count)",
+    )
+    parser.add_argument(
         "--health-timeout",
         type=int,
         default=120,
@@ -336,6 +344,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.count < 1:
         parser.error("--count must be >= 1")
+    if args.hot_meta_count < 1:
+        parser.error("--hot-meta-count must be >= 1")
     if args.health_timeout < 1:
         parser.error("--health-timeout must be >= 1")
     return args
@@ -354,6 +364,7 @@ def main(argv: list[str] | None = None) -> int:
             campaign_id=campaign_id,
             count=args.count,
             target_url_prefix=args.target_url_prefix,
+            hot_meta_count=args.hot_meta_count,
         )
         verified_count = verify_tracking_link_count(
             client,
@@ -381,6 +392,7 @@ def main(argv: list[str] | None = None) -> int:
         "verified_count": verified_count,
         "activated_via_patch_count": activated_via_patch,
         "channels": list(CHANNELS),
+        "hot_meta_count": len(hot_links),
         "hotLinks": hot_links,
         "output": str(output_path),
         "elapsed_seconds": elapsed,
