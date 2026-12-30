@@ -32,7 +32,7 @@ class LocalRouteCacheTest {
         L1RouteCacheProperties disabledProps = new L1RouteCacheProperties(false, 10000, 30);
         LocalRouteCache cache = new LocalRouteCache(disabledProps, meterRegistry, fakeTicker, max -> 0L);
 
-        assertThat(putCurrent(cache, sampleSnapshot("AbCd1234"))).isFalse();
+        assertThat(cache.putIfUnchanged(sampleSnapshot("AbCd1234"), cache.currentInvalidationGeneration())).isFalse();
         LocalRouteCache.LookupResult lookupResult = cache.lookup("AbCd1234");
         assertThat(lookupResult.status()).isEqualTo(LocalRouteCache.LookupStatus.BYPASS);
         assertThat(lookupResult.optionalSnapshot()).isEmpty();
@@ -311,6 +311,7 @@ class LocalRouteCacheTest {
 
         long generation = cache.currentInvalidationGeneration();
         assertThat(cache.putIfUnchanged(null, generation)).isFalse();
+        assertThat(cache.putIfUnchanged(sampleSnapshot(null), generation)).isFalse();
         assertThat(cache.putIfUnchanged(sampleSnapshot("   "), generation)).isFalse();
 
         // 空值/空集合失效不会真正执行清理，也不应无故推进代次

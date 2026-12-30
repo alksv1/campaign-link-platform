@@ -101,7 +101,7 @@ class ActuatorMetricsExposureTest {
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$.name").value(RedirectServiceImpl.L1_REFRESH_REQUESTS_METRIC))
                     .andExpect(jsonPath("$.availableTags[?(@.tag=='result')].values[*]",
-                            hasItems("success", "evicted", "coalesced", "skipped_circuit_open", "rejected_queue_full", "failed")));
+                            hasItems("success", "discarded", "evicted", "coalesced", "skipped_circuit_open", "rejected_queue_full", "failed")));
 
             mvc.perform(get("/actuator/metrics/{metric}", RedisRouteCache.REQUESTS_METRIC))
                     .andExpect(status().isOk())

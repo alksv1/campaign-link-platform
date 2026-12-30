@@ -1859,6 +1859,8 @@ class RedirectServiceCacheTest {
 
         assertThat(meterRegistry.get(RedirectServiceImpl.L1_REFRESH_REQUESTS_METRIC)
                 .tag(RedirectServiceImpl.RESULT_TAG, "success").counter().count()).isEqualTo(1.0);
+        assertThat(meterRegistry.get(RedirectServiceImpl.L1_REFRESH_REQUESTS_METRIC)
+                .tag(RedirectServiceImpl.RESULT_TAG, "discarded").counter().count()).isZero();
         verify(redisRouteCache, times(1)).get("StaleA01");
         verifyNoInteractions(mockedBloom, routeDistributedLock, mockedMapper);
 
@@ -1972,6 +1974,8 @@ class RedirectServiceCacheTest {
         assertThat(realCircuitBreaker.state()).isEqualTo(RedisCircuitBreaker.State.HALF_OPEN);
         assertThat(meterRegistry.get(RedirectServiceImpl.L1_REFRESH_REQUESTS_METRIC)
                 .tag(RedirectServiceImpl.RESULT_TAG, "success").counter().count()).isEqualTo(1.0);
+        assertThat(meterRegistry.get(RedirectServiceImpl.L1_REFRESH_REQUESTS_METRIC)
+                .tag(RedirectServiceImpl.RESULT_TAG, "discarded").counter().count()).isZero();
         assertThat(service.resolve("CbStal01").targetUrl()).isEqualTo("https://example.com/recovered-after-outage");
         verifyNoInteractions(mockedMapper);
     }
@@ -2191,6 +2195,8 @@ class RedirectServiceCacheTest {
         assertThat(service.resolve("QueueF01").targetUrl()).isEqualTo("https://example.com/fresh-after-reject");
         assertThat(meterRegistry.get(RedirectServiceImpl.L1_REFRESH_REQUESTS_METRIC)
                 .tag(RedirectServiceImpl.RESULT_TAG, "success").counter().count()).isEqualTo(1.0);
+        assertThat(meterRegistry.get(RedirectServiceImpl.L1_REFRESH_REQUESTS_METRIC)
+                .tag(RedirectServiceImpl.RESULT_TAG, "discarded").counter().count()).isZero();
     }
 
     @Test
@@ -2245,13 +2251,17 @@ class RedirectServiceCacheTest {
         // 2. 写事务提交暂停短链并触发 L1 硬失效（推进 invalidationGeneration）
         realLocalCache.evict("EvRf0001");
 
-        // 3. 在途后台刷新拿到旧的 ACTIVE 快照并尝试写回 L1：必须被 putIfUnchanged 拒绝且记录 backfill.skipped
+        // 3. 在途后台刷新拿到旧的 ACTIVE 快照并尝试写回 L1：必须被 putIfUnchanged 拒绝且记录 backfill.skipped 与 discarded（而非 success）
         when(redisRouteCache.get("EvRf0001"))
                 .thenReturn(Optional.of(oldActive))
                 .thenReturn(Optional.empty());
         pendingRefreshTasks.poll().run();
 
         assertThat(meterRegistry.get(LocalRouteCache.BACKFILL_SKIPPED_METRIC).counter().count()).isEqualTo(1.0);
+        assertThat(meterRegistry.get(RedirectServiceImpl.L1_REFRESH_REQUESTS_METRIC)
+                .tag(RedirectServiceImpl.RESULT_TAG, "discarded").counter().count()).isEqualTo(1.0);
+        assertThat(meterRegistry.get(RedirectServiceImpl.L1_REFRESH_REQUESTS_METRIC)
+                .tag(RedirectServiceImpl.RESULT_TAG, "success").counter().count()).isZero();
         assertThat(realLocalCache.lookup("EvRf0001").status()).isEqualTo(LocalRouteCache.LookupStatus.MISS);
 
         // 4. 后续请求 L1 MISS 回源读到最新 PAUSED 状态，返回 410，绝不复活旧 ACTIVE 条目
@@ -2263,6 +2273,198 @@ class RedirectServiceCacheTest {
                 .isInstanceOf(RedirectUnavailableException.class)
                 .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode())
                         .isEqualTo("TRACKING_LINK_PAUSED"));
+    }
+
+    @Test
+    void batchEvictAllDuringInFlightDatabaseAsyncRefreshRecordsDiscardedInsteadOfSuccess() {
+        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+        AtomicLong fakeNanos = new AtomicLong(0L);
+        Queue<Runnable> pendingRefreshTasks = new ArrayDeque<>();
+
+        LocalRouteCache realLocalCache = new LocalRouteCache(
+                new L1RouteCacheProperties(true, 1000, 30, true, 300, 0, 4, 256),
+                meterRegistry,
+                fakeNanos::get,
+                max -> 0L
+        );
+        RedisCircuitBreaker realCircuitBreaker = new RedisCircuitBreaker(
+                new RedisCircuitBreakerProperties(true, 5, Duration.ofSeconds(10), 2),
+                meterRegistry,
+                fakeNanos::get
+        );
+        RouteSingleflight realSingleflight = new RouteSingleflight(new SingleflightProperties(true), meterRegistry);
+        RouteSnapshotMapper mockedMapper = mock(RouteSnapshotMapper.class);
+
+        RedirectService service = new RedirectServiceImpl(
+                mockedMapper,
+                realLocalCache,
+                routeBloomFilter,
+                redisRouteCache,
+                realSingleflight,
+                routeDistributedLock,
+                routeDbBacksourceLimiter,
+                realCircuitBreaker,
+                pendingRefreshTasks::add,
+                meterRegistry,
+                FIXED_CLOCK
+        );
+
+        RouteSnapshot oldActive = new RouteSnapshot(
+                10L, 20L, "EvDb0001", "wechat", "https://example.com/active-before-batch-evict",
+                "ACTIVE", "ACTIVE", FIXED_NOW.minusHours(1), FIXED_NOW.plusHours(1)
+        );
+        assertThat(realLocalCache.putIfUnchanged(oldActive, realLocalCache.currentInvalidationGeneration())).isTrue();
+        fakeNanos.addAndGet(Duration.ofSeconds(30).toNanos());
+
+        // STALE_HIT 触发异步刷新并采样失效前代次
+        assertThat(service.resolve("EvDb0001").targetUrl()).isEqualTo("https://example.com/active-before-batch-evict");
+        assertThat(pendingRefreshTasks).hasSize(1);
+
+        // 后台刷新回源 MySQL 期间发生批量 evictAll
+        when(redisRouteCache.get("EvDb0001")).thenReturn(Optional.empty());
+        when(routeDistributedLock.tryAcquire("EvDb0001"))
+                .thenReturn(RouteDistributedLock.LockAttempt.acquired("tok-evdb-1"));
+        when(mockedMapper.selectByShortCode("EvDb0001")).thenAnswer(invocation -> {
+            realLocalCache.evictAll(List.of("EvDb0001", "EvDb0002"));
+            return oldActive;
+        });
+
+        pendingRefreshTasks.poll().run();
+
+        assertThat(meterRegistry.get(LocalRouteCache.BACKFILL_SKIPPED_METRIC).counter().count()).isEqualTo(1.0);
+        assertThat(meterRegistry.get(RedirectServiceImpl.L1_REFRESH_REQUESTS_METRIC)
+                .tag(RedirectServiceImpl.RESULT_TAG, "discarded").counter().count()).isEqualTo(1.0);
+        assertThat(meterRegistry.get(RedirectServiceImpl.L1_REFRESH_REQUESTS_METRIC)
+                .tag(RedirectServiceImpl.RESULT_TAG, "success").counter().count()).isZero();
+        assertThat(realLocalCache.lookup("EvDb0001").status()).isEqualTo(LocalRouteCache.LookupStatus.MISS);
+        verify(routeDistributedLock).release("EvDb0001", "tok-evdb-1");
+    }
+
+    @Test
+    void coalescedAsyncRefreshReportsDiscardedAfterEvictionAndSuccessWhenGenerationUnchanged() throws Exception {
+        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+        AtomicLong fakeNanos = new AtomicLong(0L);
+        Queue<Runnable> pendingRefreshTasks = new ArrayDeque<>();
+
+        LocalRouteCache realLocalCache = new LocalRouteCache(
+                new L1RouteCacheProperties(true, 1000, 30, true, 300, 0, 4, 256),
+                meterRegistry,
+                fakeNanos::get,
+                max -> 0L
+        );
+        RedisCircuitBreaker realCircuitBreaker = new RedisCircuitBreaker(
+                new RedisCircuitBreakerProperties(true, 5, Duration.ofSeconds(10), 2),
+                meterRegistry,
+                fakeNanos::get
+        );
+        RouteSingleflight realSingleflight = new RouteSingleflight(new SingleflightProperties(true), meterRegistry);
+        RouteSnapshotMapper mockedMapper = mock(RouteSnapshotMapper.class);
+
+        RedirectService service = new RedirectServiceImpl(
+                mockedMapper,
+                realLocalCache,
+                routeBloomFilter,
+                redisRouteCache,
+                realSingleflight,
+                routeDistributedLock,
+                routeDbBacksourceLimiter,
+                realCircuitBreaker,
+                pendingRefreshTasks::add,
+                meterRegistry,
+                FIXED_CLOCK
+        );
+
+        // 场景 1：STALE_HIT 排队刷新后发生 evict，前台请求先进入 singleflight 成为 leader，后台刷新 coalesced 后应记为 discarded
+        RouteSnapshot v1 = new RouteSnapshot(
+                10L, 20L, "SfEv0001", "wechat", "https://example.com/sf-evict-v1",
+                "ACTIVE", "ACTIVE", FIXED_NOW.minusHours(1), FIXED_NOW.plusHours(1)
+        );
+        RouteSnapshot v2 = new RouteSnapshot(
+                10L, 20L, "SfEv0001", "wechat", "https://example.com/sf-evict-v2",
+                "ACTIVE", "ACTIVE", FIXED_NOW.minusHours(1), FIXED_NOW.plusHours(1)
+        );
+        assertThat(realLocalCache.putIfUnchanged(v1, realLocalCache.currentInvalidationGeneration())).isTrue();
+        fakeNanos.addAndGet(Duration.ofSeconds(30).toNanos());
+
+        assertThat(service.resolve("SfEv0001").targetUrl()).isEqualTo("https://example.com/sf-evict-v1");
+        assertThat(pendingRefreshTasks).hasSize(1);
+        Runnable evictedRefreshTask = pendingRefreshTasks.poll();
+
+        realLocalCache.evict("SfEv0001");
+
+        CountDownLatch leaderEntered1 = new CountDownLatch(1);
+        CountDownLatch releaseLeader1 = new CountDownLatch(1);
+        when(redisRouteCache.get("SfEv0001")).thenAnswer(invocation -> {
+            leaderEntered1.countDown();
+            assertThat(releaseLeader1.await(5, TimeUnit.SECONDS)).isTrue();
+            return Optional.of(v2);
+        });
+
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<RedirectTarget> fg1 = executor.submit(() -> service.resolve("SfEv0001"));
+            assertThat(leaderEntered1.await(5, TimeUnit.SECONDS)).isTrue();
+
+            Future<?> bg1 = executor.submit(evictedRefreshTask);
+            awaitUntil(() -> meterRegistry.get(RouteSingleflight.REQUESTS_METRIC)
+                    .tag(RouteSingleflight.RESULT_TAG, "coalesced").counter().count() == 1.0);
+
+            releaseLeader1.countDown();
+            assertThat(fg1.get(5, TimeUnit.SECONDS).targetUrl()).isEqualTo("https://example.com/sf-evict-v2");
+            bg1.get(5, TimeUnit.SECONDS);
+
+            assertThat(meterRegistry.get(RedirectServiceImpl.L1_REFRESH_REQUESTS_METRIC)
+                    .tag(RedirectServiceImpl.RESULT_TAG, "discarded").counter().count()).isEqualTo(1.0);
+            assertThat(meterRegistry.get(RedirectServiceImpl.L1_REFRESH_REQUESTS_METRIC)
+                    .tag(RedirectServiceImpl.RESULT_TAG, "success").counter().count()).isZero();
+            assertThat(meterRegistry.get(LocalRouteCache.BACKFILL_SKIPPED_METRIC).counter().count()).isZero();
+
+            // 场景 2：无写失效，物理过期后前台请求进入 singleflight，后台刷新 coalesced 且代次未变，应记为 success
+            RouteSnapshot s1 = new RouteSnapshot(
+                    11L, 21L, "SfOk0001", "douyin", "https://example.com/sf-ok-v1",
+                    "ACTIVE", "ACTIVE", FIXED_NOW.minusHours(1), FIXED_NOW.plusHours(1)
+            );
+            RouteSnapshot s2 = new RouteSnapshot(
+                    11L, 21L, "SfOk0001", "douyin", "https://example.com/sf-ok-v2",
+                    "ACTIVE", "ACTIVE", FIXED_NOW.minusHours(1), FIXED_NOW.plusHours(1)
+            );
+            assertThat(realLocalCache.putIfUnchanged(s1, realLocalCache.currentInvalidationGeneration())).isTrue();
+            fakeNanos.addAndGet(Duration.ofSeconds(30).toNanos());
+
+            assertThat(service.resolve("SfOk0001").targetUrl()).isEqualTo("https://example.com/sf-ok-v1");
+            assertThat(pendingRefreshTasks).hasSize(1);
+            Runnable physicalExpiredRefreshTask = pendingRefreshTasks.poll();
+
+            // 推进超过物理 TTL（330s），使前台请求发生 L1 MISS 而未触发写失效
+            fakeNanos.addAndGet(Duration.ofSeconds(301).toNanos());
+
+            CountDownLatch leaderEntered2 = new CountDownLatch(1);
+            CountDownLatch releaseLeader2 = new CountDownLatch(1);
+            when(redisRouteCache.get("SfOk0001")).thenAnswer(invocation -> {
+                leaderEntered2.countDown();
+                assertThat(releaseLeader2.await(5, TimeUnit.SECONDS)).isTrue();
+                return Optional.of(s2);
+            });
+
+            Future<RedirectTarget> fg2 = executor.submit(() -> service.resolve("SfOk0001"));
+            assertThat(leaderEntered2.await(5, TimeUnit.SECONDS)).isTrue();
+
+            Future<?> bg2 = executor.submit(physicalExpiredRefreshTask);
+            awaitUntil(() -> meterRegistry.get(RouteSingleflight.REQUESTS_METRIC)
+                    .tag(RouteSingleflight.RESULT_TAG, "coalesced").counter().count() == 2.0);
+
+            releaseLeader2.countDown();
+            assertThat(fg2.get(5, TimeUnit.SECONDS).targetUrl()).isEqualTo("https://example.com/sf-ok-v2");
+            bg2.get(5, TimeUnit.SECONDS);
+
+            assertThat(meterRegistry.get(RedirectServiceImpl.L1_REFRESH_REQUESTS_METRIC)
+                    .tag(RedirectServiceImpl.RESULT_TAG, "discarded").counter().count()).isEqualTo(1.0);
+            assertThat(meterRegistry.get(RedirectServiceImpl.L1_REFRESH_REQUESTS_METRIC)
+                    .tag(RedirectServiceImpl.RESULT_TAG, "success").counter().count()).isEqualTo(1.0);
+        } finally {
+            releaseLeader1.countDown();
+            executor.shutdownNow();
+        }
     }
 
     @Test

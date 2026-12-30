@@ -31,6 +31,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 @Service
 public class RedirectServiceImpl implements RedirectService {
@@ -55,6 +56,7 @@ public class RedirectServiceImpl implements RedirectService {
 
     private final Set<String> refreshInFlight = ConcurrentHashMap.newKeySet();
     private final Counter refreshSuccessCounter;
+    private final Counter refreshDiscardedCounter;
     private final Counter refreshEvictedCounter;
     private final Counter refreshCoalescedCounter;
     private final Counter refreshSkippedCircuitOpenCounter;
@@ -122,6 +124,7 @@ public class RedirectServiceImpl implements RedirectService {
         this.backoffSleeper = Objects.requireNonNull(backoffSleeper, "backoffSleeper must not be null");
 
         this.refreshSuccessCounter = registerRefreshCounter(meterRegistry, "success");
+        this.refreshDiscardedCounter = registerRefreshCounter(meterRegistry, "discarded");
         this.refreshEvictedCounter = registerRefreshCounter(meterRegistry, "evicted");
         this.refreshCoalescedCounter = registerRefreshCounter(meterRegistry, "coalesced");
         this.refreshSkippedCircuitOpenCounter = registerRefreshCounter(meterRegistry, "skipped_circuit_open");
@@ -157,7 +160,7 @@ public class RedirectServiceImpl implements RedirectService {
                 if (!routeBloomFilter.mightContain(shortCode)) {
                     throw new TrackingLinkNotFoundException(shortCode);
                 }
-                yield routeSingleflight.execute(shortCode, () -> loadFromL2OrDatabase(shortCode, null));
+                yield routeSingleflight.execute(shortCode, () -> loadFromL2OrDatabase(shortCode, null).snapshot());
             }
         };
 
@@ -207,9 +210,23 @@ public class RedirectServiceImpl implements RedirectService {
                 return;
             }
             // 已命中过 L1 的已知短码直接走 Singleflight -> L2 -> 分布式锁 -> DB 限流 -> MySQL（跳过布隆过滤额外 RTT）；
-            // 内部统一通过 putIfUnchanged(..., expectedGeneration) 回填 L1，写失效发生时自动放弃回填。
-            routeSingleflight.execute(shortCode, () -> loadFromL2OrDatabase(shortCode, expectedGeneration));
-            refreshSuccessCounter.increment();
+            // 内部统一通过 putIfUnchanged(..., expectedGeneration) 回填 L1，写失效发生时自动放弃回填并记为 discarded。
+            AtomicBoolean loaderExecuted = new AtomicBoolean(false);
+            AtomicBoolean l1Written = new AtomicBoolean(false);
+            routeSingleflight.execute(shortCode, () -> {
+                RouteLoadResult loadResult = loadFromL2OrDatabase(shortCode, expectedGeneration);
+                loaderExecuted.set(true);
+                l1Written.set(loadResult.l1Written());
+                return loadResult.snapshot();
+            });
+            boolean written = loaderExecuted.get()
+                    ? l1Written.get()
+                    : localRouteCache.currentInvalidationGeneration() == expectedGeneration;
+            if (written) {
+                refreshSuccessCounter.increment();
+            } else {
+                refreshDiscardedCounter.increment();
+            }
         } catch (TrackingLinkNotFoundException notFoundException) {
             // 后台确认路由在 L2 与 MySQL 中均已不存在，硬删除 L1 中的幽灵陈旧条目
             localRouteCache.evict(shortCode);
@@ -231,14 +248,14 @@ public class RedirectServiceImpl implements RedirectService {
         }
     }
 
-    private RouteSnapshot loadFromL2OrDatabase(String shortCode, Long fixedGeneration) {
+    private RouteLoadResult loadFromL2OrDatabase(String shortCode, Long fixedGeneration) {
         // 在 L1 MISS 后、访问 L2 Redis 之前采样当前失效代次（后台刷新复用触发前采样的代次），
         // 避免并发读或后台刷新在写失效（evict / evictAll）之后把旧快照重新回填进本机 L1。
         long generation = resolveGeneration(fixedGeneration);
         Optional<RouteSnapshot> cached = redisRouteCache.get(shortCode);
         if (cached.isPresent()) {
-            localRouteCache.putIfUnchanged(cached.get(), generation);
-            return cached.get();
+            boolean l1Written = localRouteCache.putIfUnchanged(cached.get(), generation);
+            return new RouteLoadResult(cached.get(), l1Written);
         }
         // L2 Redis 缓存已关闭时跳过跨实例分布式锁：持锁回源不会回填共享 L2，
         // 竞争实例退避后 Double-Check L2 也必然继续旁路为空，直接回源可避免白白浪费退避延迟。
@@ -260,13 +277,13 @@ public class RedirectServiceImpl implements RedirectService {
      * 持锁回源路径：进锁后必须先 Double-Check L2 Redis，避免前一位持锁实例刚刚回填后本实例重复查库；
      * 无论正常返回还是 404/异常退出，都在 {@code finally} 中通过 Lua 脚本原子校验 token 释放锁。
      */
-    private RouteSnapshot loadUnderDistributedLock(String shortCode, String token, Long fixedGeneration) {
+    private RouteLoadResult loadUnderDistributedLock(String shortCode, String token, Long fixedGeneration) {
         try {
             long lockedGeneration = resolveGeneration(fixedGeneration);
             Optional<RouteSnapshot> doubleChecked = redisRouteCache.get(shortCode);
             if (doubleChecked.isPresent()) {
-                localRouteCache.putIfUnchanged(doubleChecked.get(), lockedGeneration);
-                return doubleChecked.get();
+                boolean l1Written = localRouteCache.putIfUnchanged(doubleChecked.get(), lockedGeneration);
+                return new RouteLoadResult(doubleChecked.get(), l1Written);
             }
             return loadFromDatabaseAndPopulateCaches(shortCode, lockedGeneration);
         } finally {
@@ -279,7 +296,7 @@ public class RedirectServiceImpl implements RedirectService {
      * 每轮短暂退避后先 Double-Check L2 Redis（大概率已被持锁节点回填，可直接 0 查库返回），
      * 仍未命中再尝试抢锁；遇线程中断、Redis 异常或重试耗尽时均立即 fail-open 回源，绝不死等。
      */
-    private RouteSnapshot waitAndRetryUnderContention(String shortCode, Long fixedGeneration) {
+    private RouteLoadResult waitAndRetryUnderContention(String shortCode, Long fixedGeneration) {
         int maxAttempts = routeDistributedLock.retryMaxAttempts();
         long waitMs = routeDistributedLock.retryWaitMs();
 
@@ -296,8 +313,8 @@ public class RedirectServiceImpl implements RedirectService {
             long retryGeneration = resolveGeneration(fixedGeneration);
             Optional<RouteSnapshot> doubleChecked = redisRouteCache.get(shortCode);
             if (doubleChecked.isPresent()) {
-                localRouteCache.putIfUnchanged(doubleChecked.get(), retryGeneration);
-                return doubleChecked.get();
+                boolean l1Written = localRouteCache.putIfUnchanged(doubleChecked.get(), retryGeneration);
+                return new RouteLoadResult(doubleChecked.get(), l1Written);
             }
 
             RouteDistributedLock.LockAttempt retryAttempt = routeDistributedLock.tryAcquire(shortCode);
@@ -321,7 +338,7 @@ public class RedirectServiceImpl implements RedirectService {
         return loadFromDatabaseAndPopulateCaches(shortCode, fallbackGeneration);
     }
 
-    private RouteSnapshot loadFromDatabaseAndPopulateCaches(String shortCode, long generation) {
+    private RouteLoadResult loadFromDatabaseAndPopulateCaches(String shortCode, long generation) {
         // 仅对真正的 MySQL 路由查询施加并发限流，查询返回后立即在 finally 释放许可，
         // 避免后续回填 L2 Redis 或释放分布式锁的网络延迟长期占住数据库回源名额。
         RouteSnapshot snapshot = routeDbBacksourceLimiter.execute(
@@ -334,8 +351,8 @@ public class RedirectServiceImpl implements RedirectService {
 
         // 先回填共享 L2 Redis，再按失效代次条件回填本机 L1 Caffeine，与写失效“先删 L2 再删 L1”的层级顺序保持一致
         redisRouteCache.put(snapshot);
-        localRouteCache.putIfUnchanged(snapshot, generation);
-        return snapshot;
+        boolean l1Written = localRouteCache.putIfUnchanged(snapshot, generation);
+        return new RouteLoadResult(snapshot, l1Written);
     }
 
     private long resolveGeneration(Long fixedGeneration) {
@@ -367,6 +384,9 @@ public class RedirectServiceImpl implements RedirectService {
                 .description("Number of L1 Caffeine route cache background async refresh attempts grouped by result")
                 .tag(RESULT_TAG, result)
                 .register(meterRegistry);
+    }
+
+    private record RouteLoadResult(RouteSnapshot snapshot, boolean l1Written) {
     }
 
     /**
