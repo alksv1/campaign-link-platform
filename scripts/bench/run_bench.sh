@@ -40,6 +40,8 @@ RESILIENCE_SECTION_FILE=""
 FAULT_TIMELINE_SECTION_FILE=""
 BREAKDOWN_WAVE_FILE=""
 FAULT_LOG_FILE=""
+BENCH_EXIT_CODE=0
+FAILED_DRILLS=()
 
 usage() {
   cat <<'EOF'
@@ -265,13 +267,22 @@ done
 
 mkdir -p "${OUTPUT_DIR}"
 
+inspect_container_paused() {
+  local cid="$1"
+  if [ -z "${cid}" ] || ! command -v docker >/dev/null 2>&1; then
+    printf ''
+    return 0
+  fi
+  docker inspect -f '{{.State.Paused}}' "${cid}" 2>/dev/null | tr -d '\r[:space:]' || true
+}
+
 ensure_redis_unpaused() {
   local cid="${1:-${REDIS_OUTAGE_TARGET_CONTAINER}}"
   if [ -z "${cid}" ] || ! command -v docker >/dev/null 2>&1; then
     return 0
   fi
   local paused
-  paused="$(docker inspect -f '{{.State.Paused}}' "${cid}" 2>/dev/null | tr -d '\r[:space:]' || true)"
+  paused="$(inspect_container_paused "${cid}")"
   if [ "${paused}" = "true" ] || [ -z "${paused}" ]; then
     docker unpause "${cid}" >/dev/null 2>&1 || true
   fi
@@ -388,31 +399,81 @@ get_redis_commands() {
   printf '%s\n' "${raw}" | tr -d '\r' | awk -F: '$1 == "total_commands_processed" {print $2; exit}' || true
 }
 
-extract_hot_link_ids() {
-  local limit="${1:-${HOT_COUNT}}"
+extract_hot_link_pairs() {
   if [ -z "${META_FILE}" ] || [ ! -f "${META_FILE}" ]; then
     return 0
   fi
   if command -v jq >/dev/null 2>&1; then
-    jq -r --argjson n "${limit}" \
-      '(.hotLinks // [])[:$n] | map(.id | select(. != null)) | .[]' \
+    jq -r \
+      '(.hotLinks // []) | map(select(type == "object" and (.id != null) and (.shortCode != null) and ((.shortCode | tostring | length) > 0))) | .[] | "\(.id)|\(.shortCode)"' \
       "${META_FILE}" 2>/dev/null | tr -d '\r' || true
     return 0
   fi
   if [ -n "${PYTHON_BIN}" ]; then
     "${PYTHON_BIN}" -c '
 import json, sys
-path, limit = sys.argv[1], int(sys.argv[2])
+path = sys.argv[1]
 try:
     with open(path, "r", encoding="utf-8") as fh:
         data = json.load(fh)
-    for item in (data.get("hotLinks") or [])[:limit]:
-        if isinstance(item, dict) and item.get("id") is not None:
-            print(int(item["id"]))
+    for item in (data.get("hotLinks") or []):
+        if isinstance(item, dict) and item.get("id") is not None and item.get("shortCode"):
+            code = str(item["shortCode"]).strip()
+            link_id = int(item["id"])
+            if code:
+                print(f"{link_id}|{code}")
 except Exception:
     pass
-' "${META_FILE}" "${limit}" 2>/dev/null | tr -d '\r' || true
+' "${META_FILE}" 2>/dev/null | tr -d '\r' || true
   fi
+}
+
+resolve_breakdown_hot_link_ids() {
+  local limit="${1:-${HOT_COUNT}}"
+  local expected_codes=()
+  local code
+  while IFS= read -r code; do
+    [ -n "${code}" ] && expected_codes+=("${code}")
+  done <<< "$(extract_hot_short_codes "${limit}")"
+
+  local expected_total="${#expected_codes[@]}"
+  if [ "${expected_total}" -lt "${limit}" ]; then
+    echo "Error: [breakdown] codes file '${CODES_FILE}' has only ${expected_total} code(s), fewer than requested --hot-count ${limit}." >&2
+    return 1
+  fi
+
+  local meta_pairs=()
+  local pair
+  while IFS= read -r pair; do
+    [ -n "${pair}" ] && meta_pairs+=("${pair}")
+  done <<< "$(extract_hot_link_pairs)"
+
+  local resolved_ids=()
+  local missing_codes=()
+  local mid mcode matched
+  for code in "${expected_codes[@]}"; do
+    matched=""
+    for pair in "${meta_pairs[@]}"; do
+      mid="${pair%%|*}"
+      mcode="${pair#*|}"
+      if [ "${mcode}" = "${code}" ] && is_uint "${mid}"; then
+        matched="${mid}"
+        break
+      fi
+    done
+    if [ -n "${matched}" ]; then
+      resolved_ids+=("${matched}")
+    else
+      missing_codes+=("${code}")
+    fi
+  done
+
+  if [ "${#missing_codes[@]}" -gt 0 ]; then
+    echo "Error: [breakdown] --meta-file '${META_FILE}' hotLinks covers only ${#resolved_ids[@]}/${expected_total} requested --hot-count codes from '${CODES_FILE}' (first missing/mismatched code: '${missing_codes[0]}'). Re-seed with --hot-meta-count >= ${expected_total} or lower --hot-count." >&2
+    return 1
+  fi
+
+  printf '%s\n' "${resolved_ids[@]}"
 }
 
 extract_hot_short_codes() {
@@ -583,9 +644,11 @@ run_redis_fault_injector() {
     fi
     if [ "${is_paused}" = "true" ]; then
       docker unpause "${redis_cid}" >/dev/null 2>&1 || true
-      printf "UNPAUSE_UTC=%s\nUNPAUSE_STATUS=trap_recovered\n" "$(date -u "+%Y-%m-%d %H:%M:%S UTC")" >> "${log_file}"
+      _trap_paused="$(inspect_container_paused "${redis_cid}")"
+      printf "UNPAUSE_UTC=%s\nUNPAUSE_EPOCH=%s\nUNPAUSE_STATUS=trap_recovered (paused=%s)\n" \
+        "$(date -u "+%Y-%m-%d %H:%M:%S UTC")" "$(date -u "+%s")" "${_trap_paused:-unknown}" >> "${log_file}"
     fi
-    exit 0
+    exit 1
   ' TERM INT
 
   : > "${log_file}"
@@ -593,20 +656,31 @@ run_redis_fault_injector() {
   if [ "${delay_sec}" -gt 0 ]; then
     sleep "${delay_sec}" &
     sleep_pid=$!
-    wait "${sleep_pid}" 2>/dev/null || exit 0
+    wait "${sleep_pid}" 2>/dev/null || exit 1
     sleep_pid=""
   fi
 
-  local pause_utc
+  local pause_utc pause_epoch paused_state
   pause_utc="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+  pause_epoch="$(date -u '+%s')"
   if docker pause "${redis_cid}" >/dev/null 2>&1; then
-    is_paused="true"
-    printf 'PAUSE_UTC=%s\nPAUSE_STATUS=ok\n' "${pause_utc}" >> "${log_file}"
-    echo "[redis-outage] Fault injected at ${pause_utc}: docker pause ${redis_cid} (holding for ${fault_sec}s)..."
+    paused_state="$(inspect_container_paused "${redis_cid}")"
+    if [ "${paused_state}" = "true" ]; then
+      is_paused="true"
+      printf 'PAUSE_UTC=%s\nPAUSE_EPOCH=%s\nPAUSE_STATUS=ok (paused=true)\n' "${pause_utc}" "${pause_epoch}" >> "${log_file}"
+      echo "[redis-outage] Fault injected at ${pause_utc}: docker pause ${redis_cid} verified (State.Paused=true; holding for ${fault_sec}s)..."
+    else
+      printf 'PAUSE_UTC=%s\nPAUSE_EPOCH=%s\nPAUSE_STATUS=failed (state_paused=%s)\n' "${pause_utc}" "${pause_epoch}" "${paused_state:-unknown}" >> "${log_file}"
+      echo "[redis-outage] Error: docker pause ${redis_cid} exited 0 but State.Paused='${paused_state:-unknown}' (expected true) at ${pause_utc}." >&2
+      if [ -z "${paused_state}" ]; then
+        docker unpause "${redis_cid}" >/dev/null 2>&1 || true
+      fi
+      exit 1
+    fi
   else
-    printf 'PAUSE_UTC=%s\nPAUSE_STATUS=failed\n' "${pause_utc}" >> "${log_file}"
-    echo "[redis-outage] Warning: docker pause ${redis_cid} failed at ${pause_utc}." >&2
-    exit 0
+    printf 'PAUSE_UTC=%s\nPAUSE_EPOCH=%s\nPAUSE_STATUS=failed (pause_cmd_error)\n' "${pause_utc}" "${pause_epoch}" >> "${log_file}"
+    echo "[redis-outage] Error: docker pause ${redis_cid} failed at ${pause_utc}." >&2
+    exit 1
   fi
 
   if [ "${fault_sec}" -gt 0 ]; then
@@ -619,21 +693,33 @@ run_redis_fault_injector() {
       if [ "${is_paused}" = "true" ]; then
         docker unpause "${redis_cid}" >/dev/null 2>&1 || true
         is_paused="false"
-        printf 'UNPAUSE_UTC=%s\nUNPAUSE_STATUS=interrupted_recovered\n' "$(date -u '+%Y-%m-%d %H:%M:%S UTC')" >> "${log_file}"
+        paused_state="$(inspect_container_paused "${redis_cid}")"
+        printf 'UNPAUSE_UTC=%s\nUNPAUSE_EPOCH=%s\nUNPAUSE_STATUS=interrupted_recovered (paused=%s)\n' \
+          "$(date -u '+%Y-%m-%d %H:%M:%S UTC')" "$(date -u '+%s')" "${paused_state:-unknown}" >> "${log_file}"
       fi
-      exit 0
+      exit 1
     fi
   fi
 
-  local unpause_utc
+  local unpause_utc unpause_epoch
   unpause_utc="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+  unpause_epoch="$(date -u '+%s')"
   if docker unpause "${redis_cid}" >/dev/null 2>&1; then
-    is_paused="false"
-    printf 'UNPAUSE_UTC=%s\nUNPAUSE_STATUS=ok\n' "${unpause_utc}" >> "${log_file}"
-    echo "[redis-outage] Fault cleared at ${unpause_utc}: docker unpause ${redis_cid}."
+    paused_state="$(inspect_container_paused "${redis_cid}")"
+    if [ "${paused_state}" = "false" ]; then
+      is_paused="false"
+      printf 'UNPAUSE_UTC=%s\nUNPAUSE_EPOCH=%s\nUNPAUSE_STATUS=ok (paused=false)\n' "${unpause_utc}" "${unpause_epoch}" >> "${log_file}"
+      echo "[redis-outage] Fault cleared at ${unpause_utc}: docker unpause ${redis_cid} verified (State.Paused=false)."
+      exit 0
+    else
+      printf 'UNPAUSE_UTC=%s\nUNPAUSE_EPOCH=%s\nUNPAUSE_STATUS=failed (state_paused=%s)\n' "${unpause_utc}" "${unpause_epoch}" "${paused_state:-unknown}" >> "${log_file}"
+      echo "[redis-outage] Error: docker unpause ${redis_cid} exited 0 but State.Paused='${paused_state:-unknown}' (expected false) at ${unpause_utc}." >&2
+      exit 1
+    fi
   else
-    printf 'UNPAUSE_UTC=%s\nUNPAUSE_STATUS=failed\n' "${unpause_utc}" >> "${log_file}"
-    echo "[redis-outage] Warning: docker unpause ${redis_cid} returned non-zero at ${unpause_utc}." >&2
+    printf 'UNPAUSE_UTC=%s\nUNPAUSE_EPOCH=%s\nUNPAUSE_STATUS=failed (unpause_cmd_error)\n' "${unpause_utc}" "${unpause_epoch}" >> "${log_file}"
+    echo "[redis-outage] Error: docker unpause ${redis_cid} returned non-zero at ${unpause_utc}." >&2
+    exit 1
   fi
 }
 
@@ -645,7 +731,7 @@ parse_metric_json_value() {
   fi
   if command -v jq >/dev/null 2>&1; then
     printf '%s' "${payload}" | jq -r \
-      '(.measurements // [] | map(select(.statistic == "COUNT") | .value)[0] // .measurements[0].value // empty)' \
+      '(.measurements // [] | map(select(.statistic == "COUNT" and .value != null) | .value)[0] // .[0].value // empty)' \
       2>/dev/null | tr -d '\r' || true
     return 0
   fi
@@ -789,13 +875,17 @@ run_breakdown_invalidator() {
   local wave_file="$3"
   shift 3
   local targets=("$@")
-  local waves=0
+  local target_count="${#targets[@]}"
+  local full_waves=0
+  local partial_waves=0
+  local failed_waves=0
   local sleep_pid=""
 
   set +e
   trap 'if [ -n "${sleep_pid}" ]; then kill "${sleep_pid}" 2>/dev/null || true; fi; exit 0' TERM INT
 
-  printf '0\n' > "${wave_file}"
+  printf 'FULL_WAVES=0\nPARTIAL_WAVES=0\nFAILED_WAVES=0\nTARGET_COUNT=%s\nMODE=%s\n' \
+    "${target_count}" "${mode}" > "${wave_file}"
 
   while true; do
     sleep "${interval}" &
@@ -816,21 +906,29 @@ run_breakdown_invalidator() {
           wave_ok=$(( wave_ok + 1 ))
         fi
       done
-      if [ "${wave_ok}" -gt 0 ]; then
-        waves=$(( waves + 1 ))
-        printf '%s\n' "${waves}" > "${wave_file}"
+      if [ "${target_count}" -gt 0 ] && [ "${wave_ok}" -eq "${target_count}" ]; then
+        full_waves=$(( full_waves + 1 ))
+      elif [ "${wave_ok}" -gt 0 ]; then
+        partial_waves=$(( partial_waves + 1 ))
+      else
+        failed_waves=$(( failed_waves + 1 ))
       fi
+      printf 'FULL_WAVES=%s\nPARTIAL_WAVES=%s\nFAILED_WAVES=%s\nTARGET_COUNT=%s\nMODE=%s\n' \
+        "${full_waves}" "${partial_waves}" "${failed_waves}" "${target_count}" "${mode}" > "${wave_file}"
     else
-      if [ -f "${COMPOSE_FILE}" ] && command -v docker >/dev/null 2>&1 && [ "${#targets[@]}" -gt 0 ]; then
+      if [ -f "${COMPOSE_FILE}" ] && command -v docker >/dev/null 2>&1 && [ "${target_count}" -gt 0 ]; then
         local redis_keys=()
         local code
         for code in "${targets[@]}"; do
           redis_keys+=("cl:route:${code}")
         done
         if docker compose -f "${COMPOSE_FILE}" exec -T redis redis-cli DEL "${redis_keys[@]}" >/dev/null 2>&1; then
-          waves=$(( waves + 1 ))
-          printf '%s\n' "${waves}" > "${wave_file}"
+          full_waves=$(( full_waves + 1 ))
+        else
+          failed_waves=$(( failed_waves + 1 ))
         fi
+        printf 'FULL_WAVES=%s\nPARTIAL_WAVES=%s\nFAILED_WAVES=%s\nTARGET_COUNT=%s\nMODE=%s\n' \
+          "${full_waves}" "${partial_waves}" "${failed_waves}" "${target_count}" "${mode}" > "${wave_file}"
       fi
     fi
   done
@@ -1098,6 +1196,31 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
     fi
   fi
 
+  BREAKDOWN_MODE=""
+  BREAKDOWN_TARGETS=()
+  if [ "${SCENARIO}" = "breakdown" ]; then
+    if [ -n "${META_FILE}" ]; then
+      if [ ! -f "${META_FILE}" ]; then
+        echo "Error: [breakdown] --meta-file not found: ${META_FILE}" >&2
+        exit 1
+      fi
+      if ! command -v curl >/dev/null 2>&1; then
+        echo "Error: [breakdown] --meta-file was provided for PATCH invalidation, but curl is not installed." >&2
+        exit 1
+      fi
+      RESOLVED_HOT_IDS="$(resolve_breakdown_hot_link_ids "${SCENARIO_HOT_COUNT}")"
+      while IFS= read -r lid; do
+        [ -n "${lid}" ] && BREAKDOWN_TARGETS+=("${lid}")
+      done <<< "${RESOLVED_HOT_IDS}"
+      BREAKDOWN_MODE="patch"
+    else
+      while IFS= read -r scode; do
+        [ -n "${scode}" ] && BREAKDOWN_TARGETS+=("${scode}")
+      done <<< "$(extract_hot_short_codes "${SCENARIO_HOT_COUNT}")"
+      BREAKDOWN_MODE="redis"
+    fi
+  fi
+
   if [ "${WARMUP}" -gt 0 ]; then
     if [ "${SCENARIO}" = "redis-outage" ]; then
       echo "[${SCENARIO}] Targeted hot-set warmup (top ${SCENARIO_HOT_COUNT} hot codes only, Redis healthy)..."
@@ -1125,27 +1248,17 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   INVALIDATION_WAVES="-"
   if [ "${SCENARIO}" = "breakdown" ]; then
     BREAKDOWN_WAVE_FILE="${OUTPUT_DIR}/.${SCENARIO}_waves.tmp"
-    HOT_LINK_IDS=()
-    while IFS= read -r lid; do
-      [ -n "${lid}" ] && HOT_LINK_IDS+=("${lid}")
-    done <<< "$(extract_hot_link_ids "${SCENARIO_HOT_COUNT}")"
-
-    if [ "${#HOT_LINK_IDS[@]}" -gt 0 ] && command -v curl >/dev/null 2>&1; then
-      echo "[${SCENARIO}] Starting background invalidator (mode=PATCH /api/tracking-links/{id}/status, interval=${BREAKDOWN_INTERVAL}s, targets=${HOT_LINK_IDS[*]})..."
-      run_breakdown_invalidator "patch" "${BREAKDOWN_INTERVAL}" "${BREAKDOWN_WAVE_FILE}" "${HOT_LINK_IDS[@]}" &
-      INVALIDATOR_PID=$!
+    if [ "${BREAKDOWN_MODE}" = "patch" ]; then
+      echo "[${SCENARIO}] Starting background invalidator (mode=PATCH /api/tracking-links/{id}/status, interval=${BREAKDOWN_INTERVAL}s, targets=${#BREAKDOWN_TARGETS[@]} links: ${BREAKDOWN_TARGETS[*]})..."
     else
-      HOT_SHORT_CODES=()
-      while IFS= read -r scode; do
-        [ -n "${scode}" ] && HOT_SHORT_CODES+=("${scode}")
-      done <<< "$(extract_hot_short_codes "${SCENARIO_HOT_COUNT}")"
-      echo "[${SCENARIO}] Starting background invalidator (mode=redis-cli DEL fallback, interval=${BREAKDOWN_INTERVAL}s, targets=${HOT_SHORT_CODES[*]})..."
-      run_breakdown_invalidator "redis" "${BREAKDOWN_INTERVAL}" "${BREAKDOWN_WAVE_FILE}" "${HOT_SHORT_CODES[@]}" &
-      INVALIDATOR_PID=$!
+      echo "[${SCENARIO}] Starting background invalidator (mode=redis-cli DEL fallback, interval=${BREAKDOWN_INTERVAL}s, targets=${#BREAKDOWN_TARGETS[@]} keys: ${BREAKDOWN_TARGETS[*]})..."
     fi
+    run_breakdown_invalidator "${BREAKDOWN_MODE}" "${BREAKDOWN_INTERVAL}" "${BREAKDOWN_WAVE_FILE}" "${BREAKDOWN_TARGETS[@]}" &
+    INVALIDATOR_PID=$!
   fi
 
   MEASURE_START_UTC="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+  MEASURE_START_EPOCH="$(date -u '+%s')"
   if [ "${SCENARIO}" = "redis-outage" ]; then
     FAULT_LOG_FILE="${OUTPUT_DIR}/.${SCENARIO}_fault.tmp"
     REDIS_OUTAGE_TARGET_CONTAINER="${REDIS_CID_FOR_OUTAGE}"
@@ -1164,37 +1277,78 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   wait "${WRK_PID}" || WRK_EXIT=$?
   WRK_PID=""
   MEASURE_END_UTC="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+  MEASURE_END_EPOCH="$(date -u '+%s')"
 
   stop_breakdown_invalidator
 
   if [ "${SCENARIO}" = "redis-outage" ]; then
+    FAULT_INJECTOR_EXIT=0
     if [ "${WRK_EXIT}" -eq 0 ] && [ -n "${FAULT_INJECTOR_PID}" ]; then
-      wait "${FAULT_INJECTOR_PID}" 2>/dev/null || true
-      FAULT_INJECTOR_PID=""
+      if kill -0 "${FAULT_INJECTOR_PID}" 2>/dev/null; then
+        stop_fault_injector
+        FAULT_INJECTOR_EXIT=1
+      else
+        wait "${FAULT_INJECTOR_PID}" 2>/dev/null || FAULT_INJECTOR_EXIT=$?
+        FAULT_INJECTOR_PID=""
+      fi
     else
       stop_fault_injector
+      FAULT_INJECTOR_EXIT=1
     fi
     ensure_redis_unpaused "${REDIS_OUTAGE_TARGET_CONTAINER}"
     REDIS_OUTAGE_TARGET_CONTAINER=""
 
     PAUSE_UTC="$(parse_kv_file "${FAULT_LOG_FILE}" "PAUSE_UTC")"
+    PAUSE_EPOCH="$(parse_kv_file "${FAULT_LOG_FILE}" "PAUSE_EPOCH")"
     PAUSE_STATUS="$(parse_kv_file "${FAULT_LOG_FILE}" "PAUSE_STATUS")"
     UNPAUSE_UTC="$(parse_kv_file "${FAULT_LOG_FILE}" "UNPAUSE_UTC")"
+    UNPAUSE_EPOCH="$(parse_kv_file "${FAULT_LOG_FILE}" "UNPAUSE_EPOCH")"
     UNPAUSE_STATUS="$(parse_kv_file "${FAULT_LOG_FILE}" "UNPAUSE_STATUS")"
     rm -f "${FAULT_LOG_FILE}"
     FAULT_LOG_FILE=""
 
+    DRILL_FAIL_REASONS=()
+    if [ "${PAUSE_STATUS}" != "ok (paused=true)" ]; then
+      DRILL_FAIL_REASONS+=("pause=${PAUSE_STATUS:-not_executed}")
+    fi
+    if [ "${UNPAUSE_STATUS}" != "ok (paused=false)" ]; then
+      DRILL_FAIL_REASONS+=("unpause=${UNPAUSE_STATUS:-not_executed}")
+    fi
+    if ! is_uint "${PAUSE_EPOCH}" || [ "${PAUSE_EPOCH}" -lt "${MEASURE_START_EPOCH}" ] || [ "${PAUSE_EPOCH}" -gt "${MEASURE_END_EPOCH}" ]; then
+      DRILL_FAIL_REASONS+=("pause_outside_measurement_window")
+    fi
+    if ! is_uint "${UNPAUSE_EPOCH}" || [ "${UNPAUSE_EPOCH}" -lt "${MEASURE_START_EPOCH}" ] || [ "${UNPAUSE_EPOCH}" -gt "${MEASURE_END_EPOCH}" ]; then
+      DRILL_FAIL_REASONS+=("unpause_outside_measurement_window")
+    fi
+    if is_uint "${PAUSE_EPOCH}" && is_uint "${UNPAUSE_EPOCH}" && [ "${UNPAUSE_EPOCH}" -lt "${PAUSE_EPOCH}" ]; then
+      DRILL_FAIL_REASONS+=("unpause_preceded_pause")
+    fi
+    if [ "${FAULT_INJECTOR_EXIT}" -ne 0 ] && [ "${#DRILL_FAIL_REASONS[@]}" -eq 0 ]; then
+      DRILL_FAIL_REASONS+=("injector_exit=${FAULT_INJECTOR_EXIT}")
+    fi
+
+    if [ "${#DRILL_FAIL_REASONS[@]}" -eq 0 ]; then
+      DRILL_VALIDATION="PASSED"
+    else
+      DRILL_REASON_TEXT="$(IFS='; '; printf '%s' "${DRILL_FAIL_REASONS[*]}")"
+      DRILL_VALIDATION="FAILED (${DRILL_REASON_TEXT})"
+      FAILED_DRILLS+=("redis-outage fault drill validation failed: ${DRILL_REASON_TEXT}")
+      BENCH_EXIT_CODE=1
+      echo "[${SCENARIO}] Error: fault drill validation failed (${DRILL_REASON_TEXT}). Diagnostic summary and artifacts will still be written before exiting non-zero." >&2
+    fi
+
     {
-      printf '| `%s` (`%s`) | %ss (req: %ss) | %ss (req: %ss) | %ss | %s | %s (%s) | %s (%s) | %s |\n' \
+      printf '| `%s` (`%s`) | %ss (req: %ss) | %ss (req: %ss) | %ss | %s | %s (%s) | %s (%s) | %s | %s |\n' \
         "${REDIS_CNAME_FOR_OUTAGE}" \
         "${REDIS_CID_FOR_OUTAGE:0:12}" \
         "${EFF_FAULT_DELAY}" "${FAULT_DELAY}" \
         "${EFF_FAULT_DURATION}" "${FAULT_DURATION}" \
         "${EFF_FAULT_RECOVERY}" \
         "${MEASURE_START_UTC}" \
-        "${PAUSE_UTC:-N/A}" "${PAUSE_STATUS:-N/A}" \
-        "${UNPAUSE_UTC:-N/A}" "${UNPAUSE_STATUS:-N/A}" \
-        "${MEASURE_END_UTC}"
+        "${PAUSE_UTC:-N/A}" "${PAUSE_STATUS:-not_executed}" \
+        "${UNPAUSE_UTC:-N/A}" "${UNPAUSE_STATUS:-not_executed}" \
+        "${MEASURE_END_UTC}" \
+        "${DRILL_VALIDATION}"
     } >> "${FAULT_TIMELINE_SECTION_FILE}"
   fi
 
@@ -1202,13 +1356,31 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   STATS_PID=""
 
   if [ "${SCENARIO}" = "breakdown" ]; then
+    FULL_WAVES="0"
+    PARTIAL_WAVES="0"
+    FAILED_WAVES="0"
+    WAVE_TARGETS="${#BREAKDOWN_TARGETS[@]}"
+    WAVE_MODE="${BREAKDOWN_MODE}"
     if [ -n "${BREAKDOWN_WAVE_FILE}" ] && [ -f "${BREAKDOWN_WAVE_FILE}" ]; then
-      INVALIDATION_WAVES="$(tr -d '[:space:]' < "${BREAKDOWN_WAVE_FILE}")"
+      FULL_WAVES="$(parse_kv_file "${BREAKDOWN_WAVE_FILE}" "FULL_WAVES")"
+      PARTIAL_WAVES="$(parse_kv_file "${BREAKDOWN_WAVE_FILE}" "PARTIAL_WAVES")"
+      FAILED_WAVES="$(parse_kv_file "${BREAKDOWN_WAVE_FILE}" "FAILED_WAVES")"
+      WAVE_TARGETS="$(parse_kv_file "${BREAKDOWN_WAVE_FILE}" "TARGET_COUNT")"
+      WAVE_MODE="$(parse_kv_file "${BREAKDOWN_WAVE_FILE}" "MODE")"
       rm -f "${BREAKDOWN_WAVE_FILE}"
       BREAKDOWN_WAVE_FILE=""
     fi
-    INVALIDATION_WAVES="${INVALIDATION_WAVES:-0}"
-    echo "[${SCENARIO}] Completed invalidation waves: ${INVALIDATION_WAVES}"
+    FULL_WAVES="${FULL_WAVES:-0}"
+    PARTIAL_WAVES="${PARTIAL_WAVES:-0}"
+    FAILED_WAVES="${FAILED_WAVES:-0}"
+    WAVE_TARGETS="${WAVE_TARGETS:-${#BREAKDOWN_TARGETS[@]}}"
+    WAVE_MODE="${WAVE_MODE:-${BREAKDOWN_MODE}}"
+    if [ "${FAILED_WAVES}" -gt 0 ]; then
+      INVALIDATION_WAVES="${FULL_WAVES} full / ${PARTIAL_WAVES} partial / ${FAILED_WAVES} failed"
+    else
+      INVALIDATION_WAVES="${FULL_WAVES} full / ${PARTIAL_WAVES} partial"
+    fi
+    echo "[${SCENARIO}] Completed invalidation waves: full=${FULL_WAVES}, partial=${PARTIAL_WAVES}, failed=${FAILED_WAVES} (mode=${WAVE_MODE}, targets=${WAVE_TARGETS})"
   fi
 
   if [ "${WRK_EXIT}" -ne 0 ]; then
@@ -1330,6 +1502,12 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   CNT_503="$(parse_status_count "${WRK_LOG}" "STATUS_503")"
   CNT_5XX="$(parse_status_count "${WRK_LOG}" "STATUS_5XX")"
   CNT_OTHER="$(parse_status_count "${WRK_LOG}" "STATUS_OTHER")"
+  CNT_VALID_302="$(parse_status_count "${WRK_LOG}" "VALID_302")"
+  CNT_VALID_404="$(parse_status_count "${WRK_LOG}" "VALID_404")"
+  CNT_VALID_503="$(parse_status_count "${WRK_LOG}" "VALID_503")"
+  CNT_MISSING_404="$(parse_status_count "${WRK_LOG}" "MISSING_404")"
+  CNT_MISSING_302="$(parse_status_count "${WRK_LOG}" "MISSING_302")"
+  CNT_MISSING_503="$(parse_status_count "${WRK_LOG}" "MISSING_503")"
   LUA_SOCK_ERR="$(parse_status_count "${WRK_LOG}" "SOCKET_ERRORS")"
 
   CNT_302="${CNT_302:-0}"
@@ -1338,6 +1516,12 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   CNT_503="${CNT_503:-0}"
   CNT_5XX="${CNT_5XX:-0}"
   CNT_OTHER="${CNT_OTHER:-0}"
+  CNT_VALID_302="${CNT_VALID_302:-0}"
+  CNT_VALID_404="${CNT_VALID_404:-0}"
+  CNT_VALID_503="${CNT_VALID_503:-0}"
+  CNT_MISSING_404="${CNT_MISSING_404:-0}"
+  CNT_MISSING_302="${CNT_MISSING_302:-0}"
+  CNT_MISSING_503="${CNT_MISSING_503:-0}"
 
   SOCKET_ERR_SUM="$(awk '/Socket errors:/ {
     s = 0;
@@ -1356,14 +1540,17 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   fi
 
   if [ "${SCENARIO}" = "redis-outage" ]; then
-    UNEXPECTED_ERR=$(( CNT_410 + CNT_5XX + CNT_OTHER + SOCKET_ERR_SUM ))
+    UNEXPECTED_ERR=$(( CNT_VALID_404 + CNT_MISSING_302 + CNT_410 + CNT_5XX + CNT_OTHER + SOCKET_ERR_SUM ))
+    UNEXPECTED_ERR_DETAIL="v404:${CNT_VALID_404}, m302:${CNT_MISSING_302}, 410:${CNT_410}, 5xx:${CNT_5XX}, other:${CNT_OTHER}, sock:${SOCKET_ERR_SUM}"
   elif [ "${SCENARIO}" = "penetration" ]; then
-    UNEXPECTED_ERR=$(( CNT_410 + CNT_503 + CNT_5XX + CNT_OTHER + SOCKET_ERR_SUM ))
+    UNEXPECTED_ERR=$(( CNT_VALID_404 + CNT_MISSING_302 + CNT_410 + CNT_503 + CNT_5XX + CNT_OTHER + SOCKET_ERR_SUM ))
+    UNEXPECTED_ERR_DETAIL="v404:${CNT_VALID_404}, m302:${CNT_MISSING_302}, 410:${CNT_410}, 503:${CNT_503}, 5xx:${CNT_5XX}, other:${CNT_OTHER}, sock:${SOCKET_ERR_SUM}"
   else
     UNEXPECTED_ERR=$(( CNT_404 + CNT_410 + CNT_503 + CNT_5XX + CNT_OTHER + SOCKET_ERR_SUM ))
+    UNEXPECTED_ERR_DETAIL="404:${CNT_404}, 410:${CNT_410}, 503:${CNT_503}, 5xx:${CNT_5XX}, other:${CNT_OTHER}, sock:${SOCKET_ERR_SUM}"
   fi
 
-  printf '| `%s` | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s (410:%s, 5xx:%s, other:%s, sock:%s) | %s | %s | %s | %s |\n' \
+  printf '| `%s` | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s (%s) | %s | %s | %s | %s |\n' \
     "${SCENARIO}" \
     "${QPS:-N/A}" \
     "${AVG_LAT:-N/A}" \
@@ -1375,10 +1562,7 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
     "${CNT_404}" \
     "${CNT_503}" \
     "${UNEXPECTED_ERR}" \
-    "${CNT_410}" \
-    "${CNT_5XX}" \
-    "${CNT_OTHER}" \
-    "${SOCKET_ERR_SUM}" \
+    "${UNEXPECTED_ERR_DETAIL}" \
     "${MYSQL_QPS}" \
     "${MYSQL_SELECT_PS}" \
     "${MYSQL_INSERT_PS}" \
@@ -1433,8 +1617,8 @@ done
 
   if [ -s "${FAULT_TIMELINE_SECTION_FILE}" ]; then
     printf '\n## Fault Injection Timeline (`redis-outage`)\n\n'
-    printf '| Redis Container | Fault Delay | Fault Duration | Recovery Window | Measurement Start | Redis Paused | Redis Unpaused | Measurement End |\n'
-    printf '| --- | ---: | ---: | ---: | --- | --- | --- | --- |\n'
+    printf '| Redis Container | Fault Delay | Fault Duration | Recovery Window | Measurement Start | Redis Paused | Redis Unpaused | Measurement End | Drill Validation |\n'
+    printf '| --- | ---: | ---: | ---: | --- | --- | --- | --- | --- |\n'
     cat "${FAULT_TIMELINE_SECTION_FILE}"
   fi
 
@@ -1443,9 +1627,9 @@ done
 
   printf '## Notes\n\n'
   printf -- '- For `uniform`, `hotkey`, and `breakdown`, expected HTTP status is `302`; `Unexpected Errors = 404 + 410 + 503 + 5xx(non-503) + other + socket_errors`.\n'
-  printf -- '- For `penetration`, expected HTTP statuses are `302` (90%% valid codes) and `404` (10%% synthetic missing codes); `Unexpected Errors = 410 + 503 + 5xx(non-503) + other + socket_errors`.\n'
-  printf -- '- For `redis-outage`, warmup hits only the top `HOT_COUNT` codes (default `50`) so cold tail codes remain uncached in L1; `302` (warmed hot set & valid cold links), `404` (synthetic missing codes), and `503` (controlled DB backsource load shedding) are tracked separately from `Unexpected Errors = 410 + 5xx(non-503) + other + socket_errors`.\n'
-  printf -- '- During `breakdown`, warmup runs cleanly without invalidation; during measurement only, top `HOT_COUNT` hotspot links are invalidated every `--breakdown-interval` seconds via `PATCH /api/tracking-links/{id}/status` (`{"status":"ACTIVE"}`, evicting both L2 Redis and L1 Caffeine via `AFTER_COMMIT`) when `--meta-file` provides `hotLinks`, or via `redis-cli DEL cl:route:{code}` fallback.\n'
+  printf -- '- For `penetration`, expected HTTP statuses are `VALID_302` (90%% valid codes) and `MISSING_404` (10%% synthetic missing codes); `Unexpected Errors = VALID_404 + MISSING_302 + 410 + 503 + 5xx(non-503) + other + socket_errors`.\n'
+  printf -- '- For `redis-outage`, warmup hits only the top `HOT_COUNT` codes (default `50`) so cold tail codes remain uncached in L1; `VALID_302` (warmed hot set & valid cold links), `MISSING_404` (synthetic missing codes), and `VALID_503`/`MISSING_503` (controlled DB backsource load shedding) are tracked separately from `Unexpected Errors = VALID_404 + MISSING_302 + 410 + 5xx(non-503) + other + socket_errors`.\n'
+  printf -- '- During `breakdown`, warmup runs cleanly without invalidation; during measurement only, top `HOT_COUNT` hotspot links are invalidated every `--breakdown-interval` seconds via `PATCH /api/tracking-links/{id}/status` (`{"status":"ACTIVE"}`, evicting both L2 Redis and L1 Caffeine via `AFTER_COMMIT`) when `--meta-file` provides full `hotLinks` coverage for all `HOT_COUNT` codes, or via `redis-cli DEL cl:route:{code}` fallback when `--meta-file` is omitted. Invalidation waves are recorded as `full / partial` (plus `failed` when non-zero).\n'
   printf -- '- `L1 Hit Rate` counts `(fresh + stale) / (fresh + stale + miss)` on `v0.3.0+` images (falling back cleanly to `fresh / (fresh + miss)` when `result:stale_hit` is unavailable on older `v0.2.0` images).\n'
   printf -- '- `MySQL QPS`, `MySQL SELECT/s`, and `MySQL INSERT/s` are computed from `SHOW GLOBAL STATUS` deltas (`Questions`, `Com_select`, `Com_insert`) divided by `--duration`.\n'
   printf -- '- `Redis OPS` is computed from `INFO stats` (`total_commands_processed`) delta divided by `--duration`.\n'
@@ -1461,3 +1645,10 @@ FAULT_TIMELINE_SECTION_FILE=""
 echo ""
 echo "=== Benchmark Summary (${SUMMARY_FILE}) ==="
 cat "${SUMMARY_FILE}"
+
+if [ "${BENCH_EXIT_CODE}" -ne 0 ]; then
+  for fail_msg in "${FAILED_DRILLS[@]}"; do
+    echo "Error: ${fail_msg}" >&2
+  done
+  exit "${BENCH_EXIT_CODE}"
+fi

@@ -15,7 +15,7 @@
 | 文档与监控端点 | `SPRINGDOC_ENABLED=false`、`SCALAR_ENABLED=false`、`MANAGEMENT_ENDPOINTS_INCLUDE=health,metrics` | 关闭文档端点，仅按需暴露健康与 Micrometer 指标（`v0.1.0` 忽略未知变量并优雅降级为 `N/A`） |
 | 数据库 | `mysql:8.4`（`SPRING_FLYWAY_ENABLED=true`） | 每次压测全新初始化并自动执行 Flyway 迁移 |
 | Redis | `redis:7.4-alpine`，限制 `cpus: "0.5"`、`mem_limit: 256m` | 固定单机热点瓶颈，便于对比多级缓存与热点保护收益 |
-| 数据集规模 | 1 个 `ACTIVE` 活动 + 1,000 条 `ACTIVE` 渠道短链（轮换 `douyin` / `wechat` / `weibo` / `xiaohongshu`） | 由 `scripts/bench/seed.py` 自动造数，并在 `seed_meta.json` 的 `hotLinks` 记录前 10 条热点短链 ID 与短码 |
+| 数据集规模 | 1 个 `ACTIVE` 活动 + 1,000 条 `ACTIVE` 渠道短链（轮换 `douyin` / `wechat` / `weibo` / `xiaohongshu`） | 由 `scripts/bench/seed.py` 自动造数，并在 `seed_meta.json` 的 `hotLinks` 默认记录前 100 条热点短链 ID 与短码（可通过 `--hot-meta-count` 调整，上限为 `--count`） |
 | 热点定义 | 前 `HOT_COUNT=2` 条短码作为爆款热点 | 固定热点集中度 |
 | 压测客户端 | `wrk`，默认 `-t4 -c100`，预热 `10s`，正式采样 `30s` | 带 `--latency` 采集 P50 / P75 / P90 / P99 |
 | 存储与缓存指标 | MySQL `Questions` / `Com_select` / `Com_insert` 增量 ÷ 时长；Redis `total_commands_processed` 增量 ÷ 时长；Actuator Micrometer 缓存与并发合并计数器增量 | 区分 MySQL 读/写负载并量化 L1/L2 命中率、Singleflight 合并与分布式锁效果 |
@@ -36,8 +36,8 @@
    - 100% 请求集中打向前 `HOT_COUNT`（默认 2）个热点短码，预期状态码全部为 `302`。
    - **预热阶段**：不触发失效，确保热点短码先在 L1/L2 中充分预热。
    - **正式采样阶段**：后台失效协程每隔 `--breakdown-interval` 秒（默认 `2s`，先休眠再触发波次）周期性击穿热点缓存：
-     - **主模式**（提供 `--meta-file bench-results/seed_meta.json` 且含 `hotLinks` 时）：对前 `HOT_COUNT` 条热点短链发送 `PATCH /api/tracking-links/{id}/status`（请求体 `{"status":"ACTIVE"}`），利用写事务 `AFTER_COMMIT` 监听器同时精确清除 L2 Redis 与本机 L1 Caffeine，且保持短链 `ACTIVE` 状态不引入 `410` 错误；
-     - **兜底模式**（未传 `--meta-file` 或缺少 `hotLinks` 时）：通过 `redis-cli DEL cl:route:{code...}` 直接删除 L2 Redis 热点键。
+     - **主模式**（提供 `--meta-file bench-results/seed_meta.json` 时）：严格校验 `hotLinks` 必须完整覆盖 `codes.txt` 前 `HOT_COUNT` 条短码（不完整或不匹配时立即快速失败，避免静默部分失效），随后对前 `HOT_COUNT` 条热点短链发送 `PATCH /api/tracking-links/{id}/status`（请求体 `{"status":"ACTIVE"}`），利用写事务 `AFTER_COMMIT` 监听器同时精确清除 L2 Redis 与本机 L1 Caffeine，且保持短链 `ACTIVE` 状态不引入 `410` 错误；
+     - **兜底模式**（未传 `--meta-file` 时）：通过 `redis-cli DEL cl:route:{code...}` 直接删除 L2 Redis 热点键。
 
 5. **`redis-outage`（Experiment 4：Redis 故障演练 / 熔断与陈旧兜底，[`scripts/bench/redis_outage.lua`](../../scripts/bench/redis_outage.lua)）**
    - **混合冷热流量拆分**：默认将前 `HOT_COUNT=50` 条合法短码划为预热热集（占 `HOT_RATIO=80%` 流量），其余长尾合法短码占 `15%` 流量，合成不存在随机短码（`zzMiss` + 6 位 Base62）占 `MISS_RATIO=5%` 流量。
@@ -67,7 +67,7 @@
 | `l2-only` | `CACHE_L1_ENABLED=false`、`CACHE_L2_ENABLED=true`、`SINGLEFLIGHT_ENABLED=false`、`CACHE_LOCK_ENABLED=false` | 纯 L2 Redis 缓存（无 L1、无并发保护），衡量单层 Redis 缓存收益与击穿风险 |
 | `l2-protected` | `CACHE_L1_ENABLED=false`、`CACHE_L2_ENABLED=true`、`SINGLEFLIGHT_ENABLED=true`、`CACHE_LOCK_ENABLED=true` | L2 Redis + Singleflight + 分布式锁（关闭 L1），隔离量化防击穿保护效果 |
 | `l1-l2-unprotected` | `CACHE_L1_ENABLED=true`、`CACHE_L2_ENABLED=true`、`SINGLEFLIGHT_ENABLED=false`、`CACHE_LOCK_ENABLED=false` | L1 + L2 多级缓存但关闭 Singleflight 与分布式锁，对比击穿波次下的并发回源放大 |
-| `mysql-only` | `CACHE_L1_ENABLED=false`、`CACHE_L2_ENABLED=false`、`SINGLEFLIGHT_ENABLED=false`、`CACHE_LOCK_ENABLED=false` | 关闭全部缓存与并发锁开关，复现纯 MySQL 回源基线 |
+| `mysql-only` | `CACHE_L1_ENABLED=false`、`CACHE_L2_ENABLED=false`、`SINGLEFLIGHT_ENABLED=false`、`CACHE_LOCK_ENABLED=false`、`CACHE_BLOOM_ENABLED=false`（Bloom=OFF）、`CACHE_DB_BACKSOURCE_LIMITER_ENABLED=false`（DB Limiter=OFF） | 关闭全部缓存、布隆过滤器、并发锁与 DB 回源限流开关，复现纯 MySQL 回源基线 |
 | `bloom-off` | 默认全开，仅覆盖 `CACHE_BLOOM_ENABLED=false` | `v0.3.0` A/B 对照：在 `penetration` 场景下隔离量化 Redis BitMap 布隆过滤器防穿透收益 |
 | `logical-expire-off` | 默认全开，仅覆盖 `CACHE_L1_LOGICAL_EXPIRE_ENABLED=false` | `v0.3.0` A/B 对照：在 `uniform -c 300` 场景下隔离量化 L1 逻辑过期与异步刷新对 P99 尾延迟毛刺的平滑效果 |
 | `fault-drill` | 默认全开，叠加 `CACHE_L1_TTL_SECONDS=5`、`CACHE_L1_LOGICAL_TTL_JITTER_SECONDS=0`、`CACHE_L1_STALE_TTL_SECONDS=300`、`CACHE_REDIS_CB_OPEN_DURATION=5s`、`CACHE_DB_BACKSOURCE_LIMITER_MAX_CONCURRENT=10`、`CACHE_DB_BACKSOURCE_LIMITER_ACQUIRE_TIMEOUT=20ms` | `v0.3.0` Experiment 4（`redis-outage`）确定性故障演练调优：确保单次 35s–40s 压测完整观测 `CLOSED -> OPEN -> HALF_OPEN -> CLOSED`、L1 `STALE_HIT` 兜底与回源限流受控 `503` |
@@ -77,14 +77,14 @@
 `run_bench.sh` 在 `summary.md` 中输出三类诊断信息（旧镜像未暴露 `/actuator/metrics` 或缺少新指标/标签时均优雅降级为 `N/A`，绝不中断压测）：
 
 1. **吞吐、延迟与 MySQL 读/写拆解（`HTTP 503` 与 `MySQL SELECT/s` vs `MySQL INSERT/s`）**
-   - 吞吐主表在 `HTTP 302` / `HTTP 404` 旁独立拆出 **`HTTP 503`**（受控回源限流降级计数），将受控 `503` 与非预期 `5xx`/socket 异常清晰分离；在 `redis-outage` 场景下，`302`、`404`（不存在短码）与 `503`（受控限流降级）均不计入 `Unexpected Errors`。
+   - 吞吐主表在 `HTTP 302` / `HTTP 404` 旁独立拆出 **`HTTP 503`**（受控回源限流降级计数），将受控 `503` 与非预期 `5xx`/socket 异常清晰分离；在 `penetration` 与 `redis-outage` 混合场景下，按请求类别拆分 `VALID_302` / `VALID_404` / `VALID_503` 与 `MISSING_404` / `MISSING_302` / `MISSING_503`，仅将 `MISSING_404` 视为预期 `404`（并在 `redis-outage` 中将 `VALID_503`/`MISSING_503` 视为受控限流降级），任何命中合法短链却返回 `404`（`VALID_404`）或不存在短码返回 `302`（`MISSING_302`）均计入 `Unexpected Errors`。
    - 除总 `Questions`（`MySQL QPS`）外，同时采集 `Com_select` 与 `Com_insert` 增量速率，直观识别路由业务读库放大与 `click_event` 同步写库瓶颈。
 2. **Cache & Coalescing Telemetry（向后兼容 `v0.2.0` 遥测表）**
    - **L1（Caffeine）**：`campaignlink.cache.l1.requests`（`result:hit` / `stale_hit` / `miss` / `bypass`）及 `L1 Hit Rate`（`v0.3.0+` 按 `(fresh + stale) / (fresh + stale + miss)` 计算；旧 `v0.2.0` 镜像缺少 `stale_hit` 时自动回退为 `fresh / (fresh + miss)`）；
    - **L2（Redis）**：`campaignlink.cache.l2.requests`（`result:hit` / `miss` / `bypass` / `error`）及 `L2 Hit Rate`；
    - **Singleflight**：`campaignlink.cache.singleflight.requests`（`result:leader` / `coalesced` / `bypass`）；
    - **分布式锁**：`campaignlink.cache.lock.acquire.requests`（`result:acquired` / `contended` / `bypass` / `error`）与 `campaignlink.cache.lock.fallback`；
-   - **Invalidation Waves**：`breakdown` 场景在测量窗口内成功完成的热点失效波次数（其他场景显示 `-`）。
+   - **Invalidation Waves**：`breakdown` 场景在测量窗口内完成的热点失效波次，区分完整波次与部分成功波次（`full / partial`，存在失败波次时附加 `/ failed`；其他场景显示 `-`）。
 3. **`v0.3.0` Resilience & Protection Telemetry（新增韧性防护汇总表）**
    - **L1 逻辑过期与后台异步刷新**：`campaignlink.cache.l1.requests`（`hit` / `stale_hit` / `miss` / `bypass`）与 `campaignlink.cache.l1.refresh.requests`（`success` / `evicted` / `coalesced` / `skipped_circuit_open` / `rejected_queue_full` / `failed`）；
    - **布隆过滤器**：`campaignlink.cache.bloom.requests`（`passed` / `rejected` / `bypass` / `not_ready` / `circuit_open` / `error`）；
@@ -93,7 +93,7 @@
      - 状态转换计数 `campaignlink.cache.redis.circuit_breaker.transitions`（`from:closed&to:open`、`from:open&to:half_open`、`from:half_open&to:closed`、`from:half_open&to:open`）；
      - 场景结束瞬时状态 Gauge `campaignlink.cache.redis.circuit_breaker.state`（`0=CLOSED`、`1=HALF_OPEN`、`2=OPEN`）；
    - **MySQL 回源并发限流器**：`campaignlink.cache.db_backsource.requests`（`result:acquired` / `rejected` / `interrupted` / `bypass`）；
-   - **Fault Injection Timeline**：运行 `redis-outage` 时额外记录 Redis 容器 ID、生效延迟/冻结/恢复窗口及 `docker pause` / `docker unpause` 精确 UTC 时间戳。
+   - **Fault Injection Timeline**：运行 `redis-outage` 时额外记录 Redis 容器 ID、生效延迟/冻结/恢复窗口、`docker pause` / `docker unpause` 精确 UTC 时间戳及 `State.Paused` 状态校验结果（`PASSED` / `FAILED`）；若暂停/恢复失败或未完整落在采样窗口内，在保留安全 `unpause` 清理与诊断报告后返回非零退出码。
 
 ---
 
