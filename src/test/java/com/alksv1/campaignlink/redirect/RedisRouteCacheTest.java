@@ -394,7 +394,7 @@ class RedisRouteCacheTest {
                 meterRegistry,
                 () -> 1_000_000_000L
         );
-        openBreaker.onFailure();
+        openBreaker.onFailure(openBreaker.tryAcquirePermission());
         assertThat(openBreaker.isOpen()).isTrue();
 
         L2RouteCacheProperties props = new L2RouteCacheProperties(true, "cl:route:", 300, 60);
@@ -427,7 +427,7 @@ class RedisRouteCacheTest {
         RedisRouteCache cache = new RedisRouteCache(stringRedisTemplate, objectMapper, props, strictBreaker, meterRegistry);
 
         // 先制造 1 次真实 Redis 故障，随后 5 次损坏 JSON 响应应视为 Redis 健康并清零连续失败，绝不触发熔断
-        strictBreaker.onFailure();
+        strictBreaker.onFailure(strictBreaker.tryAcquirePermission());
         for (int i = 0; i < 5; i++) {
             assertThat(cache.get("BadJson1")).isEmpty();
         }

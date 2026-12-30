@@ -88,7 +88,8 @@ public class RedisRouteCache {
         }
 
         // Redis 熔断打开时直接短路返回，避免在超时窗口内阻塞跳转请求
-        if (!circuitBreaker.tryAcquirePermission()) {
+        RedisCircuitBreaker.Permission permission = circuitBreaker.tryAcquirePermission();
+        if (!permission.permitted()) {
             circuitOpenCounter.increment();
             log.debug("Redis 熔断器已打开，短路跳过 L2 Redis 路由缓存读取，直接降级回源数据库: shortCode={}", shortCode);
             return Optional.empty();
@@ -99,9 +100,9 @@ public class RedisRouteCache {
         try {
             payload = stringRedisTemplate.opsForValue().get(key);
             // Redis 命令成功返回即视为底层 Redis 健康，后续 JSON 反序列化损坏不得误触发 Redis 熔断
-            circuitBreaker.onSuccess();
+            circuitBreaker.onSuccess(permission);
         } catch (RuntimeException exception) {
-            circuitBreaker.onFailure();
+            circuitBreaker.onFailure(permission);
             errorCounter.increment();
             log.warn("读取 L2 Redis 路由缓存失败，降级回源数据库: shortCode={}, key={}", shortCode, key, exception);
             return Optional.empty();
@@ -151,16 +152,17 @@ public class RedisRouteCache {
             return;
         }
 
-        if (!circuitBreaker.tryAcquirePermission()) {
+        RedisCircuitBreaker.Permission permission = circuitBreaker.tryAcquirePermission();
+        if (!permission.permitted()) {
             log.debug("Redis 熔断器已打开，短路跳过 L2 Redis 路由缓存写入: shortCode={}, key={}", snapshot.shortCode(), key);
             return;
         }
 
         try {
             stringRedisTemplate.opsForValue().set(key, payload, ttl);
-            circuitBreaker.onSuccess();
+            circuitBreaker.onSuccess(permission);
         } catch (RuntimeException exception) {
-            circuitBreaker.onFailure();
+            circuitBreaker.onFailure(permission);
             writeFailedCounter.increment();
             log.warn(
                     "写入 L2 Redis 路由缓存失败，已忽略以保障 302 跳转: shortCode={}, key={}, ttlSeconds={}",
@@ -185,7 +187,8 @@ public class RedisRouteCache {
             return;
         }
 
-        if (!circuitBreaker.tryAcquirePermission()) {
+        RedisCircuitBreaker.Permission permission = circuitBreaker.tryAcquirePermission();
+        if (!permission.permitted()) {
             evictCircuitOpenCounter.increment();
             log.debug("Redis 熔断器已打开，短路跳过 L2 Redis 路由缓存删除: shortCode={}", shortCode);
             return;
@@ -194,10 +197,10 @@ public class RedisRouteCache {
         String key = buildKey(shortCode);
         try {
             stringRedisTemplate.delete(key);
-            circuitBreaker.onSuccess();
+            circuitBreaker.onSuccess(permission);
             evictSuccessCounter.increment();
         } catch (RuntimeException exception) {
-            circuitBreaker.onFailure();
+            circuitBreaker.onFailure(permission);
             evictErrorCounter.increment();
             evictFailedCounter.increment();
             log.warn("删除 L2 Redis 路由缓存失败，已忽略以保障写接口成功响应: shortCode={}, key={}", shortCode, key, exception);
@@ -232,7 +235,8 @@ public class RedisRouteCache {
         for (int start = 0; start < keys.size(); start += EVICT_BATCH_SIZE) {
             int end = Math.min(start + EVICT_BATCH_SIZE, keys.size());
             List<String> batch = List.copyOf(keys.subList(start, end));
-            if (!circuitBreaker.tryAcquirePermission()) {
+            RedisCircuitBreaker.Permission permission = circuitBreaker.tryAcquirePermission();
+            if (!permission.permitted()) {
                 evictCircuitOpenCounter.increment();
                 log.debug(
                         "Redis 熔断器已打开，短路跳过剩余 L2 Redis 路由缓存批量删除: remainingKeys={}, batchIndex={}/{}",
@@ -244,10 +248,10 @@ public class RedisRouteCache {
             }
             try {
                 stringRedisTemplate.delete(batch);
-                circuitBreaker.onSuccess();
+                circuitBreaker.onSuccess(permission);
                 evictSuccessCounter.increment();
             } catch (RuntimeException exception) {
-                circuitBreaker.onFailure();
+                circuitBreaker.onFailure(permission);
                 failedBatches++;
                 evictErrorCounter.increment();
                 evictFailedCounter.increment();

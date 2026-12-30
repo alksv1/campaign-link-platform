@@ -1569,7 +1569,7 @@ class RedirectServiceCacheTest {
                 meterRegistry,
                 () -> 1_000_000_000L
         );
-        openBreaker.onFailure();
+        openBreaker.onFailure(openBreaker.tryAcquirePermission());
         assertThat(openBreaker.isOpen()).isTrue();
 
         LocalRouteCache realLocalCache = new LocalRouteCache(
@@ -2066,7 +2066,7 @@ class RedirectServiceCacheTest {
 
         // 推进 30s 进入逻辑过期窗口，并触发 Redis 熔断器打开
         fakeNanos.addAndGet(Duration.ofSeconds(30).toNanos());
-        realCircuitBreaker.onFailure();
+        realCircuitBreaker.onFailure(realCircuitBreaker.tryAcquirePermission());
         assertThat(realCircuitBreaker.isOpen()).isTrue();
 
         // 熔断打开期间命中 L1 陈旧条目：立刻返回 302、0 次 Redis 调用、0 次 DB 调用、不提交后台刷新任务
@@ -2143,7 +2143,7 @@ class RedirectServiceCacheTest {
         assertThat(pendingRefreshTasks).hasSize(1);
 
         // 任务等待执行期间熔断器打开 -> 后台线程启动前再次短路并清理 refreshInFlight
-        realCircuitBreaker.onFailure();
+        realCircuitBreaker.onFailure(realCircuitBreaker.tryAcquirePermission());
         pendingRefreshTasks.poll().run();
 
         verifyNoInteractions(redisRouteCache, routeDistributedLock, mockedMapper);
@@ -2718,7 +2718,7 @@ class RedirectServiceCacheTest {
 
         // 进入逻辑过期陈旧窗口并打开 Redis 熔断器
         fakeNanos.addAndGet(Duration.ofSeconds(30).toNanos());
-        openBreaker.onFailure();
+        openBreaker.onFailure(openBreaker.tryAcquirePermission());
         assertThat(openBreaker.isOpen()).isTrue();
 
         // 失效前：陈旧条目正常兜底 302

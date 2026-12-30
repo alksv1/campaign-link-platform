@@ -265,7 +265,7 @@ class RouteDistributedLockTest {
                 meterRegistry,
                 () -> 1_000_000_000L
         );
-        openBreaker.onFailure();
+        openBreaker.onFailure(openBreaker.tryAcquirePermission());
         assertThat(openBreaker.isOpen()).isTrue();
 
         DistributedLockProperties props = new DistributedLockProperties(true, "cl:lock:route:", 3000, 5, 30);
@@ -298,7 +298,7 @@ class RouteDistributedLockTest {
         RouteDistributedLock lock = new RouteDistributedLock(stringRedisTemplate, props, breaker, meterRegistry);
 
         // 先制造 1 次故障，随后多次 CONTENDED 说明 Redis 正常响应，必须清零连续失败且绝不触发熔断
-        breaker.onFailure();
+        breaker.onFailure(breaker.tryAcquirePermission());
         for (int i = 0; i < 5; i++) {
             assertThat(lock.tryAcquire("Cont0001").status()).isEqualTo(RouteDistributedLock.Status.CONTENDED);
         }
