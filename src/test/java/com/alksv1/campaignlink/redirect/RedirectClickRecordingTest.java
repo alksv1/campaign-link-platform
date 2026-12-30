@@ -5,6 +5,7 @@ import com.alksv1.campaignlink.config.GlobalExceptionHandler;
 import com.alksv1.campaignlink.redirect.controller.RedirectController;
 import com.alksv1.campaignlink.redirect.dto.RedirectTarget;
 import com.alksv1.campaignlink.redirect.exception.RedirectUnavailableException;
+import com.alksv1.campaignlink.redirect.exception.RouteBacksourceOverloadedException;
 import com.alksv1.campaignlink.redirect.service.RedirectService;
 import com.alksv1.campaignlink.stats.dto.ClickEventRecordCommand;
 import com.alksv1.campaignlink.stats.service.ClickEventRecorder;
@@ -19,6 +20,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
@@ -30,6 +32,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.head;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -274,5 +277,32 @@ class RedirectClickRecordingTest {
         verify(clickEventRecorder).record(captor.capture());
         assertThat(captor.getValue().shortCode()).isEqualTo("Head302A");
         assertThat(captor.getValue().clientIp()).isEqualTo("198.51.100.56");
+    }
+
+    @Test
+    void returns503WithoutRecordingClickForBothGetAndHeadWhenBacksourceOverloaded() throws Exception {
+        when(redirectService.resolve("Busy503A"))
+                .thenThrow(new RouteBacksourceOverloadedException("Busy503A", 2));
+
+        mvc.perform(get("/r/Busy503A")
+                        .header(HttpHeaders.REFERER, "https://example.com/ref")
+                        .header(HttpHeaders.USER_AGENT, "Mozilla/5.0"))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(header().string(HttpHeaders.RETRY_AFTER, "2"))
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
+                .andExpect(header().doesNotExist(HttpHeaders.LOCATION))
+                .andExpect(jsonPath("$.status").value(503))
+                .andExpect(jsonPath("$.title").value("Service Unavailable"))
+                .andExpect(jsonPath("$.code").value(RouteBacksourceOverloadedException.ERROR_CODE))
+                .andExpect(jsonPath("$.detail").value(RouteBacksourceOverloadedException.DEFAULT_MESSAGE));
+
+        mvc.perform(head("/r/Busy503A"))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(header().string(HttpHeaders.RETRY_AFTER, "2"))
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
+                .andExpect(header().doesNotExist(HttpHeaders.LOCATION));
+
+        verifyNoInteractions(clickEventRecorder);
     }
 }

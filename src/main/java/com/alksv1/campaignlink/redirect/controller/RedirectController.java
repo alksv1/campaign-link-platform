@@ -72,6 +72,15 @@ public class RedirectController {
                     responseCode = "410",
                     description = "短链或活动不可用（非 ACTIVE、活动未开始或已过期），不会记录点击",
                     content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class))
+            ),
+            @ApiResponse(
+                    responseCode = "503",
+                    description = "MySQL 路由回源并发限流触发快速降级（code: ROUTE_BACKSOURCE_OVERLOADED），附带 Retry-After 与 Cache-Control: no-store 响应头，不会记录点击",
+                    headers = {
+                            @Header(name = "Retry-After", description = "建议客户端稍后重试的秒数", schema = @Schema(type = "integer")),
+                            @Header(name = "Cache-Control", description = "禁止缓存瞬时过载错误响应（no-store）", schema = @Schema(type = "string"))
+                    },
+                    content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class))
             )
     })
     @GetMapping("/r/{shortCode}")

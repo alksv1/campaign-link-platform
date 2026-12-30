@@ -221,8 +221,8 @@ printf '%s' "${FINAL_STATS_BODY}" | jq -e --argjson id "${CREATED_ID}" \
 
 grep -q "启动预热 Redis 布隆过滤器完成" "${APP_LOG}"
 
-if grep -E "WARN.*LocalRouteCache|ERROR.*LocalRouteCache|WARN.*RedisRouteCache|ERROR.*RedisRouteCache|WARN.*RouteCacheInvalidationListener|ERROR.*RouteCacheInvalidationListener|WARN.*RouteDistributedLock|ERROR.*RouteDistributedLock|WARN.*RouteBloomFilter|ERROR.*RouteBloomFilter|WARN.*RedisCircuitBreaker|ERROR.*RedisCircuitBreaker|L2 Redis 路由缓存|L1 本地路由缓存|路由分布式锁|布隆过滤器失败|布隆过滤器中断|布隆过滤器返回异常|校验 Redis 布隆过滤器连通性失败|Redis 熔断器" "${APP_LOG}"; then
-  echo "Unexpected L1/L2 route cache, Bloom filter, distributed lock, or Redis circuit breaker warning/error found in application log!"
+if grep -E "WARN.*LocalRouteCache|ERROR.*LocalRouteCache|WARN.*RedisRouteCache|ERROR.*RedisRouteCache|WARN.*RouteCacheInvalidationListener|ERROR.*RouteCacheInvalidationListener|WARN.*RouteDistributedLock|ERROR.*RouteDistributedLock|WARN.*RouteBloomFilter|ERROR.*RouteBloomFilter|WARN.*RedisCircuitBreaker|ERROR.*RedisCircuitBreaker|WARN.*RouteDbBacksourceLimiter|ERROR.*RouteDbBacksourceLimiter|L2 Redis 路由缓存|L1 本地路由缓存|路由分布式锁|布隆过滤器失败|布隆过滤器中断|布隆过滤器返回异常|校验 Redis 布隆过滤器连通性失败|Redis 熔断器|MySQL 路由回源|路由回源限流" "${APP_LOG}"; then
+  echo "Unexpected L1/L2 route cache, Bloom filter, distributed lock, Redis circuit breaker, or DB backsource limiter warning/error found in application log!"
   exit 1
 fi
 

@@ -2,6 +2,8 @@ package com.alksv1.campaignlink.redirect;
 
 import com.alksv1.campaignlink.campaign.entity.Campaign;
 import com.alksv1.campaignlink.campaign.mapper.CampaignMapper;
+import com.alksv1.campaignlink.redirect.cache.RouteDbBacksourceLimiter;
+import com.alksv1.campaignlink.redirect.exception.RouteBacksourceOverloadedException;
 import com.alksv1.campaignlink.trackinglink.entity.TrackingLink;
 import com.alksv1.campaignlink.trackinglink.mapper.TrackingLinkMapper;
 import org.junit.jupiter.api.Test;
@@ -24,10 +26,13 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.Clock;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.ArrayList;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.head;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
@@ -75,6 +80,9 @@ class RedirectControllerTest {
 
     @Autowired
     private Environment environment;
+
+    @Autowired
+    private RouteDbBacksourceLimiter routeDbBacksourceLimiter;
 
     @Test
     void redirectsWith302LocationAndNoStoreWhenActiveWithinWindow() throws Exception {
@@ -319,6 +327,66 @@ class RedirectControllerTest {
                 "NoSpoof1"
         );
         assertThat(recordedClientIp).isEqualTo("198.51.100.77");
+    }
+
+    @Test
+    void returns503WithRetryAfterAndNoStoreWithoutRecordingClickWhenDbBacksourceLimiterIsExhausted() throws Exception {
+        long campaignId = insertCampaign("回源限流降级活动", "ACTIVE", FIXED_NOW.minusDays(1), FIXED_NOW.plusDays(1));
+        insertTrackingLink(campaignId, "douyin", "Lim503A1", "https://example.com/limited-target", "ACTIVE");
+
+        List<RouteDbBacksourceLimiter.Permit> heldPermits = new ArrayList<>();
+        try {
+            for (int i = 0; i < routeDbBacksourceLimiter.maxConcurrent(); i++) {
+                heldPermits.add(routeDbBacksourceLimiter.tryAcquire("Hold" + i).orElseThrow());
+            }
+            assertThat(routeDbBacksourceLimiter.availablePermits()).isZero();
+
+            mvc.perform(get("/r/Lim503A1"))
+                    .andExpect(status().isServiceUnavailable())
+                    .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                    .andExpect(header().string(HttpHeaders.RETRY_AFTER, String.valueOf(routeDbBacksourceLimiter.retryAfterSeconds())))
+                    .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
+                    .andExpect(header().doesNotExist(HttpHeaders.LOCATION))
+                    .andExpect(jsonPath("$.title").value("Service Unavailable"))
+                    .andExpect(jsonPath("$.status").value(503))
+                    .andExpect(jsonPath("$.code").value(RouteBacksourceOverloadedException.ERROR_CODE))
+                    .andExpect(jsonPath("$.detail").value(RouteBacksourceOverloadedException.DEFAULT_MESSAGE));
+
+            mvc.perform(head("/r/Lim503A1"))
+                    .andExpect(status().isServiceUnavailable())
+                    .andExpect(header().string(HttpHeaders.RETRY_AFTER, String.valueOf(routeDbBacksourceLimiter.retryAfterSeconds())))
+                    .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
+                    .andExpect(header().doesNotExist(HttpHeaders.LOCATION));
+
+            Integer clicksWhileOverloaded = jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM click_event WHERE campaign_id = ? AND short_code = ?",
+                    Integer.class,
+                    campaignId,
+                    "Lim503A1"
+            );
+            assertThat(clicksWhileOverloaded).isZero();
+        } finally {
+            for (RouteDbBacksourceLimiter.Permit permit : heldPermits) {
+                permit.close();
+            }
+        }
+
+        assertThat(routeDbBacksourceLimiter.inFlight()).isZero();
+        assertThat(routeDbBacksourceLimiter.availablePermits()).isEqualTo(routeDbBacksourceLimiter.maxConcurrent());
+
+        // 许可释放后后续请求应立即恢复正常 302 跳转并记录点击
+        mvc.perform(get("/r/Lim503A1"))
+                .andExpect(status().isFound())
+                .andExpect(header().string(HttpHeaders.LOCATION, "https://example.com/limited-target"))
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"));
+
+        Integer clicksAfterRecovery = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM click_event WHERE campaign_id = ? AND short_code = ?",
+                Integer.class,
+                campaignId,
+                "Lim503A1"
+        );
+        assertThat(clicksAfterRecovery).isEqualTo(1);
     }
 
     private long insertCampaign(String name, String status, LocalDateTime startAt, LocalDateTime endAt) {

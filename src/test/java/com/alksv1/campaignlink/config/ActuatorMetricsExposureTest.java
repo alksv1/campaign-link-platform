@@ -3,6 +3,7 @@ package com.alksv1.campaignlink.config;
 import com.alksv1.campaignlink.redirect.cache.RedisCircuitBreaker;
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RouteBloomFilter;
+import com.alksv1.campaignlink.redirect.cache.RouteDbBacksourceLimiter;
 import com.alksv1.campaignlink.stats.service.impl.DatabaseClickEventRecorder;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -78,6 +79,8 @@ class ActuatorMetricsExposureTest {
                             RedisCircuitBreaker.STATE_METRIC,
                             RedisCircuitBreaker.CALLS_METRIC,
                             RedisCircuitBreaker.TRANSITIONS_METRIC,
+                            RouteDbBacksourceLimiter.IN_FLIGHT_METRIC,
+                            RouteDbBacksourceLimiter.REQUESTS_METRIC,
                             DatabaseClickEventRecorder.CLICK_RECORD_FAILED_METRIC
                     )));
 
@@ -88,6 +91,14 @@ class ActuatorMetricsExposureTest {
             mvc.perform(get("/actuator/metrics/{metric}", RedisCircuitBreaker.STATE_METRIC))
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$.name").value(RedisCircuitBreaker.STATE_METRIC));
+
+            mvc.perform(get("/actuator/metrics/{metric}", RouteDbBacksourceLimiter.IN_FLIGHT_METRIC))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value(RouteDbBacksourceLimiter.IN_FLIGHT_METRIC));
+
+            mvc.perform(get("/actuator/metrics/{metric}", RouteDbBacksourceLimiter.REQUESTS_METRIC))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value(RouteDbBacksourceLimiter.REQUESTS_METRIC));
 
             mvc.perform(get("/actuator/metrics/{metric}", DatabaseClickEventRecorder.CLICK_RECORD_FAILED_METRIC))
                     .andExpect(status().isOk())
