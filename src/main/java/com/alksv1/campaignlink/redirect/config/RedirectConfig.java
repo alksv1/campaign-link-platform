@@ -1,6 +1,7 @@
 package com.alksv1.campaignlink.redirect.config;
 
 import com.alksv1.campaignlink.redirect.cache.BloomFilterProperties;
+import com.alksv1.campaignlink.redirect.cache.DbBacksourceLimiterProperties;
 import com.alksv1.campaignlink.redirect.cache.DistributedLockProperties;
 import com.alksv1.campaignlink.redirect.cache.L1RouteCacheProperties;
 import com.alksv1.campaignlink.redirect.cache.L2RouteCacheProperties;
@@ -20,7 +21,8 @@ import java.time.Clock;
         L2RouteCacheProperties.class,
         SingleflightProperties.class,
         DistributedLockProperties.class,
-        RedisCircuitBreakerProperties.class
+        RedisCircuitBreakerProperties.class,
+        DbBacksourceLimiterProperties.class
 })
 public class RedirectConfig {
 

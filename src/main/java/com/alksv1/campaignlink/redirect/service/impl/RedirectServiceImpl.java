@@ -3,6 +3,7 @@ package com.alksv1.campaignlink.redirect.service.impl;
 import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RouteBloomFilter;
+import com.alksv1.campaignlink.redirect.cache.RouteDbBacksourceLimiter;
 import com.alksv1.campaignlink.redirect.cache.RouteDistributedLock;
 import com.alksv1.campaignlink.redirect.cache.RouteSingleflight;
 import com.alksv1.campaignlink.redirect.cache.RouteSnapshot;
@@ -30,6 +31,7 @@ public class RedirectServiceImpl implements RedirectService {
     private final RedisRouteCache redisRouteCache;
     private final RouteSingleflight routeSingleflight;
     private final RouteDistributedLock routeDistributedLock;
+    private final RouteDbBacksourceLimiter routeDbBacksourceLimiter;
     private final Clock clock;
     private final BackoffSleeper backoffSleeper;
 
@@ -41,6 +43,7 @@ public class RedirectServiceImpl implements RedirectService {
             RedisRouteCache redisRouteCache,
             RouteSingleflight routeSingleflight,
             RouteDistributedLock routeDistributedLock,
+            RouteDbBacksourceLimiter routeDbBacksourceLimiter,
             Clock clock
     ) {
         this(
@@ -50,6 +53,7 @@ public class RedirectServiceImpl implements RedirectService {
                 redisRouteCache,
                 routeSingleflight,
                 routeDistributedLock,
+                routeDbBacksourceLimiter,
                 clock,
                 Thread::sleep
         );
@@ -62,6 +66,7 @@ public class RedirectServiceImpl implements RedirectService {
             RedisRouteCache redisRouteCache,
             RouteSingleflight routeSingleflight,
             RouteDistributedLock routeDistributedLock,
+            RouteDbBacksourceLimiter routeDbBacksourceLimiter,
             Clock clock,
             BackoffSleeper backoffSleeper
     ) {
@@ -71,21 +76,27 @@ public class RedirectServiceImpl implements RedirectService {
         this.redisRouteCache = Objects.requireNonNull(redisRouteCache, "redisRouteCache must not be null");
         this.routeSingleflight = Objects.requireNonNull(routeSingleflight, "routeSingleflight must not be null");
         this.routeDistributedLock = Objects.requireNonNull(routeDistributedLock, "routeDistributedLock must not be null");
+        this.routeDbBacksourceLimiter = Objects.requireNonNull(
+                routeDbBacksourceLimiter,
+                "routeDbBacksourceLimiter must not be null"
+        );
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
         this.backoffSleeper = Objects.requireNonNull(backoffSleeper, "backoffSleeper must not be null");
     }
 
     /**
-     * 按 L1 Caffeine -> Redis BitMap 布隆过滤器 -> 单机 Singleflight 合并 -> L2 Redis -> 跨实例 Redis 分布式锁（含 Double-Check）-> MySQL
-     * 链路解析路由快照，并逐级回填缓存：
-     * 1. L1 命中：零锁、0 次查 Redis、0 次查 MySQL，直接校验状态与时间窗后返回；
+     * 按 L1 Caffeine -> Redis BitMap 布隆过滤器 -> 单机 Singleflight 合并 -> L2 Redis -> 跨实例 Redis 分布式锁（含 Double-Check）
+     * -> MySQL 回源并发限流 -> MySQL 链路解析路由快照，并逐级回填缓存：
+     * 1. L1 命中：零锁、0 次查 Redis、0 次查 MySQL，不触碰回源限流器，直接校验状态与时间窗后返回；
      * 2. L1 未命中后先过 Redis BitMap 布隆过滤器：若判定一定不存在（返回 {@code false}），立刻抛出 404，
-     *    0 次进入 Singleflight / L2 Redis / 分布式锁 / MySQL，拦截随机不存在短码引起的缓存穿透；
+     *    0 次进入 Singleflight / L2 Redis / 分布式锁 / 回源限流器 / MySQL，拦截随机不存在短码引起的缓存穿透；
      * 3. 布隆过滤器放行后按 {@code shortCode} 进入单机 Singleflight 合并同机并发回源，仅由领跑线程执行后续链路；
-     * 4. 领跑线程先查 L2 Redis，命中则直接回填 L1 返回（完全不触碰分布式锁）；若 L2 缓存开关已关闭，
+     * 4. 领跑线程先查 L2 Redis，命中则直接回填 L1 返回（完全不触碰分布式锁与回源限流器）；若 L2 缓存开关已关闭，
      *    则在记录 L2 bypass 后直接跳过分布式锁回源 MySQL，避免竞争实例退避后反复 Double-Check 已旁路的 L2；
      * 5. L2 开启且未命中时争抢跨实例分布式锁：持锁后 Double-Check L2 再回源 MySQL 并在 {@code finally} 原子释放锁，
-     *    竞争失败则有界短暂退避 + 重查 L2 + 重试抢锁，Redis 故障或重试耗尽时 fail-open 回源保障 302 可用性。
+     *    竞争失败则有界短暂退避 + 重查 L2 + 重试抢锁，Redis 故障或重试耗尽时 fail-open 进入受限流保护的回源；
+     * 6. 真正执行 MySQL 查询前通过 {@link RouteDbBacksourceLimiter} 申请并发许可，仅包裹数据库查询并在返回后立即释放，
+     *    绝不让 Redis 回填或锁释放延迟占用 DB 并发许可；许可耗尽或被中断时快速抛出 503 且不污染 L1/L2 缓存。
      */
     @Override
     public RedirectTarget resolve(String shortCode) {
@@ -191,7 +202,12 @@ public class RedirectServiceImpl implements RedirectService {
     }
 
     private RouteSnapshot loadFromDatabaseAndPopulateCaches(String shortCode, long generation) {
-        RouteSnapshot snapshot = routeSnapshotMapper.selectByShortCode(shortCode);
+        // 仅对真正的 MySQL 路由查询施加并发限流，查询返回后立即在 finally 释放许可，
+        // 避免后续回填 L2 Redis 或释放分布式锁的网络延迟长期占住数据库回源名额。
+        RouteSnapshot snapshot = routeDbBacksourceLimiter.execute(
+                shortCode,
+                () -> routeSnapshotMapper.selectByShortCode(shortCode)
+        );
         if (snapshot == null || !Objects.equals(shortCode, snapshot.shortCode())) {
             throw new TrackingLinkNotFoundException(shortCode);
         }

@@ -93,3 +93,8 @@ campaign-link:
       failure-threshold: ${CACHE_REDIS_CB_FAILURE_THRESHOLD:5}
       open-duration: ${CACHE_REDIS_CB_OPEN_DURATION:10s}
       half-open-max-probes: ${CACHE_REDIS_CB_HALF_OPEN_PROBES:2}
+    db-backsource-limiter:
+      enabled: ${CACHE_DB_BACKSOURCE_LIMITER_ENABLED:true}
+      max-concurrent: ${CACHE_DB_BACKSOURCE_LIMITER_MAX_CONCURRENT:20}
+      acquire-timeout: ${CACHE_DB_BACKSOURCE_LIMITER_ACQUIRE_TIMEOUT:20ms}
+      retry-after-seconds: ${CACHE_DB_BACKSOURCE_LIMITER_RETRY_AFTER_SECONDS:1}

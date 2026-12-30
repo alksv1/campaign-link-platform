@@ -1,6 +1,7 @@
 package com.alksv1.campaignlink.redirect;
 
 import com.alksv1.campaignlink.redirect.cache.BloomFilterProperties;
+import com.alksv1.campaignlink.redirect.cache.DbBacksourceLimiterProperties;
 import com.alksv1.campaignlink.redirect.cache.DistributedLockProperties;
 import com.alksv1.campaignlink.redirect.cache.L1RouteCacheProperties;
 import com.alksv1.campaignlink.redirect.cache.L2RouteCacheProperties;
@@ -9,12 +10,14 @@ import com.alksv1.campaignlink.redirect.cache.RedisCircuitBreaker;
 import com.alksv1.campaignlink.redirect.cache.RedisCircuitBreakerProperties;
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RouteBloomFilter;
+import com.alksv1.campaignlink.redirect.cache.RouteDbBacksourceLimiter;
 import com.alksv1.campaignlink.redirect.cache.RouteDistributedLock;
 import com.alksv1.campaignlink.redirect.cache.RouteSingleflight;
 import com.alksv1.campaignlink.redirect.cache.RouteSnapshot;
 import com.alksv1.campaignlink.redirect.cache.SingleflightProperties;
 import com.alksv1.campaignlink.redirect.dto.RedirectTarget;
 import com.alksv1.campaignlink.redirect.exception.RedirectUnavailableException;
+import com.alksv1.campaignlink.redirect.exception.RouteBacksourceOverloadedException;
 import com.alksv1.campaignlink.redirect.mapper.RouteSnapshotMapper;
 import com.alksv1.campaignlink.redirect.service.RedirectService;
 import com.alksv1.campaignlink.redirect.service.impl.RedirectServiceImpl;
@@ -50,6 +53,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -58,6 +62,7 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
@@ -89,6 +94,9 @@ class RedirectServiceCacheTest {
     @Mock
     private RouteDistributedLock routeDistributedLock;
 
+    @Mock
+    private RouteDbBacksourceLimiter routeDbBacksourceLimiter;
+
     private RouteSingleflight routeSingleflight;
     private List<Long> recordedBackoffWaits;
     private RedirectService redirectService;
@@ -99,6 +107,12 @@ class RedirectServiceCacheTest {
         recordedBackoffWaits = new ArrayList<>();
         lenient().when(routeBloomFilter.mightContain(anyString())).thenReturn(true);
         lenient().when(redisRouteCache.isEnabled()).thenReturn(true);
+        lenient().when(routeDbBacksourceLimiter.execute(anyString(), any()))
+                .thenAnswer(invocation -> {
+                    @SuppressWarnings("unchecked")
+                    Supplier<RouteSnapshot> loader = invocation.getArgument(1);
+                    return loader.get();
+                });
         redirectService = new RedirectServiceImpl(
                 routeSnapshotMapper,
                 localRouteCache,
@@ -106,6 +120,7 @@ class RedirectServiceCacheTest {
                 redisRouteCache,
                 routeSingleflight,
                 routeDistributedLock,
+                routeDbBacksourceLimiter,
                 FIXED_CLOCK,
                 recordedBackoffWaits::add
         );
@@ -117,6 +132,7 @@ class RedirectServiceCacheTest {
         RouteBloomFilter mockedBloomFilter = mock(RouteBloomFilter.class);
         RouteSingleflight mockedRouteSingleflight = mock(RouteSingleflight.class);
         RouteDistributedLock mockedRouteDistributedLock = mock(RouteDistributedLock.class);
+        RouteDbBacksourceLimiter mockedDbBacksourceLimiter = mock(RouteDbBacksourceLimiter.class);
         RedirectService service = new RedirectServiceImpl(
                 mockedMapper,
                 localRouteCache,
@@ -124,6 +140,7 @@ class RedirectServiceCacheTest {
                 redisRouteCache,
                 mockedRouteSingleflight,
                 mockedRouteDistributedLock,
+                mockedDbBacksourceLimiter,
                 FIXED_CLOCK
         );
 
@@ -149,6 +166,7 @@ class RedirectServiceCacheTest {
                 mockedBloomFilter,
                 mockedRouteSingleflight,
                 mockedRouteDistributedLock,
+                mockedDbBacksourceLimiter,
                 redisRouteCache,
                 mockedMapper
         );
@@ -161,6 +179,7 @@ class RedirectServiceCacheTest {
         RouteBloomFilter mockedBloomFilter = mock(RouteBloomFilter.class);
         RouteSingleflight mockedRouteSingleflight = mock(RouteSingleflight.class);
         RouteDistributedLock mockedRouteDistributedLock = mock(RouteDistributedLock.class);
+        RouteDbBacksourceLimiter mockedDbBacksourceLimiter = mock(RouteDbBacksourceLimiter.class);
         RedirectService service = new RedirectServiceImpl(
                 mockedMapper,
                 localRouteCache,
@@ -168,6 +187,7 @@ class RedirectServiceCacheTest {
                 redisRouteCache,
                 mockedRouteSingleflight,
                 mockedRouteDistributedLock,
+                mockedDbBacksourceLimiter,
                 FIXED_CLOCK
         );
         when(localRouteCache.get("MissBl01")).thenReturn(Optional.empty());
@@ -184,6 +204,7 @@ class RedirectServiceCacheTest {
                 mockedRouteSingleflight,
                 redisRouteCache,
                 mockedRouteDistributedLock,
+                mockedDbBacksourceLimiter,
                 mockedMapper
         );
         verify(localRouteCache, never()).putIfUnchanged(any(), anyLong());
@@ -200,6 +221,7 @@ class RedirectServiceCacheTest {
         RouteBloomFilter mockedBloomFilter = mock(RouteBloomFilter.class);
         RouteSingleflight mockedRouteSingleflight = mock(RouteSingleflight.class);
         RouteDistributedLock mockedRouteDistributedLock = mock(RouteDistributedLock.class);
+        RouteDbBacksourceLimiter mockedDbBacksourceLimiter = mock(RouteDbBacksourceLimiter.class);
         RedirectService service = new RedirectServiceImpl(
                 mockedMapper,
                 localRouteCache,
@@ -207,6 +229,7 @@ class RedirectServiceCacheTest {
                 redisRouteCache,
                 mockedRouteSingleflight,
                 mockedRouteDistributedLock,
+                mockedDbBacksourceLimiter,
                 FIXED_CLOCK
         );
         RouteSnapshot cached = new RouteSnapshot(
@@ -223,6 +246,7 @@ class RedirectServiceCacheTest {
                 mockedBloomFilter,
                 mockedRouteSingleflight,
                 mockedRouteDistributedLock,
+                mockedDbBacksourceLimiter,
                 redisRouteCache,
                 mockedMapper
         );
@@ -241,6 +265,7 @@ class RedirectServiceCacheTest {
         RouteBloomFilter mockedBloomFilter = mock(RouteBloomFilter.class);
         RouteSingleflight mockedRouteSingleflight = mock(RouteSingleflight.class);
         RouteDistributedLock mockedRouteDistributedLock = mock(RouteDistributedLock.class);
+        RouteDbBacksourceLimiter mockedDbBacksourceLimiter = mock(RouteDbBacksourceLimiter.class);
         RedirectService service = new RedirectServiceImpl(
                 mockedMapper,
                 localRouteCache,
@@ -248,6 +273,7 @@ class RedirectServiceCacheTest {
                 redisRouteCache,
                 mockedRouteSingleflight,
                 mockedRouteDistributedLock,
+                mockedDbBacksourceLimiter,
                 FIXED_CLOCK
         );
         RouteSnapshot cached = new RouteSnapshot(
@@ -264,6 +290,7 @@ class RedirectServiceCacheTest {
                 mockedBloomFilter,
                 mockedRouteSingleflight,
                 mockedRouteDistributedLock,
+                mockedDbBacksourceLimiter,
                 redisRouteCache,
                 mockedMapper
         );
@@ -276,6 +303,7 @@ class RedirectServiceCacheTest {
         RouteBloomFilter mockedBloomFilter = mock(RouteBloomFilter.class);
         RouteSingleflight mockedRouteSingleflight = mock(RouteSingleflight.class);
         RouteDistributedLock mockedRouteDistributedLock = mock(RouteDistributedLock.class);
+        RouteDbBacksourceLimiter mockedDbBacksourceLimiter = mock(RouteDbBacksourceLimiter.class);
         RedirectService service = new RedirectServiceImpl(
                 mockedMapper,
                 localRouteCache,
@@ -283,6 +311,7 @@ class RedirectServiceCacheTest {
                 redisRouteCache,
                 mockedRouteSingleflight,
                 mockedRouteDistributedLock,
+                mockedDbBacksourceLimiter,
                 FIXED_CLOCK
         );
 
@@ -310,6 +339,7 @@ class RedirectServiceCacheTest {
                 mockedBloomFilter,
                 mockedRouteSingleflight,
                 mockedRouteDistributedLock,
+                mockedDbBacksourceLimiter,
                 redisRouteCache,
                 mockedMapper
         );
@@ -338,7 +368,7 @@ class RedirectServiceCacheTest {
         assertThat(target).isEqualTo(new RedirectTarget(
                 10L, 20L, "Hit00001", "douyin", "https://example.com/cached-target"
         ));
-        verifyNoInteractions(routeDistributedLock, routeSnapshotMapper);
+        verifyNoInteractions(routeDistributedLock, routeDbBacksourceLimiter, routeSnapshotMapper);
         InOrder order = inOrder(localRouteCache, redisRouteCache);
         order.verify(localRouteCache).get("Hit00001");
         order.verify(localRouteCache).currentInvalidationGeneration();
@@ -366,7 +396,7 @@ class RedirectServiceCacheTest {
                 .isInstanceOf(RedirectUnavailableException.class)
                 .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo(expectedCode));
 
-        verifyNoInteractions(routeDistributedLock, routeSnapshotMapper);
+        verifyNoInteractions(routeDistributedLock, routeDbBacksourceLimiter, routeSnapshotMapper);
         verify(localRouteCache).putIfUnchanged(cached, 3L);
         verify(redisRouteCache, never()).put(any());
     }
@@ -391,7 +421,7 @@ class RedirectServiceCacheTest {
                 .isInstanceOf(RedirectUnavailableException.class)
                 .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo(expectedCode));
 
-        verifyNoInteractions(routeDistributedLock, routeSnapshotMapper);
+        verifyNoInteractions(routeDistributedLock, routeDbBacksourceLimiter, routeSnapshotMapper);
         verify(localRouteCache).putIfUnchanged(cached, 5L);
         verify(redisRouteCache, never()).put(any());
     }
@@ -421,7 +451,7 @@ class RedirectServiceCacheTest {
                 .isInstanceOf(RedirectUnavailableException.class)
                 .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo("CAMPAIGN_EXPIRED"));
 
-        verifyNoInteractions(routeDistributedLock, routeSnapshotMapper);
+        verifyNoInteractions(routeDistributedLock, routeDbBacksourceLimiter, routeSnapshotMapper);
         verify(localRouteCache).putIfUnchanged(notStarted, 2L);
         verify(localRouteCache).putIfUnchanged(expired, 2L);
         verify(redisRouteCache, never()).put(any());
@@ -555,7 +585,7 @@ class RedirectServiceCacheTest {
         assertThat(target).isEqualTo(new RedirectTarget(
                 10L, 20L, "LockDc01", "douyin", "https://example.com/peer-populated"
         ));
-        verifyNoInteractions(routeSnapshotMapper);
+        verifyNoInteractions(routeDbBacksourceLimiter, routeSnapshotMapper);
         verify(redisRouteCache, never()).put(any());
         verify(routeDistributedLock, never()).recordFallback();
         InOrder order = inOrder(redisRouteCache, routeDistributedLock, localRouteCache);
@@ -591,7 +621,7 @@ class RedirectServiceCacheTest {
                 10L, 20L, "ContHt01", "wechat", "https://example.com/contended-l2-hit"
         ));
         assertThat(recordedBackoffWaits).containsExactly(30L, 30L);
-        verifyNoInteractions(routeSnapshotMapper);
+        verifyNoInteractions(routeDbBacksourceLimiter, routeSnapshotMapper);
         verify(localRouteCache).putIfUnchanged(populatedByPeer, 3L);
         verify(redisRouteCache, never()).put(any());
         verify(routeDistributedLock, times(2)).tryAcquire("ContHt01");
@@ -667,6 +697,7 @@ class RedirectServiceCacheTest {
                 redisRouteCache,
                 routeSingleflight,
                 routeDistributedLock,
+                routeDbBacksourceLimiter,
                 FIXED_CLOCK,
                 waitMs -> {
                     recordedBackoffWaits.add(waitMs);
@@ -836,6 +867,10 @@ class RedirectServiceCacheTest {
                 realCircuitBreaker,
                 meterRegistry
         );
+        RouteDbBacksourceLimiter realDbBacksourceLimiter = new RouteDbBacksourceLimiter(
+                new DbBacksourceLimiterProperties(true, 20, Duration.ofMillis(20), 1),
+                meterRegistry
+        );
         RedirectService serviceWithRealCaches = new RedirectServiceImpl(
                 routeSnapshotMapper,
                 realLocalCache,
@@ -843,6 +878,7 @@ class RedirectServiceCacheTest {
                 disabledRedisCache,
                 realSingleflight,
                 enabledDistributedLock,
+                realDbBacksourceLimiter,
                 FIXED_CLOCK,
                 recordedBackoffWaits::add
         );
@@ -898,6 +934,7 @@ class RedirectServiceCacheTest {
                 redisRouteCache,
                 realSingleflight,
                 routeDistributedLock,
+                routeDbBacksourceLimiter,
                 FIXED_CLOCK
         );
 
@@ -975,6 +1012,7 @@ class RedirectServiceCacheTest {
                 redisRouteCache,
                 realSingleflight,
                 routeDistributedLock,
+                routeDbBacksourceLimiter,
                 FIXED_CLOCK
         );
 
@@ -1081,6 +1119,10 @@ class RedirectServiceCacheTest {
                 realCircuitBreaker,
                 meterRegistry
         );
+        RouteDbBacksourceLimiter realDbBacksourceLimiter = new RouteDbBacksourceLimiter(
+                new DbBacksourceLimiterProperties(true, 20, Duration.ofMillis(20), 1),
+                meterRegistry
+        );
         RedirectService serviceWithRealCaches = new RedirectServiceImpl(
                 routeSnapshotMapper,
                 realLocalCache,
@@ -1088,6 +1130,7 @@ class RedirectServiceCacheTest {
                 realRedisCache,
                 realSingleflight,
                 realDistributedLock,
+                realDbBacksourceLimiter,
                 FIXED_CLOCK,
                 recordedBackoffWaits::add
         );
@@ -1140,6 +1183,7 @@ class RedirectServiceCacheTest {
                 redisRouteCache,
                 realSingleflight,
                 routeDistributedLock,
+                routeDbBacksourceLimiter,
                 FIXED_CLOCK
         );
 
@@ -1235,6 +1279,7 @@ class RedirectServiceCacheTest {
                 redisRouteCache,
                 realSingleflight,
                 routeDistributedLock,
+                routeDbBacksourceLimiter,
                 FIXED_CLOCK
         );
 
@@ -1384,6 +1429,10 @@ class RedirectServiceCacheTest {
                 openBreaker,
                 meterRegistry
         );
+        RouteDbBacksourceLimiter realDbBacksourceLimiter = new RouteDbBacksourceLimiter(
+                new DbBacksourceLimiterProperties(true, 20, Duration.ofMillis(20), 1),
+                meterRegistry
+        );
         RedirectService serviceWithOpenBreaker = new RedirectServiceImpl(
                 routeSnapshotMapper,
                 realLocalCache,
@@ -1391,6 +1440,7 @@ class RedirectServiceCacheTest {
                 realRedisCache,
                 realSingleflight,
                 realDistributedLock,
+                realDbBacksourceLimiter,
                 FIXED_CLOCK,
                 recordedBackoffWaits::add
         );
@@ -1422,6 +1472,260 @@ class RedirectServiceCacheTest {
                 .tag(RedisCircuitBreaker.OUTCOME_TAG, "short_circuited").counter().count()).isEqualTo(4.0);
         assertThat(meterRegistry.get(LocalRouteCache.REQUESTS_METRIC)
                 .tag(LocalRouteCache.RESULT_TAG, "hit").counter().count()).isEqualTo(1.0);
+        assertThat(meterRegistry.get(RouteDbBacksourceLimiter.REQUESTS_METRIC)
+                .tag(RouteDbBacksourceLimiter.RESULT_TAG, "acquired").counter().count()).isEqualTo(1.0);
+        assertThat(meterRegistry.get(RouteDbBacksourceLimiter.IN_FLIGHT_METRIC).gauge().value()).isZero();
+    }
+
+    @Test
+    void releasesDbBacksourcePermitImmediatelyAfterDatabaseQueryBeforeRedisWriteAndLockRelease() {
+        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+        RouteDbBacksourceLimiter realLimiter = new RouteDbBacksourceLimiter(
+                new DbBacksourceLimiterProperties(true, 1, Duration.ZERO, 1),
+                meterRegistry
+        );
+        RedirectService service = new RedirectServiceImpl(
+                routeSnapshotMapper,
+                localRouteCache,
+                routeBloomFilter,
+                redisRouteCache,
+                routeSingleflight,
+                routeDistributedLock,
+                realLimiter,
+                FIXED_CLOCK
+        );
+
+        RouteSnapshot expected = new RouteSnapshot(
+                70L, 80L, "Scope001", "douyin", "https://example.com/permit-scope",
+                "ACTIVE", "ACTIVE", FIXED_NOW.minusHours(1), FIXED_NOW.plusHours(1)
+        );
+        when(localRouteCache.get("Scope001")).thenReturn(Optional.empty());
+        when(localRouteCache.currentInvalidationGeneration()).thenReturn(99L);
+        when(redisRouteCache.get("Scope001")).thenReturn(Optional.empty());
+        when(routeDistributedLock.tryAcquire("Scope001"))
+                .thenReturn(RouteDistributedLock.LockAttempt.acquired("tok-scope-1"));
+
+        AtomicBoolean permitHeldDuringDbQuery = new AtomicBoolean(false);
+        AtomicBoolean permitReleasedBeforeL2Put = new AtomicBoolean(false);
+        AtomicBoolean permitReleasedBeforeL1Put = new AtomicBoolean(false);
+        AtomicBoolean permitReleasedBeforeLockRelease = new AtomicBoolean(false);
+
+        when(routeSnapshotMapper.selectByShortCode("Scope001")).thenAnswer(invocation -> {
+            permitHeldDuringDbQuery.set(realLimiter.inFlight() == 1 && realLimiter.availablePermits() == 0);
+            return expected;
+        });
+        doAnswer(invocation -> {
+            permitReleasedBeforeL2Put.set(realLimiter.inFlight() == 0 && realLimiter.availablePermits() == 1);
+            return null;
+        }).when(redisRouteCache).put(expected);
+        doAnswer(invocation -> {
+            permitReleasedBeforeL1Put.set(realLimiter.inFlight() == 0 && realLimiter.availablePermits() == 1);
+            return null;
+        }).when(localRouteCache).putIfUnchanged(expected, 99L);
+        doAnswer(invocation -> {
+            permitReleasedBeforeLockRelease.set(realLimiter.inFlight() == 0 && realLimiter.availablePermits() == 1);
+            return null;
+        }).when(routeDistributedLock).release("Scope001", "tok-scope-1");
+
+        RedirectTarget target = service.resolve("Scope001");
+
+        assertThat(target.targetUrl()).isEqualTo("https://example.com/permit-scope");
+        assertThat(permitHeldDuringDbQuery).isTrue();
+        assertThat(permitReleasedBeforeL2Put).isTrue();
+        assertThat(permitReleasedBeforeL1Put).isTrue();
+        assertThat(permitReleasedBeforeLockRelease).isTrue();
+        assertThat(realLimiter.inFlight()).isZero();
+        assertThat(realLimiter.availablePermits()).isEqualTo(1);
+        assertThat(meterRegistry.get(RouteDbBacksourceLimiter.REQUESTS_METRIC)
+                .tag(RouteDbBacksourceLimiter.RESULT_TAG, "acquired").counter().count()).isEqualTo(1.0);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void rejectsBacksourceOverloadWithoutWritingCachesOrTrippingRedisCircuitBreakerAndReleasesLock() {
+        StringRedisTemplate redisTemplate = mock(StringRedisTemplate.class);
+        ValueOperations<String, String> valueOps = mock(ValueOperations.class);
+        when(redisTemplate.opsForValue()).thenReturn(valueOps);
+        when(valueOps.get("cl:route:Over0001")).thenReturn(null);
+        when(valueOps.setIfAbsent(eq("cl:lock:route:Over0001"), anyString(), eq(Duration.ofMillis(3000))))
+                .thenReturn(true);
+        when(redisTemplate.execute(any(), eq(List.of("cl:lock:route:Over0001")), anyString()))
+                .thenReturn(1L);
+
+        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+        RedisCircuitBreaker realCircuitBreaker = new RedisCircuitBreaker(
+                new RedisCircuitBreakerProperties(true, 1, Duration.ofSeconds(10), 2),
+                meterRegistry
+        );
+        LocalRouteCache realLocalCache = new LocalRouteCache(
+                new L1RouteCacheProperties(true, 1000, 30),
+                meterRegistry
+        );
+        RouteBloomFilter disabledBloomFilter = new RouteBloomFilter(
+                redisTemplate,
+                new BloomFilterProperties(false, "cl:bloom:route", 1_000_000L, 0.01, false, 1000),
+                realCircuitBreaker,
+                meterRegistry
+        );
+        RedisRouteCache realRedisCache = new RedisRouteCache(
+                redisTemplate,
+                JsonMapper.builder().build(),
+                new L2RouteCacheProperties(true, "cl:route:", 300, 60),
+                realCircuitBreaker,
+                meterRegistry
+        );
+        RouteSingleflight realSingleflight = new RouteSingleflight(
+                new SingleflightProperties(true),
+                meterRegistry
+        );
+        RouteDistributedLock realDistributedLock = new RouteDistributedLock(
+                redisTemplate,
+                new DistributedLockProperties(true, "cl:lock:route:", 3000, 5, 30),
+                realCircuitBreaker,
+                meterRegistry
+        );
+        RouteDbBacksourceLimiter realLimiter = new RouteDbBacksourceLimiter(
+                new DbBacksourceLimiterProperties(true, 1, Duration.ZERO, 2),
+                meterRegistry
+        );
+        RedirectService service = new RedirectServiceImpl(
+                routeSnapshotMapper,
+                realLocalCache,
+                disabledBloomFilter,
+                realRedisCache,
+                realSingleflight,
+                realDistributedLock,
+                realLimiter,
+                FIXED_CLOCK
+        );
+
+        try (RouteDbBacksourceLimiter.Permit ignored = realLimiter.tryAcquire("Held0001").orElseThrow()) {
+            assertThatThrownBy(() -> service.resolve("Over0001"))
+                    .isInstanceOf(RouteBacksourceOverloadedException.class)
+                    .satisfies(ex -> {
+                        RouteBacksourceOverloadedException overloaded = (RouteBacksourceOverloadedException) ex;
+                        assertThat(overloaded.getShortCode()).isEqualTo("Over0001");
+                        assertThat(overloaded.getRetryAfterSeconds()).isEqualTo(2);
+                    });
+        }
+
+        verifyNoInteractions(routeSnapshotMapper);
+        verify(valueOps, never()).set(anyString(), anyString(), any(Duration.class));
+        assertThat(realLocalCache.get("Over0001")).isEmpty();
+        assertThat(realCircuitBreaker.state()).isEqualTo(RedisCircuitBreaker.State.CLOSED);
+        assertThat(meterRegistry.get(RedisCircuitBreaker.TRANSITIONS_METRIC)
+                .tag(RedisCircuitBreaker.FROM_TAG, "closed")
+                .tag(RedisCircuitBreaker.TO_TAG, "open").counter().count()).isZero();
+        assertThat(meterRegistry.get(RouteDistributedLock.RELEASE_REQUESTS_METRIC)
+                .tag(RouteDistributedLock.RESULT_TAG, "released").counter().count()).isEqualTo(1.0);
+        assertThat(meterRegistry.get(RouteDbBacksourceLimiter.REQUESTS_METRIC)
+                .tag(RouteDbBacksourceLimiter.RESULT_TAG, "rejected").counter().count()).isEqualTo(1.0);
+        assertThat(realLimiter.inFlight()).isZero();
+        assertThat(realLimiter.availablePermits()).isEqualTo(1);
+    }
+
+    @Test
+    void cleansUpSingleflightFutureOnBacksourceOverloadSoSubsequentRequestSucceedsOncePermitsFree() throws Exception {
+        int concurrency = 8;
+        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+        LocalRouteCache realLocalCache = new LocalRouteCache(
+                new L1RouteCacheProperties(true, 1000, 30),
+                meterRegistry
+        );
+        RouteSingleflight realSingleflight = new RouteSingleflight(
+                new SingleflightProperties(true),
+                meterRegistry
+        );
+        RouteDbBacksourceLimiter realLimiter = new RouteDbBacksourceLimiter(
+                new DbBacksourceLimiterProperties(true, 1, Duration.ZERO, 1),
+                meterRegistry
+        );
+        RouteSnapshotMapper mockedMapper = mock(RouteSnapshotMapper.class);
+        RedirectService service = new RedirectServiceImpl(
+                mockedMapper,
+                realLocalCache,
+                routeBloomFilter,
+                redisRouteCache,
+                realSingleflight,
+                routeDistributedLock,
+                realLimiter,
+                FIXED_CLOCK
+        );
+
+        CountDownLatch allReady = new CountDownLatch(concurrency);
+        CountDownLatch startGate = new CountDownLatch(1);
+        CountDownLatch l2CheckEntered = new CountDownLatch(1);
+        CountDownLatch releaseL2Check = new CountDownLatch(1);
+        AtomicBoolean firstL2Check = new AtomicBoolean(true);
+
+        when(redisRouteCache.get("Sf503A01")).thenAnswer(invocation -> {
+            if (firstL2Check.compareAndSet(true, false)) {
+                l2CheckEntered.countDown();
+                assertThat(releaseL2Check.await(5, TimeUnit.SECONDS)).isTrue();
+            }
+            return Optional.empty();
+        });
+        when(routeDistributedLock.tryAcquire("Sf503A01"))
+                .thenReturn(RouteDistributedLock.LockAttempt.acquired("tok-sf-503-1"))
+                .thenReturn(RouteDistributedLock.LockAttempt.acquired("tok-sf-503-2"));
+        RouteSnapshot recoveredSnapshot = new RouteSnapshot(
+                80L, 90L, "Sf503A01", "wechat", "https://example.com/recovered-after-503",
+                "ACTIVE", "ACTIVE", FIXED_NOW.minusHours(1), FIXED_NOW.plusHours(1)
+        );
+        when(mockedMapper.selectByShortCode("Sf503A01")).thenReturn(recoveredSnapshot);
+
+        ExecutorService executor = Executors.newFixedThreadPool(concurrency);
+        try (RouteDbBacksourceLimiter.Permit held = realLimiter.tryAcquire("HoldSf01").orElseThrow()) {
+            List<Future<RedirectTarget>> futures = new ArrayList<>(concurrency);
+            for (int i = 0; i < concurrency; i++) {
+                futures.add(executor.submit(() -> {
+                    allReady.countDown();
+                    assertThat(startGate.await(5, TimeUnit.SECONDS)).isTrue();
+                    return service.resolve("Sf503A01");
+                }));
+            }
+
+            assertThat(allReady.await(5, TimeUnit.SECONDS)).isTrue();
+            startGate.countDown();
+
+            assertThat(l2CheckEntered.await(5, TimeUnit.SECONDS)).isTrue();
+            awaitUntil(() -> meterRegistry.get(RouteSingleflight.REQUESTS_METRIC)
+                    .tag(RouteSingleflight.RESULT_TAG, "coalesced")
+                    .counter()
+                    .count() == concurrency - 1);
+
+            releaseL2Check.countDown();
+
+            for (Future<RedirectTarget> future : futures) {
+                assertThatThrownBy(() -> future.get(5, TimeUnit.SECONDS))
+                        .isInstanceOf(ExecutionException.class)
+                        .hasCauseInstanceOf(RouteBacksourceOverloadedException.class);
+            }
+
+            verifyNoInteractions(mockedMapper);
+            verify(redisRouteCache, never()).put(any());
+            verify(routeDistributedLock).release("Sf503A01", "tok-sf-503-1");
+            assertThat(realLocalCache.get("Sf503A01")).isEmpty();
+            assertThat(meterRegistry.get(RouteSingleflight.INFLIGHT_METRIC).gauge().value()).isZero();
+            assertThat(meterRegistry.get(RouteDbBacksourceLimiter.REQUESTS_METRIC)
+                    .tag(RouteDbBacksourceLimiter.RESULT_TAG, "rejected").counter().count()).isEqualTo(1.0);
+        } finally {
+            startGate.countDown();
+            releaseL2Check.countDown();
+            executor.shutdownNow();
+        }
+
+        // 许可释放后，由于 Singleflight 已在 finally 中清理失败的 Future，后续请求必须能够正常回源并成功返回
+        RedirectTarget recovered = service.resolve("Sf503A01");
+        assertThat(recovered).isEqualTo(new RedirectTarget(
+                80L, 90L, "Sf503A01", "wechat", "https://example.com/recovered-after-503"
+        ));
+        verify(mockedMapper, times(1)).selectByShortCode("Sf503A01");
+        verify(redisRouteCache, times(1)).put(recoveredSnapshot);
+        verify(routeDistributedLock).release("Sf503A01", "tok-sf-503-2");
+        assertThat(meterRegistry.get(RouteSingleflight.INFLIGHT_METRIC).gauge().value()).isZero();
+        assertThat(realLimiter.inFlight()).isZero();
+        assertThat(realLimiter.availablePermits()).isEqualTo(1);
     }
 
     private static void awaitUntil(BooleanSupplier condition) {

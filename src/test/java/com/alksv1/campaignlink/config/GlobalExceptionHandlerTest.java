@@ -1,6 +1,7 @@
 package com.alksv1.campaignlink.config;
 
 import com.alksv1.campaignlink.redirect.exception.RedirectUnavailableException;
+import com.alksv1.campaignlink.redirect.exception.RouteBacksourceOverloadedException;
 import jakarta.validation.ConstraintViolation;
 import jakarta.validation.ConstraintViolationException;
 import jakarta.validation.Validator;
@@ -76,6 +77,11 @@ class GlobalExceptionHandlerTest {
             @GetMapping("/redirect-unavailable")
             String redirectUnavailable() {
                 throw RedirectUnavailableException.campaignNotActive("PAUSED");
+            }
+
+            @GetMapping("/backsource-overloaded")
+            String backsourceOverloaded() {
+                throw new RouteBacksourceOverloadedException("Busy0001", 3);
             }
         }
 
@@ -212,5 +218,19 @@ class GlobalExceptionHandlerTest {
                 .andExpect(jsonPath("$.status").value(410))
                 .andExpect(jsonPath("$.code").value("CAMPAIGN_PAUSED"))
                 .andExpect(jsonPath("$.detail").value("活动已暂停，当前状态为 PAUSED"));
+    }
+
+    @Test
+    void returns503WithRetryAfterNoStoreAndProblemDetailForBacksourceOverloaded() throws Exception {
+        mvc.perform(get("/test/errors/backsource-overloaded"))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(header().string(HttpHeaders.RETRY_AFTER, "3"))
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
+                .andExpect(header().doesNotExist(HttpHeaders.LOCATION))
+                .andExpect(jsonPath("$.title").value("Service Unavailable"))
+                .andExpect(jsonPath("$.status").value(503))
+                .andExpect(jsonPath("$.code").value(RouteBacksourceOverloadedException.ERROR_CODE))
+                .andExpect(jsonPath("$.detail").value(RouteBacksourceOverloadedException.DEFAULT_MESSAGE));
     }
 }

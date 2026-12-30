@@ -5,6 +5,7 @@ import com.alksv1.campaignlink.campaign.mapper.CampaignMapper;
 import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RouteBloomFilter;
+import com.alksv1.campaignlink.redirect.cache.RouteDbBacksourceLimiter;
 import com.alksv1.campaignlink.redirect.cache.RouteDistributedLock;
 import com.alksv1.campaignlink.redirect.cache.RouteSingleflight;
 import com.alksv1.campaignlink.redirect.cache.RouteSnapshot;
@@ -75,6 +76,9 @@ class RedirectServiceTest {
     private RouteDistributedLock routeDistributedLock;
 
     @Autowired
+    private RouteDbBacksourceLimiter routeDbBacksourceLimiter;
+
+    @Autowired
     private RedirectService springRedirectService;
 
     private RedirectService redirectService;
@@ -88,6 +92,7 @@ class RedirectServiceTest {
                 redisRouteCache,
                 routeSingleflight,
                 routeDistributedLock,
+                routeDbBacksourceLimiter,
                 FIXED_CLOCK
         );
     }
@@ -159,6 +164,7 @@ class RedirectServiceTest {
                 redisRouteCache,
                 routeSingleflight,
                 routeDistributedLock,
+                routeDbBacksourceLimiter,
                 FIXED_CLOCK
         );
 
