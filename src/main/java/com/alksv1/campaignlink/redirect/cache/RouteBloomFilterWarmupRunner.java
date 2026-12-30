@@ -16,8 +16,8 @@ import java.util.Objects;
  * <p>
  * 启动时按主键游标分页（{@code WHERE id > afterId ORDER BY id ASC LIMIT batchSize}，每页 O(1) 索引扫描，避免深分页
  * {@code OFFSET} 退化）从数据库批量读取存量短码并写入 Redis BitMap；全部加载成功（或空库且确认 Redis 连通）后才调用
- * {@link RouteBloomFilter#markReady()} 开启拦截。若预热期间数据库或 Redis 异常，捕获并记录告警，保持 {@code ready = false}
- * （fail-open），既不阻塞应用启动，也不误拦任何已有短链。
+ * {@link RouteBloomFilter#markReady()} 写入 Redis 就绪哨兵键并开启拦截。若预热期间数据库、Redis 或哨兵键写入异常，
+ * 捕获并记录告警，保持 {@code ready = false}（fail-open），既不阻塞应用启动，也不误拦任何已有短链。
  */
 @Component
 public class RouteBloomFilterWarmupRunner implements ApplicationRunner {
@@ -91,7 +91,14 @@ public class RouteBloomFilterWarmupRunner implements ApplicationRunner {
                 return;
             }
 
-            routeBloomFilter.markReady();
+            if (!routeBloomFilter.markReady()) {
+                log.warn(
+                        "启动预热 Redis 布隆过滤器写入就绪哨兵键失败，保持 fail-open（not_ready）状态: key={}, loadedCount={}",
+                        properties.key(),
+                        loadedCount
+                );
+                return;
+            }
             log.info(
                     "启动预热 Redis 布隆过滤器完成: key={}, loadedCount={}, batches={}, bitSize={}, hashFunctions={}",
                     properties.key(),

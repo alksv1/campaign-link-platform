@@ -4,12 +4,14 @@ import com.alksv1.campaignlink.redirect.cache.BloomFilterProperties;
 import com.alksv1.campaignlink.redirect.cache.RouteBloomFilter;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.junit.jupiter.api.Test;
+import org.mockito.Answers;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.verify;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE, properties = {
         "spring.datasource.url=jdbc:h2:mem:bloom_filter_config_test;MODE=MySQL",
@@ -19,7 +21,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 })
 class BloomFilterConfigTest {
 
-    @MockitoBean
+    @MockitoBean(answers = Answers.RETURNS_DEEP_STUBS)
     private StringRedisTemplate stringRedisTemplate;
 
     @Autowired
@@ -41,9 +43,11 @@ class BloomFilterConfigTest {
         assertThat(properties.warmupBatchSize()).isEqualTo(1000);
 
         assertThat(routeBloomFilter).isNotNull();
+        assertThat(routeBloomFilter.readySentinelKey()).isEqualTo("cl:bloom:route:ready");
         assertThat(routeBloomFilter.bitSize()).isEqualTo(9_585_059L);
         assertThat(routeBloomFilter.hashFunctions()).isEqualTo(7);
         assertThat(routeBloomFilter.isReady()).isTrue();
+        verify(stringRedisTemplate.opsForValue()).set("cl:bloom:route:ready", "1");
 
         assertThat(meterRegistry.find(RouteBloomFilter.REQUESTS_METRIC)
                 .tag(RouteBloomFilter.RESULT_TAG, "passed").counter()).isNotNull();
