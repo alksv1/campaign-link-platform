@@ -722,6 +722,11 @@ class RedirectServiceCacheTest {
 
     @Test
     void restoresInterruptFlagAndFallsBackToDatabaseImmediatelyWhenBackoffWaitIsInterrupted() {
+        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+        RouteDbBacksourceLimiter realLimiter = new RouteDbBacksourceLimiter(
+                new DbBacksourceLimiterProperties(true, 1, Duration.ofMillis(20), 1),
+                meterRegistry
+        );
         RedirectService interruptingService = new RedirectServiceImpl(
                 routeSnapshotMapper,
                 localRouteCache,
@@ -729,10 +734,10 @@ class RedirectServiceCacheTest {
                 redisRouteCache,
                 routeSingleflight,
                 routeDistributedLock,
-                routeDbBacksourceLimiter,
+                realLimiter,
                 sharedCircuitBreaker,
                 Runnable::run,
-                sharedMeterRegistry,
+                meterRegistry,
                 FIXED_CLOCK,
                 waitMs -> {
                     recordedBackoffWaits.add(waitMs);
@@ -740,6 +745,11 @@ class RedirectServiceCacheTest {
                 }
         );
 
+        RouteSnapshot expectedSnapshot = new RouteSnapshot(
+                17L, 27L, "ContIn01", "weibo", "https://example.com/interrupted-db",
+                "ACTIVE", "ACTIVE", FIXED_NOW.minusDays(1), FIXED_NOW.plusDays(1)
+        );
+        AtomicBoolean interruptedDuringDbQuery = new AtomicBoolean(false);
         when(localRouteCache.lookup("ContIn01")).thenReturn(LocalRouteCache.LookupResult.miss());
         when(localRouteCache.currentInvalidationGeneration()).thenReturn(30L);
         when(redisRouteCache.get("ContIn01")).thenReturn(Optional.empty());
@@ -747,11 +757,12 @@ class RedirectServiceCacheTest {
                 .thenReturn(RouteDistributedLock.LockAttempt.contended());
         when(routeDistributedLock.retryMaxAttempts()).thenReturn(5);
         when(routeDistributedLock.retryWaitMs()).thenReturn(30L);
-        when(routeSnapshotMapper.selectByShortCode("ContIn01"))
-                .thenReturn(new RouteSnapshot(
-                        17L, 27L, "ContIn01", "weibo", "https://example.com/interrupted-db",
-                        "ACTIVE", "ACTIVE", FIXED_NOW.minusDays(1), FIXED_NOW.plusDays(1)
-                ));
+        when(routeSnapshotMapper.selectByShortCode("ContIn01")).thenAnswer(invocation -> {
+            interruptedDuringDbQuery.set(Thread.currentThread().isInterrupted());
+            assertThat(realLimiter.inFlight()).isEqualTo(1);
+            assertThat(realLimiter.availablePermits()).isZero();
+            return expectedSnapshot;
+        });
 
         try {
             RedirectTarget target = interruptingService.resolve("ContIn01");
@@ -759,15 +770,121 @@ class RedirectServiceCacheTest {
             assertThat(target).isEqualTo(new RedirectTarget(
                     17L, 27L, "ContIn01", "weibo", "https://example.com/interrupted-db"
             ));
+            assertThat(interruptedDuringDbQuery).isTrue();
             assertThat(Thread.currentThread().isInterrupted()).isTrue();
             assertThat(recordedBackoffWaits).containsExactly(30L);
             verify(routeDistributedLock, times(1)).tryAcquire("ContIn01");
             verify(routeDistributedLock, never()).release(any(), any());
             verify(routeDistributedLock, never()).recordFallback();
             verify(routeSnapshotMapper, times(1)).selectByShortCode("ContIn01");
+            verify(redisRouteCache, times(1)).put(expectedSnapshot);
+            verify(localRouteCache, times(1)).putIfUnchanged(expectedSnapshot, 30L);
+            assertThat(realLimiter.inFlight()).isZero();
+            assertThat(realLimiter.availablePermits()).isEqualTo(1);
+            assertThat(meterRegistry.get(RouteDbBacksourceLimiter.REQUESTS_METRIC)
+                    .tag(RouteDbBacksourceLimiter.RESULT_TAG, "acquired").counter().count()).isEqualTo(1.0);
+            assertThat(meterRegistry.get(RouteDbBacksourceLimiter.REQUESTS_METRIC)
+                    .tag(RouteDbBacksourceLimiter.RESULT_TAG, "interrupted").counter().count()).isZero();
+            assertThat(meterRegistry.get(RouteDbBacksourceLimiter.REQUESTS_METRIC)
+                    .tag(RouteDbBacksourceLimiter.RESULT_TAG, "rejected").counter().count()).isZero();
         } finally {
             // 清理测试线程中断标记，避免污染同一线程执行的后续测试用例
             Thread.interrupted();
+        }
+    }
+
+    @Test
+    void failsFastWithOverloadedExceptionWhenBackoffIsInterruptedAndDbPermitsAreSaturated() throws Exception {
+        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+        RouteDbBacksourceLimiter realLimiter = new RouteDbBacksourceLimiter(
+                new DbBacksourceLimiterProperties(true, 1, Duration.ofSeconds(5), 2),
+                meterRegistry
+        );
+        RedirectService interruptingService = new RedirectServiceImpl(
+                routeSnapshotMapper,
+                localRouteCache,
+                routeBloomFilter,
+                redisRouteCache,
+                routeSingleflight,
+                routeDistributedLock,
+                realLimiter,
+                sharedCircuitBreaker,
+                Runnable::run,
+                meterRegistry,
+                FIXED_CLOCK,
+                waitMs -> {
+                    recordedBackoffWaits.add(waitMs);
+                    throw new InterruptedException("simulated thread interrupt during backoff");
+                }
+        );
+
+        when(localRouteCache.lookup("ContIn02")).thenReturn(LocalRouteCache.LookupResult.miss());
+        when(localRouteCache.currentInvalidationGeneration()).thenReturn(31L);
+        when(redisRouteCache.get("ContIn02")).thenReturn(Optional.empty());
+        when(routeDistributedLock.tryAcquire("ContIn02"))
+                .thenReturn(RouteDistributedLock.LockAttempt.contended());
+        when(routeDistributedLock.retryMaxAttempts()).thenReturn(5);
+        when(routeDistributedLock.retryWaitMs()).thenReturn(30L);
+
+        CountDownLatch permitHeld = new CountDownLatch(1);
+        CountDownLatch releasePermit = new CountDownLatch(1);
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<String> permitHolder = executor.submit(() -> realLimiter.execute("HoldIn01", () -> {
+                permitHeld.countDown();
+                try {
+                    assertThat(releasePermit.await(5, TimeUnit.SECONDS)).isTrue();
+                } catch (InterruptedException interruptedException) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError("Interrupted while holding DB backsource permit", interruptedException);
+                }
+                return "held";
+            }));
+
+            assertThat(permitHeld.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(realLimiter.inFlight()).isEqualTo(1);
+            assertThat(realLimiter.availablePermits()).isZero();
+
+            try {
+                assertThatThrownBy(() -> interruptingService.resolve("ContIn02"))
+                        .isInstanceOf(RouteBacksourceOverloadedException.class)
+                        .satisfies(ex -> {
+                            RouteBacksourceOverloadedException overloaded = (RouteBacksourceOverloadedException) ex;
+                            assertThat(overloaded.getShortCode()).isEqualTo("ContIn02");
+                            assertThat(overloaded.getRetryAfterSeconds()).isEqualTo(2);
+                        });
+
+                assertThat(Thread.currentThread().isInterrupted()).isTrue();
+            } finally {
+                // 清理测试线程中断标记，避免影响后续等待持证线程释放与同线程其他用例
+                Thread.interrupted();
+            }
+
+            assertThat(recordedBackoffWaits).containsExactly(30L);
+            verify(routeDistributedLock, times(1)).tryAcquire("ContIn02");
+            verify(routeDistributedLock, never()).release(any(), any());
+            verify(routeDistributedLock, never()).recordFallback();
+            verifyNoInteractions(routeSnapshotMapper);
+            verify(redisRouteCache, never()).put(any());
+            verify(localRouteCache, never()).putIfUnchanged(any(), anyLong());
+            assertThat(meterRegistry.get(RouteDbBacksourceLimiter.REQUESTS_METRIC)
+                    .tag(RouteDbBacksourceLimiter.RESULT_TAG, "acquired").counter().count()).isEqualTo(1.0);
+            assertThat(meterRegistry.get(RouteDbBacksourceLimiter.REQUESTS_METRIC)
+                    .tag(RouteDbBacksourceLimiter.RESULT_TAG, "interrupted").counter().count()).isEqualTo(1.0);
+            assertThat(meterRegistry.get(RouteDbBacksourceLimiter.REQUESTS_METRIC)
+                    .tag(RouteDbBacksourceLimiter.RESULT_TAG, "rejected").counter().count()).isZero();
+            // 绝不能因当前线程被中断而误释放另一线程持有的 DB 回源许可
+            assertThat(realLimiter.inFlight()).isEqualTo(1);
+            assertThat(realLimiter.availablePermits()).isZero();
+
+            releasePermit.countDown();
+            assertThat(permitHolder.get(5, TimeUnit.SECONDS)).isEqualTo("held");
+            assertThat(realLimiter.inFlight()).isZero();
+            assertThat(realLimiter.availablePermits()).isEqualTo(1);
+        } finally {
+            Thread.interrupted();
+            releasePermit.countDown();
+            executor.shutdownNow();
         }
     }
 

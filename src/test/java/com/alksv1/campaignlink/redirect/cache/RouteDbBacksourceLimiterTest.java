@@ -231,6 +231,80 @@ class RouteDbBacksourceLimiterTest {
     }
 
     @Test
+    void acquiresFreePermitImmediatelyForPreInterruptedThreadWhilePreservingInterruptFlag() {
+        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+        RouteDbBacksourceLimiter limiter = new RouteDbBacksourceLimiter(
+                new DbBacksourceLimiterProperties(true, 1, Duration.ofMillis(20), 1),
+                meterRegistry
+        );
+
+        AtomicBoolean interruptedInsideLoader = new AtomicBoolean(false);
+        Thread.currentThread().interrupt();
+        try {
+            String result = limiter.execute("PreInt01", () -> {
+                interruptedInsideLoader.set(Thread.currentThread().isInterrupted());
+                assertThat(limiter.inFlight()).isEqualTo(1);
+                assertThat(limiter.availablePermits()).isZero();
+                return "acquired-while-interrupted";
+            });
+
+            assertThat(result).isEqualTo("acquired-while-interrupted");
+            assertThat(interruptedInsideLoader).isTrue();
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+            assertThat(limiter.inFlight()).isZero();
+            assertThat(limiter.availablePermits()).isEqualTo(1);
+            assertThat(meterRegistry.get(RouteDbBacksourceLimiter.IN_FLIGHT_METRIC).gauge().value()).isZero();
+            assertThat(counterCount(meterRegistry, "acquired")).isEqualTo(1.0);
+            assertThat(counterCount(meterRegistry, "interrupted")).isZero();
+            assertThat(counterCount(meterRegistry, "rejected")).isZero();
+        } finally {
+            // 清理测试线程中断标记，避免污染同一线程执行的后续测试用例
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void failsFastAndPreservesInterruptFlagWhenPreInterruptedThreadFindsZeroAvailablePermits() {
+        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+        RouteDbBacksourceLimiter limiter = new RouteDbBacksourceLimiter(
+                new DbBacksourceLimiterProperties(true, 1, Duration.ofSeconds(5), 2),
+                meterRegistry
+        );
+
+        AtomicBoolean loaderCalled = new AtomicBoolean(false);
+        try (RouteDbBacksourceLimiter.Permit ignored = limiter.tryAcquire("HoldPre1").orElseThrow()) {
+            Thread.currentThread().interrupt();
+            try {
+                assertThatThrownBy(() -> limiter.execute("PreInt02", () -> {
+                    loaderCalled.set(true);
+                    return "never-runs";
+                }))
+                        .isInstanceOf(RouteBacksourceOverloadedException.class)
+                        .satisfies(ex -> {
+                            RouteBacksourceOverloadedException overloaded = (RouteBacksourceOverloadedException) ex;
+                            assertThat(overloaded.getShortCode()).isEqualTo("PreInt02");
+                            assertThat(overloaded.getRetryAfterSeconds()).isEqualTo(2);
+                        });
+
+                assertThat(loaderCalled).isFalse();
+                assertThat(Thread.currentThread().isInterrupted()).isTrue();
+                assertThat(counterCount(meterRegistry, "acquired")).isEqualTo(1.0);
+                assertThat(counterCount(meterRegistry, "interrupted")).isEqualTo(1.0);
+                assertThat(counterCount(meterRegistry, "rejected")).isZero();
+                // 绝不能误释放由其他调用持有的信号量许可
+                assertThat(limiter.inFlight()).isEqualTo(1);
+                assertThat(limiter.availablePermits()).isZero();
+            } finally {
+                // 清理测试线程中断标记，避免污染同一线程执行的后续测试用例
+                Thread.interrupted();
+            }
+        }
+
+        assertThat(limiter.inFlight()).isZero();
+        assertThat(limiter.availablePermits()).isEqualTo(1);
+    }
+
+    @Test
     void releasesPermitAndResetsInFlightWhenLoaderThrowsException() {
         SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
         RouteDbBacksourceLimiter limiter = new RouteDbBacksourceLimiter(

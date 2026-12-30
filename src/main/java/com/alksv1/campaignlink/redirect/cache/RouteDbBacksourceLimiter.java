@@ -24,15 +24,17 @@ import java.util.function.Supplier;
  *   <li><b>非公平模式优先保障吞吐</b>：使用 {@code new Semaphore(maxConcurrent, false)}，允许刚释放许可或新到达的线程
  *       直接抢占可用许可，减少 AQS 队列频繁挂起/唤醒导致的线程上下文切换开销；在短耗时 MySQL 路由点查场景下，
  *       吞吐量显著优于公平模式，且本组件目标是有界保护数据库连接池而非严格 FIFO 排队；</li>
- *   <li><b>零阻塞或短超时快速失败</b>：当 {@code acquireTimeout} 为 {@code 0ms} 时调用无参 {@link Semaphore#tryAcquire()}
- *       立即快速失败；当为正数时调用 {@link Semaphore#tryAcquire(long, TimeUnit)} 进行有界等待，超时即快速降级，
- *       避免请求无限堆积拖垮 Tomcat 线程池；</li>
+ *   <li><b>非阻塞 fast-path 与短超时快速失败</b>：启用后一律先尝试无参 {@link Semaphore#tryAcquire()}，
+ *       无竞争时零等待直接拿证（即使调用线程已携带中断标记，也能在有空闲许可时直接通过并原样保留中断标记）；
+ *       仅在全部许可耗尽且 {@code acquireTimeout > 0} 时才调用 {@link Semaphore#tryAcquire(long, TimeUnit)} 进行有界等待，
+ *       {@code acquireTimeout == 0ms} 或等待超时均立即快速降级，避免请求无限堆积拖垮 Tomcat 线程池；</li>
  *   <li><b>严格一次性释放防许可膨胀</b>：每次成功获取许可均返回幂等 {@link Permit} 句柄，在 {@code finally} 中
  *       通过 {@link AtomicBoolean#compareAndSet(boolean, boolean)} 保证至多递减一次 {@code inFlight} 并释放一次信号量许可
  *       （且先递减 {@code inFlight} 再 {@code semaphore.release()}，避免瞬时观测到 {@code inFlight > maxConcurrent}）；
  *       无论 MySQL 查询正常返回还是抛出异常，都不会泄漏许可，也杜绝重复关闭造成的许可膨胀；</li>
- *   <li><b>中断安全语义</b>：等待许可期间若发生 {@link InterruptedException}，立刻恢复当前线程中断标记，
- *       记录 {@code result=interrupted} 指标且绝不误释放未持有的许可，直接拒绝本次回源。</li>
+ *   <li><b>中断安全语义</b>：有空闲许可时通过无参 {@link Semaphore#tryAcquire()} 直接拿证并保留线程中断标记；
+ *       仅在许可耗尽需进入有界等待且发生 {@link InterruptedException}（含已中断线程遇 0 空闲许可）时，
+ *       立刻恢复当前线程中断标记，记录 {@code result=interrupted} 指标且绝不误释放未持有的许可，直接拒绝本次回源。</li>
  * </ol>
  */
 @Component
@@ -114,22 +116,27 @@ public class RouteDbBacksourceLimiter {
             return Optional.of(NO_OP_PERMIT);
         }
 
-        boolean acquired;
-        try {
-            acquired = acquireTimeoutNanos == 0L
-                    ? semaphore.tryAcquire()
-                    : semaphore.tryAcquire(acquireTimeoutNanos, TimeUnit.NANOSECONDS);
-        } catch (InterruptedException interruptedException) {
-            Thread.currentThread().interrupt();
-            interruptedCounter.increment();
-            log.warn(
-                    "等待 MySQL 路由回源限流许可时线程被中断，快速拒绝本次回源: shortCode={}, inFlight={}, maxConcurrent={}, acquireTimeoutMs={}",
-                    shortCode,
-                    inFlight.get(),
-                    properties.maxConcurrent(),
-                    properties.acquireTimeout().toMillis()
-            );
-            return Optional.empty();
+        // 先走无参非阻塞 fast-path：无竞争热路径零等待直接拿证；
+        // 同时允许已携带中断标记的线程（如分布式锁竞争退避被中断后兜底回源）在仍有空闲许可时直接获取许可，
+        // 且原样保留 Thread.currentThread().isInterrupted() == true，避免 timed tryAcquire 在取证前先抛出 InterruptedException。
+        boolean acquired = semaphore.tryAcquire();
+        if (!acquired && acquireTimeoutNanos > 0L) {
+            try {
+                // 仅当全部许可被占满且配置了正向等待超时时才进入有界阻塞等待；
+                // 若线程已中断或等待中被中断，立刻恢复中断标记并快速拒绝（503），不继续阻塞。
+                acquired = semaphore.tryAcquire(acquireTimeoutNanos, TimeUnit.NANOSECONDS);
+            } catch (InterruptedException interruptedException) {
+                Thread.currentThread().interrupt();
+                interruptedCounter.increment();
+                log.warn(
+                        "等待 MySQL 路由回源限流许可时线程被中断，快速拒绝本次回源: shortCode={}, inFlight={}, maxConcurrent={}, acquireTimeoutMs={}",
+                        shortCode,
+                        inFlight.get(),
+                        properties.maxConcurrent(),
+                        properties.acquireTimeout().toMillis()
+                );
+                return Optional.empty();
+            }
         }
 
         if (!acquired) {
