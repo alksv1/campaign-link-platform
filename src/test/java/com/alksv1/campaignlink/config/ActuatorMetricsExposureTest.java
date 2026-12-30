@@ -1,9 +1,11 @@
 package com.alksv1.campaignlink.config;
 
+import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RedisCircuitBreaker;
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RouteBloomFilter;
 import com.alksv1.campaignlink.redirect.cache.RouteDbBacksourceLimiter;
+import com.alksv1.campaignlink.redirect.service.impl.RedirectServiceImpl;
 import com.alksv1.campaignlink.stats.service.impl.DatabaseClickEventRecorder;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -70,6 +72,11 @@ class ActuatorMetricsExposureTest {
             mvc.perform(get("/actuator/metrics"))
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$.names", hasItems(
+                            LocalRouteCache.REQUESTS_METRIC,
+                            LocalRouteCache.EVICT_REQUESTS_METRIC,
+                            LocalRouteCache.BACKFILL_SKIPPED_METRIC,
+                            LocalRouteCache.SIZE_METRIC,
+                            RedirectServiceImpl.L1_REFRESH_REQUESTS_METRIC,
                             RedisRouteCache.REQUESTS_METRIC,
                             RedisRouteCache.WRITE_FAILED_METRIC,
                             RedisRouteCache.EVICT_REQUESTS_METRIC,
@@ -83,6 +90,18 @@ class ActuatorMetricsExposureTest {
                             RouteDbBacksourceLimiter.REQUESTS_METRIC,
                             DatabaseClickEventRecorder.CLICK_RECORD_FAILED_METRIC
                     )));
+
+            mvc.perform(get("/actuator/metrics/{metric}", LocalRouteCache.REQUESTS_METRIC))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value(LocalRouteCache.REQUESTS_METRIC))
+                    .andExpect(jsonPath("$.availableTags[?(@.tag=='result')].values[*]",
+                            hasItems("hit", "stale_hit", "miss", "bypass")));
+
+            mvc.perform(get("/actuator/metrics/{metric}", RedirectServiceImpl.L1_REFRESH_REQUESTS_METRIC))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value(RedirectServiceImpl.L1_REFRESH_REQUESTS_METRIC))
+                    .andExpect(jsonPath("$.availableTags[?(@.tag=='result')].values[*]",
+                            hasItems("success", "evicted", "coalesced", "skipped_circuit_open", "rejected_queue_full", "failed")));
 
             mvc.perform(get("/actuator/metrics/{metric}", RedisRouteCache.REQUESTS_METRIC))
                     .andExpect(status().isOk())

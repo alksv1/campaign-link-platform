@@ -3,12 +3,14 @@ package com.alksv1.campaignlink.redirect;
 import com.alksv1.campaignlink.campaign.entity.Campaign;
 import com.alksv1.campaignlink.campaign.mapper.CampaignMapper;
 import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
+import com.alksv1.campaignlink.redirect.cache.RedisCircuitBreaker;
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RouteBloomFilter;
 import com.alksv1.campaignlink.redirect.cache.RouteDbBacksourceLimiter;
 import com.alksv1.campaignlink.redirect.cache.RouteDistributedLock;
 import com.alksv1.campaignlink.redirect.cache.RouteSingleflight;
 import com.alksv1.campaignlink.redirect.cache.RouteSnapshot;
+import com.alksv1.campaignlink.redirect.config.RedirectConfig;
 import com.alksv1.campaignlink.redirect.dto.RedirectTarget;
 import com.alksv1.campaignlink.redirect.exception.RedirectUnavailableException;
 import com.alksv1.campaignlink.redirect.mapper.RouteSnapshotMapper;
@@ -17,17 +19,20 @@ import com.alksv1.campaignlink.redirect.service.impl.RedirectServiceImpl;
 import com.alksv1.campaignlink.trackinglink.entity.TrackingLink;
 import com.alksv1.campaignlink.trackinglink.exception.TrackingLinkNotFoundException;
 import com.alksv1.campaignlink.trackinglink.mapper.TrackingLinkMapper;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Clock;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.concurrent.Executor;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -79,6 +84,16 @@ class RedirectServiceTest {
     private RouteDbBacksourceLimiter routeDbBacksourceLimiter;
 
     @Autowired
+    private RedisCircuitBreaker redisCircuitBreaker;
+
+    @Autowired
+    @Qualifier(RedirectConfig.L1_REFRESH_EXECUTOR_BEAN)
+    private Executor l1RefreshExecutor;
+
+    @Autowired
+    private MeterRegistry meterRegistry;
+
+    @Autowired
     private RedirectService springRedirectService;
 
     private RedirectService redirectService;
@@ -93,6 +108,9 @@ class RedirectServiceTest {
                 routeSingleflight,
                 routeDistributedLock,
                 routeDbBacksourceLimiter,
+                redisCircuitBreaker,
+                l1RefreshExecutor,
+                meterRegistry,
                 FIXED_CLOCK
         );
     }
@@ -165,6 +183,9 @@ class RedirectServiceTest {
                 routeSingleflight,
                 routeDistributedLock,
                 routeDbBacksourceLimiter,
+                redisCircuitBreaker,
+                l1RefreshExecutor,
+                meterRegistry,
                 FIXED_CLOCK
         );
 
