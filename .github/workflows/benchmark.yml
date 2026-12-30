@@ -20,8 +20,9 @@ on:
           - penetration
           - breakdown
           - all
+          - redis-outage
       cache_profile:
-        description: 'Cache and protection feature-flag preset (v0.2.0+; ignored by v0.1.0)'
+        description: 'Cache and protection feature-flag preset (v0.2.0+/v0.3.0+; unknown vars ignored by older images)'
         required: false
         default: 'default'
         type: choice
@@ -31,6 +32,9 @@ on:
           - l2-protected
           - l1-l2-unprotected
           - mysql-only
+          - bloom-off
+          - logical-expire-off
+          - fault-drill
       connections:
         description: 'Number of concurrent HTTP connections for wrk'
         required: true
@@ -55,6 +59,16 @@ on:
         description: 'Number of ACTIVE tracking links to seed'
         required: true
         default: '1000'
+        type: string
+      fault_delay_seconds:
+        description: 'Seconds into redis-outage measurement before pausing Redis (redis-outage only)'
+        required: false
+        default: '5'
+        type: string
+      fault_duration_seconds:
+        description: 'Seconds Redis remains paused during redis-outage before unpausing (redis-outage only)'
+        required: false
+        default: '15'
         type: string
 
 permissions:
@@ -81,6 +95,8 @@ jobs:
           WARMUP_SECONDS: ${{ inputs.warmup_seconds }}
           DURATION_SECONDS: ${{ inputs.duration_seconds }}
           LINK_COUNT: ${{ inputs.link_count }}
+          FAULT_DELAY_SECONDS: ${{ inputs.fault_delay_seconds }}
+          FAULT_DURATION_SECONDS: ${{ inputs.fault_duration_seconds }}
         run: |
           set -euo pipefail
 
@@ -89,12 +105,17 @@ jobs:
             exit 1
           fi
 
+          FAULT_DELAY_SECONDS="${FAULT_DELAY_SECONDS:-5}"
+          FAULT_DURATION_SECONDS="${FAULT_DURATION_SECONDS:-15}"
+
           for pair in \
             "connections:${CONNECTIONS}:1" \
             "threads:${THREADS}:1" \
             "warmup_seconds:${WARMUP_SECONDS}:0" \
             "duration_seconds:${DURATION_SECONDS}:1" \
-            "link_count:${LINK_COUNT}:1"; do
+            "link_count:${LINK_COUNT}:1" \
+            "fault_delay_seconds:${FAULT_DELAY_SECONDS}:1" \
+            "fault_duration_seconds:${FAULT_DURATION_SECONDS}:1"; do
             IFS=':' read -r name val min_val <<< "${pair}"
             if [[ ! "${val}" =~ ^[0-9]+$ ]] || [ "${val}" -lt "${min_val}" ]; then
               echo "Invalid ${name}: ${val} (must be an integer >= ${min_val})" >&2
@@ -109,7 +130,7 @@ jobs:
             all)
               SCENARIOS="uniform,hotkey,penetration,breakdown"
               ;;
-            uniform|hotkey|penetration|breakdown)
+            uniform|hotkey|penetration|breakdown|redis-outage)
               SCENARIOS="${SCENARIO_PRESET}"
               ;;
             *)
@@ -119,6 +140,19 @@ jobs:
           esac
 
           CACHE_PROFILE="${CACHE_PROFILE:-default}"
+
+          # Default v0.3.0 protection flags (aligned with docker-compose.bench.yaml)
+          CACHE_BLOOM_ENABLED="true"
+          CACHE_L1_TTL_SECONDS="30"
+          CACHE_L1_LOGICAL_EXPIRE_ENABLED="true"
+          CACHE_L1_STALE_TTL_SECONDS="300"
+          CACHE_L1_LOGICAL_TTL_JITTER_SECONDS="5"
+          CACHE_REDIS_CB_ENABLED="true"
+          CACHE_REDIS_CB_OPEN_DURATION="10s"
+          CACHE_DB_BACKSOURCE_LIMITER_ENABLED="true"
+          CACHE_DB_BACKSOURCE_LIMITER_MAX_CONCURRENT="20"
+          CACHE_DB_BACKSOURCE_LIMITER_ACQUIRE_TIMEOUT="20ms"
+
           case "${CACHE_PROFILE}" in
             default)
               CACHE_L1_ENABLED="true"
@@ -150,6 +184,32 @@ jobs:
               SINGLEFLIGHT_ENABLED="false"
               CACHE_LOCK_ENABLED="false"
               ;;
+            bloom-off)
+              CACHE_L1_ENABLED="true"
+              CACHE_L2_ENABLED="true"
+              SINGLEFLIGHT_ENABLED="true"
+              CACHE_LOCK_ENABLED="true"
+              CACHE_BLOOM_ENABLED="false"
+              ;;
+            logical-expire-off)
+              CACHE_L1_ENABLED="true"
+              CACHE_L2_ENABLED="true"
+              SINGLEFLIGHT_ENABLED="true"
+              CACHE_LOCK_ENABLED="true"
+              CACHE_L1_LOGICAL_EXPIRE_ENABLED="false"
+              ;;
+            fault-drill)
+              CACHE_L1_ENABLED="true"
+              CACHE_L2_ENABLED="true"
+              SINGLEFLIGHT_ENABLED="true"
+              CACHE_LOCK_ENABLED="true"
+              CACHE_L1_TTL_SECONDS="5"
+              CACHE_L1_LOGICAL_TTL_JITTER_SECONDS="0"
+              CACHE_L1_STALE_TTL_SECONDS="300"
+              CACHE_REDIS_CB_OPEN_DURATION="5s"
+              CACHE_DB_BACKSOURCE_LIMITER_MAX_CONCURRENT="10"
+              CACHE_DB_BACKSOURCE_LIMITER_ACQUIRE_TIMEOUT="20ms"
+              ;;
             *)
               echo "Unsupported cache_profile: ${CACHE_PROFILE}" >&2
               exit 1
@@ -169,19 +229,32 @@ jobs:
             printf 'APP_IMAGE=%s\n' "${APP_IMAGE}"
             printf 'SCENARIOS=%s\n' "${SCENARIOS}"
             printf 'CACHE_PROFILE=%s\n' "${CACHE_PROFILE}"
+            printf 'FAULT_DELAY_SECONDS=%s\n' "${FAULT_DELAY_SECONDS}"
+            printf 'FAULT_DURATION_SECONDS=%s\n' "${FAULT_DURATION_SECONDS}"
             printf 'CACHE_L1_ENABLED=%s\n' "${CACHE_L1_ENABLED}"
+            printf 'CACHE_L1_TTL_SECONDS=%s\n' "${CACHE_L1_TTL_SECONDS}"
+            printf 'CACHE_L1_LOGICAL_EXPIRE_ENABLED=%s\n' "${CACHE_L1_LOGICAL_EXPIRE_ENABLED}"
+            printf 'CACHE_L1_STALE_TTL_SECONDS=%s\n' "${CACHE_L1_STALE_TTL_SECONDS}"
+            printf 'CACHE_L1_LOGICAL_TTL_JITTER_SECONDS=%s\n' "${CACHE_L1_LOGICAL_TTL_JITTER_SECONDS}"
             printf 'CACHE_L2_ENABLED=%s\n' "${CACHE_L2_ENABLED}"
             printf 'SINGLEFLIGHT_ENABLED=%s\n' "${SINGLEFLIGHT_ENABLED}"
             printf 'CACHE_LOCK_ENABLED=%s\n' "${CACHE_LOCK_ENABLED}"
+            printf 'CACHE_BLOOM_ENABLED=%s\n' "${CACHE_BLOOM_ENABLED}"
+            printf 'CACHE_REDIS_CB_ENABLED=%s\n' "${CACHE_REDIS_CB_ENABLED}"
+            printf 'CACHE_REDIS_CB_OPEN_DURATION=%s\n' "${CACHE_REDIS_CB_OPEN_DURATION}"
+            printf 'CACHE_DB_BACKSOURCE_LIMITER_ENABLED=%s\n' "${CACHE_DB_BACKSOURCE_LIMITER_ENABLED}"
+            printf 'CACHE_DB_BACKSOURCE_LIMITER_MAX_CONCURRENT=%s\n' "${CACHE_DB_BACKSOURCE_LIMITER_MAX_CONCURRENT}"
+            printf 'CACHE_DB_BACKSOURCE_LIMITER_ACQUIRE_TIMEOUT=%s\n' "${CACHE_DB_BACKSOURCE_LIMITER_ACQUIRE_TIMEOUT}"
           } >> "${GITHUB_ENV}"
           {
             printf 'safe_image_tag=%s\n' "${SAFE_IMAGE_TAG}"
             printf 'cache_profile=%s\n' "${CACHE_PROFILE}"
+            printf 'scenario_preset=%s\n' "${SCENARIO_PRESET}"
           } >> "${GITHUB_OUTPUT}"
 
           echo "Resolved APP_IMAGE=${APP_IMAGE}"
-          echo "Resolved SCENARIOS=${SCENARIOS}"
-          echo "Resolved CACHE_PROFILE=${CACHE_PROFILE} (L1=${CACHE_L1_ENABLED}, L2=${CACHE_L2_ENABLED}, SF=${SINGLEFLIGHT_ENABLED}, LOCK=${CACHE_LOCK_ENABLED})"
+          echo "Resolved SCENARIOS=${SCENARIOS} (fault_delay=${FAULT_DELAY_SECONDS}s, fault_duration=${FAULT_DURATION_SECONDS}s)"
+          echo "Resolved CACHE_PROFILE=${CACHE_PROFILE} (L1=${CACHE_L1_ENABLED}, L1_TTL=${CACHE_L1_TTL_SECONDS}s, LOGICAL_EXPIRE=${CACHE_L1_LOGICAL_EXPIRE_ENABLED}, L2=${CACHE_L2_ENABLED}, SF=${SINGLEFLIGHT_ENABLED}, LOCK=${CACHE_LOCK_ENABLED}, BLOOM=${CACHE_BLOOM_ENABLED}, CB_OPEN=${CACHE_REDIS_CB_OPEN_DURATION}, DB_MAX_CONC=${CACHE_DB_BACKSOURCE_LIMITER_MAX_CONCURRENT})"
 
       - name: Install wrk
         run: |
@@ -266,6 +339,8 @@ jobs:
             --connections "${CONNECTIONS}" \
             --warmup "${WARMUP_SECONDS}" \
             --duration "${DURATION_SECONDS}" \
+            --fault-delay "${FAULT_DELAY_SECONDS}" \
+            --fault-duration "${FAULT_DURATION_SECONDS}" \
             --compose-file "scripts/bench/docker-compose.bench.yaml" \
             --image-tag "${IMAGE_TAG}" \
             --output-dir "bench-results"
@@ -290,7 +365,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: benchmark-results-${{ steps.config.outputs.safe_image_tag || 'unknown' }}-${{ steps.config.outputs.cache_profile || 'default' }}-${{ inputs.scenario }}
+          name: benchmark-results-${{ steps.config.outputs.safe_image_tag || 'unknown' }}-${{ steps.config.outputs.cache_profile || 'default' }}-${{ steps.config.outputs.scenario_preset || 'baseline' }}
           path: bench-results/**
           retention-days: 30
           if-no-files-found: warn

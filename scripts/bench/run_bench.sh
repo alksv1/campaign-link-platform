@@ -13,16 +13,33 @@ CONNECTIONS="100"
 WARMUP="10"
 DURATION="30"
 BREAKDOWN_INTERVAL="2"
+FAULT_DELAY="5"
+FAULT_DURATION="15"
 COMPOSE_FILE="${SCRIPT_DIR}/docker-compose.bench.yaml"
 IMAGE_TAG="unknown"
 OUTPUT_DIR="bench-results"
-HOT_COUNT="${HOT_COUNT:-2}"
+
+HOT_COUNT_EXPLICIT="false"
+if [ -n "${HOT_COUNT+x}" ] && [ -n "${HOT_COUNT}" ]; then
+  HOT_COUNT_EXPLICIT="true"
+else
+  HOT_COUNT="2"
+fi
+OUTAGE_DEFAULT_HOT_COUNT="50"
+HOT_RATIO="${HOT_RATIO:-80}"
+MISS_RATIO="${MISS_RATIO:-5}"
 
 INVALIDATOR_PID=""
+FAULT_INJECTOR_PID=""
+WRK_PID=""
 STATS_PID=""
+REDIS_OUTAGE_TARGET_CONTAINER=""
 STATS_SECTION_FILE=""
 TELEMETRY_SECTION_FILE=""
+RESILIENCE_SECTION_FILE=""
+FAULT_TIMELINE_SECTION_FILE=""
 BREAKDOWN_WAVE_FILE=""
+FAULT_LOG_FILE=""
 
 usage() {
   cat <<'EOF'
@@ -33,16 +50,20 @@ Options:
   --codes-file <path>          Path to seeded short codes file (default: short_codes.txt)
   --meta-file <path>           Optional path to seed_meta.json with hotLinks for breakdown invalidation
   --cache-profile <name>       Cache profile label recorded in summary report (default: default)
-  --scenarios <list>           Comma-separated scenarios: uniform,hotkey,penetration,breakdown (default: uniform,hotkey)
+  --scenarios <list>           Comma-separated scenarios: uniform,hotkey,penetration,breakdown,redis-outage
+                               (default: uniform,hotkey)
   --threads <n>                wrk threads (default: 4)
   --connections <n>            wrk concurrent connections (default: 100)
   --warmup <sec>               Warmup duration in seconds (default: 10)
-  --duration <sec>             Formal sampling duration in seconds (default: 30)
+  --duration <sec>             Formal sampling duration in seconds (default: 30; >=35s recommended for redis-outage)
   --breakdown-interval <sec>   Seconds between hotspot invalidation waves during breakdown (default: 2)
-  --compose-file <path>        Docker Compose file for MySQL/Redis/app metrics (default: scripts/bench/docker-compose.bench.yaml)
+  --fault-delay <sec>          Seconds into redis-outage measurement before pausing Redis (default: 5)
+  --fault-duration <sec>       Seconds Redis remains paused during redis-outage before unpausing (default: 15)
+  --compose-file <path>        Docker Compose file for MySQL/Redis/app metrics
+                               (default: scripts/bench/docker-compose.bench.yaml)
   --image-tag <tag>            Image tag label recorded in summary report (default: unknown)
   --output-dir <dir>           Directory for raw logs and summary.md (default: bench-results)
-  --hot-count <n>              Number of hot short codes for hotkey/penetration/breakdown (default: 2)
+  --hot-count <n>              Number of hot short codes (default: 2; 50 for redis-outage unless explicitly set)
   -h, --help                   Show this help message
 EOF
 }
@@ -89,6 +110,14 @@ while [ "$#" -gt 0 ]; do
       BREAKDOWN_INTERVAL="$2"
       shift 2
       ;;
+    --fault-delay)
+      FAULT_DELAY="$2"
+      shift 2
+      ;;
+    --fault-duration)
+      FAULT_DURATION="$2"
+      shift 2
+      ;;
     --compose-file)
       COMPOSE_FILE="$2"
       shift 2
@@ -103,6 +132,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     --hot-count)
       HOT_COUNT="$2"
+      HOT_COUNT_EXPLICIT="true"
       shift 2
       ;;
     -h|--help)
@@ -137,6 +167,18 @@ detect_python() {
   printf ''
 }
 
+resolve_lua_script() {
+  local scenario="$1"
+  case "${scenario}" in
+    redis-outage)
+      printf '%s/redis_outage.lua' "${SCRIPT_DIR}"
+      ;;
+    *)
+      printf '%s/%s.lua' "${SCRIPT_DIR}" "${scenario}"
+      ;;
+  esac
+}
+
 PYTHON_BIN="$(detect_python)"
 
 if ! command -v wrk >/dev/null 2>&1; then
@@ -169,6 +211,16 @@ if ! is_uint "${BREAKDOWN_INTERVAL}" || [ "${BREAKDOWN_INTERVAL}" -lt 1 ]; then
   exit 1
 fi
 
+if ! is_uint "${FAULT_DELAY}" || [ "${FAULT_DELAY}" -lt 1 ]; then
+  echo "Error: --fault-delay must be a positive integer (got: ${FAULT_DELAY})." >&2
+  exit 1
+fi
+
+if ! is_uint "${FAULT_DURATION}" || [ "${FAULT_DURATION}" -lt 1 ]; then
+  echo "Error: --fault-duration must be a positive integer (got: ${FAULT_DURATION})." >&2
+  exit 1
+fi
+
 if ! is_uint "${HOT_COUNT}" || [ "${HOT_COUNT}" -lt 1 ]; then
   echo "Error: --hot-count must be a positive integer (got: ${HOT_COUNT})." >&2
   exit 1
@@ -191,22 +243,39 @@ if [ "${#SCENARIO_LIST[@]}" -eq 0 ]; then
   exit 1
 fi
 
+HAS_REDIS_OUTAGE="false"
 for raw_scenario in "${SCENARIO_LIST[@]}"; do
   scenario="$(printf '%s' "${raw_scenario}" | tr -d '[:space:]')"
   case "${scenario}" in
     uniform|hotkey|penetration|breakdown) ;;
+    redis-outage)
+      HAS_REDIS_OUTAGE="true"
+      ;;
     *)
-      echo "Error: unsupported scenario '${scenario}'. Allowed: uniform, hotkey, penetration, breakdown." >&2
+      echo "Error: unsupported scenario '${scenario}'. Allowed: uniform, hotkey, penetration, breakdown, redis-outage." >&2
       exit 1
       ;;
   esac
-  if [ ! -f "${SCRIPT_DIR}/${scenario}.lua" ]; then
-    echo "Error: Lua script not found: ${SCRIPT_DIR}/${scenario}.lua" >&2
+  lua_path="$(resolve_lua_script "${scenario}")"
+  if [ ! -f "${lua_path}" ]; then
+    echo "Error: Lua script not found: ${lua_path}" >&2
     exit 1
   fi
 done
 
 mkdir -p "${OUTPUT_DIR}"
+
+ensure_redis_unpaused() {
+  local cid="${1:-${REDIS_OUTAGE_TARGET_CONTAINER}}"
+  if [ -z "${cid}" ] || ! command -v docker >/dev/null 2>&1; then
+    return 0
+  fi
+  local paused
+  paused="$(docker inspect -f '{{.State.Paused}}' "${cid}" 2>/dev/null | tr -d '\r[:space:]' || true)"
+  if [ "${paused}" = "true" ] || [ -z "${paused}" ]; then
+    docker unpause "${cid}" >/dev/null 2>&1 || true
+  fi
+}
 
 stop_breakdown_invalidator() {
   if [ -n "${INVALIDATOR_PID}" ]; then
@@ -216,9 +285,27 @@ stop_breakdown_invalidator() {
   fi
 }
 
+stop_fault_injector() {
+  if [ -n "${FAULT_INJECTOR_PID}" ]; then
+    kill "${FAULT_INJECTOR_PID}" 2>/dev/null || true
+    wait "${FAULT_INJECTOR_PID}" 2>/dev/null || true
+    FAULT_INJECTOR_PID=""
+  fi
+  if [ -n "${REDIS_OUTAGE_TARGET_CONTAINER}" ]; then
+    ensure_redis_unpaused "${REDIS_OUTAGE_TARGET_CONTAINER}"
+  fi
+}
+
 cleanup() {
   local exit_code=$?
+  if [ -n "${WRK_PID}" ]; then
+    kill "${WRK_PID}" 2>/dev/null || true
+    wait "${WRK_PID}" 2>/dev/null || true
+    WRK_PID=""
+  fi
   stop_breakdown_invalidator
+  stop_fault_injector
+  REDIS_OUTAGE_TARGET_CONTAINER=""
   if [ -n "${STATS_PID}" ]; then
     kill "${STATS_PID}" 2>/dev/null || true
     wait "${STATS_PID}" 2>/dev/null || true
@@ -230,8 +317,17 @@ cleanup() {
   if [ -n "${TELEMETRY_SECTION_FILE}" ]; then
     rm -f "${TELEMETRY_SECTION_FILE}"
   fi
+  if [ -n "${RESILIENCE_SECTION_FILE}" ]; then
+    rm -f "${RESILIENCE_SECTION_FILE}"
+  fi
+  if [ -n "${FAULT_TIMELINE_SECTION_FILE}" ]; then
+    rm -f "${FAULT_TIMELINE_SECTION_FILE}"
+  fi
   if [ -n "${BREAKDOWN_WAVE_FILE}" ]; then
     rm -f "${BREAKDOWN_WAVE_FILE}"
+  fi
+  if [ -n "${FAULT_LOG_FILE}" ]; then
+    rm -f "${FAULT_LOG_FILE}"
   fi
   return "${exit_code}"
 }
@@ -259,21 +355,46 @@ get_mysql_counters() {
   '
 }
 
+get_redis_container_id() {
+  if [ ! -f "${COMPOSE_FILE}" ] || ! command -v docker >/dev/null 2>&1; then
+    printf ''
+    return 0
+  fi
+  docker compose -f "${COMPOSE_FILE}" ps -q redis 2>/dev/null | head -n 1 | tr -d '\r[:space:]' || true
+}
+
 get_redis_commands() {
   if [ ! -f "${COMPOSE_FILE}" ] || ! command -v docker >/dev/null 2>&1; then
     printf ''
     return 0
   fi
-  docker compose -f "${COMPOSE_FILE}" exec -T redis redis-cli INFO stats \
-    2>/dev/null | tr -d '\r' | awk -F: '$1 == "total_commands_processed" {print $2; exit}' || true
+  local redis_cid
+  redis_cid="$(get_redis_container_id)"
+  if [ -n "${redis_cid}" ]; then
+    local paused
+    paused="$(docker inspect -f '{{.State.Paused}}' "${redis_cid}" 2>/dev/null | tr -d '\r[:space:]' || true)"
+    if [ "${paused}" = "true" ]; then
+      printf ''
+      return 0
+    fi
+  fi
+
+  local raw=""
+  if command -v timeout >/dev/null 2>&1; then
+    raw="$(timeout 5 docker compose -f "${COMPOSE_FILE}" exec -T redis redis-cli INFO stats 2>/dev/null || true)"
+  else
+    raw="$(docker compose -f "${COMPOSE_FILE}" exec -T redis redis-cli INFO stats 2>/dev/null || true)"
+  fi
+  printf '%s\n' "${raw}" | tr -d '\r' | awk -F: '$1 == "total_commands_processed" {print $2; exit}' || true
 }
 
 extract_hot_link_ids() {
+  local limit="${1:-${HOT_COUNT}}"
   if [ -z "${META_FILE}" ] || [ ! -f "${META_FILE}" ]; then
     return 0
   fi
   if command -v jq >/dev/null 2>&1; then
-    jq -r --argjson n "${HOT_COUNT}" \
+    jq -r --argjson n "${limit}" \
       '(.hotLinks // [])[:$n] | map(.id | select(. != null)) | .[]' \
       "${META_FILE}" 2>/dev/null | tr -d '\r' || true
     return 0
@@ -290,12 +411,13 @@ try:
             print(int(item["id"]))
 except Exception:
     pass
-' "${META_FILE}" "${HOT_COUNT}" 2>/dev/null | tr -d '\r' || true
+' "${META_FILE}" "${limit}" 2>/dev/null | tr -d '\r' || true
   fi
 }
 
 extract_hot_short_codes() {
-  tr -d '\r' < "${CODES_FILE}" | awk -v n="${HOT_COUNT}" '
+  local limit="${1:-${HOT_COUNT}}"
+  tr -d '\r' < "${CODES_FILE}" | awk -v n="${limit}" '
     NF {
       gsub(/^[[:space:]]+|[[:space:]]+$/, "", $0);
       if (length($0) > 0) {
@@ -305,6 +427,214 @@ extract_hot_short_codes() {
       }
     }
   '
+}
+
+warm_hot_codes_only() {
+  local limit="$1"
+  local warmup_log="$2"
+  local base="${BASE_URL%/}"
+  local hot_codes=()
+  local code
+
+  while IFS= read -r code; do
+    [ -n "${code}" ] && hot_codes+=("${code}")
+  done <<< "$(extract_hot_short_codes "${limit}")"
+
+  local total="${#hot_codes[@]}"
+  if [ "${total}" -eq 0 ]; then
+    printf 'Targeted hot-set warmup skipped: no codes available.\n' > "${warmup_log}"
+    return 0
+  fi
+
+  local ok_302=0
+  local other_cnt=0
+  if command -v curl >/dev/null 2>&1; then
+    local batch_urls=()
+    local status_line
+    for code in "${hot_codes[@]}"; do
+      batch_urls+=("${base}/r/${code}")
+      if [ "${#batch_urls[@]}" -ge 50 ]; then
+        while IFS= read -r status_line; do
+          [ -z "${status_line}" ] && continue
+          if [ "${status_line}" = "302" ]; then
+            ok_302=$(( ok_302 + 1 ))
+          else
+            other_cnt=$(( other_cnt + 1 ))
+          fi
+        done <<< "$(curl -sS -o /dev/null -w '%{http_code}\n' \
+          --connect-timeout 2 --max-time 10 \
+          -A "CampaignLink-Bench-RedisOutage-Warmup/1.0" \
+          "${batch_urls[@]}" 2>/dev/null || true)"
+        batch_urls=()
+      fi
+    done
+    if [ "${#batch_urls[@]}" -gt 0 ]; then
+      while IFS= read -r status_line; do
+        [ -z "${status_line}" ] && continue
+        if [ "${status_line}" = "302" ]; then
+          ok_302=$(( ok_302 + 1 ))
+        else
+          other_cnt=$(( other_cnt + 1 ))
+        fi
+      done <<< "$(curl -sS -o /dev/null -w '%{http_code}\n' \
+        --connect-timeout 2 --max-time 10 \
+        -A "CampaignLink-Bench-RedisOutage-Warmup/1.0" \
+        "${batch_urls[@]}" 2>/dev/null || true)"
+    fi
+  elif [ -n "${PYTHON_BIN}" ]; then
+    local py_out
+    py_out="$("${PYTHON_BIN}" -c '
+import sys, urllib.request, urllib.error
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+opener = urllib.request.build_opener(NoRedirect)
+base = sys.argv[1]
+codes = sys.argv[2:]
+ok = 0
+other = 0
+for c in codes:
+    req = urllib.request.Request(f"{base}/r/{c}", headers={"User-Agent": "CampaignLink-Bench-RedisOutage-Warmup/1.0"})
+    try:
+        resp = opener.open(req, timeout=5)
+        code = resp.getcode()
+    except urllib.error.HTTPError as e:
+        code = e.code
+    except Exception:
+        code = 0
+    if code == 302:
+        ok += 1
+    else:
+        other += 1
+print(f"{ok}|{other}")
+' "${base}" "${hot_codes[@]}" 2>/dev/null || true)"
+    IFS='|' read -r ok_302 other_cnt <<< "${py_out:-0|0}"
+    ok_302="${ok_302:-0}"
+    other_cnt="${other_cnt:-0}"
+  fi
+
+  {
+    printf 'Targeted hot-set warmup (L1 hot set only; cold tail untouched)\n'
+    printf 'HOT_COUNT=%s\n' "${total}"
+    printf 'WARMED_302=%s\n' "${ok_302}"
+    printf 'WARMED_OTHER=%s\n' "${other_cnt}"
+  } > "${warmup_log}"
+
+  echo "[redis-outage] Targeted hot-set warmup complete: ${ok_302}/${total} hot codes returned HTTP 302 (other=${other_cnt}; cold tail untouched)."
+}
+
+compute_fault_schedule() {
+  local duration="$1"
+  local req_delay="$2"
+  local req_fault="$3"
+  local eff_delay="${req_delay}"
+  local eff_fault="${req_fault}"
+  local clamped="false"
+
+  if [ $(( req_delay + req_fault )) -ge "${duration}" ]; then
+    clamped="true"
+    if [ "${duration}" -ge 3 ]; then
+      local min_recovery=1
+      if [ "${duration}" -ge 9 ]; then
+        min_recovery=$(( duration / 3 ))
+      fi
+      local budget=$(( duration - min_recovery ))
+      if [ "${eff_delay}" -ge "${budget}" ]; then
+        eff_delay=$(( budget / 3 ))
+        if [ "${eff_delay}" -lt 1 ]; then
+          eff_delay=1
+        fi
+      fi
+      eff_fault=$(( budget - eff_delay ))
+      if [ "${eff_fault}" -lt 1 ]; then
+        eff_fault=1
+      fi
+    elif [ "${duration}" -eq 2 ]; then
+      eff_delay=1
+      eff_fault=1
+    else
+      eff_delay=0
+      eff_fault=1
+    fi
+  fi
+
+  local eff_recovery=$(( duration - eff_delay - eff_fault ))
+  if [ "${eff_recovery}" -lt 0 ]; then
+    eff_recovery=0
+  fi
+
+  printf '%s|%s|%s|%s' "${eff_delay}" "${eff_fault}" "${eff_recovery}" "${clamped}"
+}
+
+run_redis_fault_injector() {
+  local redis_cid="$1"
+  local delay_sec="$2"
+  local fault_sec="$3"
+  local log_file="$4"
+  local sleep_pid=""
+  local is_paused="false"
+
+  set +e
+  trap '
+    if [ -n "${sleep_pid}" ]; then
+      kill "${sleep_pid}" 2>/dev/null || true
+    fi
+    if [ "${is_paused}" = "true" ]; then
+      docker unpause "${redis_cid}" >/dev/null 2>&1 || true
+      printf "UNPAUSE_UTC=%s\nUNPAUSE_STATUS=trap_recovered\n" "$(date -u "+%Y-%m-%d %H:%M:%S UTC")" >> "${log_file}"
+    fi
+    exit 0
+  ' TERM INT
+
+  : > "${log_file}"
+
+  if [ "${delay_sec}" -gt 0 ]; then
+    sleep "${delay_sec}" &
+    sleep_pid=$!
+    wait "${sleep_pid}" 2>/dev/null || exit 0
+    sleep_pid=""
+  fi
+
+  local pause_utc
+  pause_utc="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+  if docker pause "${redis_cid}" >/dev/null 2>&1; then
+    is_paused="true"
+    printf 'PAUSE_UTC=%s\nPAUSE_STATUS=ok\n' "${pause_utc}" >> "${log_file}"
+    echo "[redis-outage] Fault injected at ${pause_utc}: docker pause ${redis_cid} (holding for ${fault_sec}s)..."
+  else
+    printf 'PAUSE_UTC=%s\nPAUSE_STATUS=failed\n' "${pause_utc}" >> "${log_file}"
+    echo "[redis-outage] Warning: docker pause ${redis_cid} failed at ${pause_utc}." >&2
+    exit 0
+  fi
+
+  if [ "${fault_sec}" -gt 0 ]; then
+    sleep "${fault_sec}" &
+    sleep_pid=$!
+    wait "${sleep_pid}" 2>/dev/null
+    local wait_rc=$?
+    sleep_pid=""
+    if [ "${wait_rc}" -ne 0 ]; then
+      if [ "${is_paused}" = "true" ]; then
+        docker unpause "${redis_cid}" >/dev/null 2>&1 || true
+        is_paused="false"
+        printf 'UNPAUSE_UTC=%s\nUNPAUSE_STATUS=interrupted_recovered\n' "$(date -u '+%Y-%m-%d %H:%M:%S UTC')" >> "${log_file}"
+      fi
+      exit 0
+    fi
+  fi
+
+  local unpause_utc
+  unpause_utc="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+  if docker unpause "${redis_cid}" >/dev/null 2>&1; then
+    is_paused="false"
+    printf 'UNPAUSE_UTC=%s\nUNPAUSE_STATUS=ok\n' "${unpause_utc}" >> "${log_file}"
+    echo "[redis-outage] Fault cleared at ${unpause_utc}: docker unpause ${redis_cid}."
+  else
+    printf 'UNPAUSE_UTC=%s\nUNPAUSE_STATUS=failed\n' "${unpause_utc}" >> "${log_file}"
+    echo "[redis-outage] Warning: docker unpause ${redis_cid} returned non-zero at ${unpause_utc}." >&2
+  fi
 }
 
 parse_metric_json_value() {
@@ -351,16 +681,21 @@ except Exception:
 
 query_actuator_metric() {
   local metric_name="$1"
-  local tag="${2:-}"
+  shift
   if ! command -v curl >/dev/null 2>&1; then
     printf ''
     return 0
   fi
   local base="${BASE_URL%/}"
   local url="${base}/actuator/metrics/${metric_name}"
-  if [ -n "${tag}" ]; then
-    url="${url}?tag=${tag}"
-  fi
+  local sep="?"
+  local tag
+  for tag in "$@"; do
+    if [ -n "${tag}" ]; then
+      url="${url}${sep}tag=${tag}"
+      sep="&"
+    fi
+  done
   local payload
   payload="$(curl -fsS --connect-timeout 2 --max-time 3 "${url}" 2>/dev/null || true)"
   if [ -z "${payload}" ]; then
@@ -371,13 +706,14 @@ query_actuator_metric() {
 }
 
 capture_cache_metrics() {
-  local l1_hit l1_miss l1_bypass
-  local bloom_passed bloom_rejected bloom_bypass bloom_not_ready bloom_error
+  local l1_hit l1_stale_hit l1_miss l1_bypass
+  local bloom_passed bloom_rejected bloom_bypass bloom_not_ready bloom_cb_open bloom_error
   local l2_hit l2_miss l2_bypass l2_error
   local sf_leader sf_coalesced sf_bypass
   local lock_acquired lock_contended lock_bypass lock_error lock_fallback
 
   l1_hit="$(query_actuator_metric "campaignlink.cache.l1.requests" "result:hit")"
+  l1_stale_hit="$(query_actuator_metric "campaignlink.cache.l1.requests" "result:stale_hit")"
   l1_miss="$(query_actuator_metric "campaignlink.cache.l1.requests" "result:miss")"
   l1_bypass="$(query_actuator_metric "campaignlink.cache.l1.requests" "result:bypass")"
 
@@ -385,6 +721,7 @@ capture_cache_metrics() {
   bloom_rejected="$(query_actuator_metric "campaignlink.cache.bloom.requests" "result:rejected")"
   bloom_bypass="$(query_actuator_metric "campaignlink.cache.bloom.requests" "result:bypass")"
   bloom_not_ready="$(query_actuator_metric "campaignlink.cache.bloom.requests" "result:not_ready")"
+  bloom_cb_open="$(query_actuator_metric "campaignlink.cache.bloom.requests" "result:circuit_open")"
   bloom_error="$(query_actuator_metric "campaignlink.cache.bloom.requests" "result:error")"
 
   l2_hit="$(query_actuator_metric "campaignlink.cache.l2.requests" "result:hit")"
@@ -400,14 +737,50 @@ capture_cache_metrics() {
   lock_contended="$(query_actuator_metric "campaignlink.cache.lock.acquire.requests" "result:contended")"
   lock_bypass="$(query_actuator_metric "campaignlink.cache.lock.acquire.requests" "result:bypass")"
   lock_error="$(query_actuator_metric "campaignlink.cache.lock.acquire.requests" "result:error")"
-  lock_fallback="$(query_actuator_metric "campaignlink.cache.lock.fallback" "")"
+  lock_fallback="$(query_actuator_metric "campaignlink.cache.lock.fallback")"
 
-  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
-    "${l1_hit}" "${l1_miss}" "${l1_bypass}" \
-    "${bloom_passed}" "${bloom_rejected}" "${bloom_bypass}" "${bloom_not_ready}" "${bloom_error}" \
+  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
+    "${l1_hit}" "${l1_stale_hit}" "${l1_miss}" "${l1_bypass}" \
+    "${bloom_passed}" "${bloom_rejected}" "${bloom_bypass}" "${bloom_not_ready}" "${bloom_cb_open}" "${bloom_error}" \
     "${l2_hit}" "${l2_miss}" "${l2_bypass}" "${l2_error}" \
     "${sf_leader}" "${sf_coalesced}" "${sf_bypass}" \
     "${lock_acquired}" "${lock_contended}" "${lock_bypass}" "${lock_error}" "${lock_fallback}"
+}
+
+capture_resilience_metrics() {
+  local ref_ok ref_evict ref_coal ref_skip_cb ref_qfull ref_fail
+  local cb_perm cb_probe cb_short cb_bypass
+  local cb_c2o cb_o2ho cb_ho2c cb_ho2o cb_state
+  local db_acq db_rej db_intr db_bypass
+
+  ref_ok="$(query_actuator_metric "campaignlink.cache.l1.refresh.requests" "result:success")"
+  ref_evict="$(query_actuator_metric "campaignlink.cache.l1.refresh.requests" "result:evicted")"
+  ref_coal="$(query_actuator_metric "campaignlink.cache.l1.refresh.requests" "result:coalesced")"
+  ref_skip_cb="$(query_actuator_metric "campaignlink.cache.l1.refresh.requests" "result:skipped_circuit_open")"
+  ref_qfull="$(query_actuator_metric "campaignlink.cache.l1.refresh.requests" "result:rejected_queue_full")"
+  ref_fail="$(query_actuator_metric "campaignlink.cache.l1.refresh.requests" "result:failed")"
+
+  cb_perm="$(query_actuator_metric "campaignlink.cache.redis.circuit_breaker.calls" "outcome:permitted")"
+  cb_probe="$(query_actuator_metric "campaignlink.cache.redis.circuit_breaker.calls" "outcome:probe_permitted")"
+  cb_short="$(query_actuator_metric "campaignlink.cache.redis.circuit_breaker.calls" "outcome:short_circuited")"
+  cb_bypass="$(query_actuator_metric "campaignlink.cache.redis.circuit_breaker.calls" "outcome:bypass")"
+
+  cb_c2o="$(query_actuator_metric "campaignlink.cache.redis.circuit_breaker.transitions" "from:closed" "to:open")"
+  cb_o2ho="$(query_actuator_metric "campaignlink.cache.redis.circuit_breaker.transitions" "from:open" "to:half_open")"
+  cb_ho2c="$(query_actuator_metric "campaignlink.cache.redis.circuit_breaker.transitions" "from:half_open" "to:closed")"
+  cb_ho2o="$(query_actuator_metric "campaignlink.cache.redis.circuit_breaker.transitions" "from:half_open" "to:open")"
+  cb_state="$(query_actuator_metric "campaignlink.cache.redis.circuit_breaker.state")"
+
+  db_acq="$(query_actuator_metric "campaignlink.cache.db_backsource.requests" "result:acquired")"
+  db_rej="$(query_actuator_metric "campaignlink.cache.db_backsource.requests" "result:rejected")"
+  db_intr="$(query_actuator_metric "campaignlink.cache.db_backsource.requests" "result:interrupted")"
+  db_bypass="$(query_actuator_metric "campaignlink.cache.db_backsource.requests" "result:bypass")"
+
+  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
+    "${ref_ok}" "${ref_evict}" "${ref_coal}" "${ref_skip_cb}" "${ref_qfull}" "${ref_fail}" \
+    "${cb_perm}" "${cb_probe}" "${cb_short}" "${cb_bypass}" \
+    "${cb_c2o}" "${cb_o2ho}" "${cb_ho2c}" "${cb_ho2o}" "${cb_state}" \
+    "${db_acq}" "${db_rej}" "${db_intr}" "${db_bypass}"
 }
 
 run_breakdown_invalidator() {
@@ -477,7 +850,7 @@ capture_docker_stats_snapshot() {
   local map_lines=()
   local svc cid
   for svc in app mysql redis; do
-    cid="$(docker compose -f "${COMPOSE_FILE}" ps -q "${svc}" 2>/dev/null | head -n 1 || true)"
+    cid="$(docker compose -f "${COMPOSE_FILE}" ps -q "${svc}" 2>/dev/null | head -n 1 | tr -d '\r[:space:]' || true)"
     if [ -n "${cid}" ]; then
       cids+=("${cid}")
       map_lines+=("${cid:0:12}|${svc}")
@@ -562,6 +935,42 @@ calc_hit_rate() {
   awk -v h="${hit}" -v t="${total}" 'BEGIN { printf "%.2f%%", (h * 100.0) / t; }'
 }
 
+calc_l1_hit_rate() {
+  local fresh="$1"
+  local stale="$2"
+  local miss="$3"
+  if ! is_uint "${fresh}" || ! is_uint "${miss}"; then
+    printf 'N/A'
+    return 0
+  fi
+  local hits="${fresh}"
+  if is_uint "${stale}"; then
+    hits=$(( hits + stale ))
+  fi
+  local total=$(( hits + miss ))
+  if [ "${total}" -eq 0 ]; then
+    printf 'N/A'
+    return 0
+  fi
+  awk -v h="${hits}" -v t="${total}" 'BEGIN { printf "%.2f%%", (h * 100.0) / t; }'
+}
+
+format_cb_state() {
+  local raw="$1"
+  if ! is_number "${raw}"; then
+    printf 'N/A'
+    return 0
+  fi
+  local code
+  code="$(awk -v v="${raw}" 'BEGIN { printf "%.0f", v }')"
+  case "${code}" in
+    0) printf 'CLOSED (0)' ;;
+    1) printf 'HALF_OPEN (1)' ;;
+    2) printf 'OPEN (2)' ;;
+    *) printf 'UNKNOWN (%s)' "${code}" ;;
+  esac
+}
+
 format_tuple() {
   local all_na="true"
   local val
@@ -598,13 +1007,27 @@ parse_status_count() {
   awk -F= -v k="${key}" '$1 == k {print $2; exit}' "${log_file}"
 }
 
+parse_kv_file() {
+  local file_path="$1"
+  local key="$2"
+  if [ ! -f "${file_path}" ]; then
+    printf ''
+    return 0
+  fi
+  awk -F= -v k="${key}" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "${file_path}"
+}
+
 SUMMARY_FILE="${OUTPUT_DIR}/summary.md"
 STATS_SECTION_FILE="${OUTPUT_DIR}/.stats_section.md"
 TELEMETRY_SECTION_FILE="${OUTPUT_DIR}/.telemetry_section.md"
+RESILIENCE_SECTION_FILE="${OUTPUT_DIR}/.resilience_section.md"
+FAULT_TIMELINE_SECTION_FILE="${OUTPUT_DIR}/.fault_timeline_section.md"
 RUN_TIMESTAMP_UTC="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
 
 : > "${STATS_SECTION_FILE}"
 : > "${TELEMETRY_SECTION_FILE}"
+: > "${RESILIENCE_SECTION_FILE}"
+: > "${FAULT_TIMELINE_SECTION_FILE}"
 
 {
   printf '# Benchmark Summary\n\n'
@@ -612,30 +1035,79 @@ RUN_TIMESTAMP_UTC="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
   printf -- '- **Image Tag**: `%s`\n' "${IMAGE_TAG}"
   printf -- '- **Cache Profile**: `%s`\n' "${CACHE_PROFILE}"
   printf -- '- **Target Base URL**: `%s`\n' "${BASE_URL}"
-  printf -- '- **Seeded Short Codes**: `%s` (`HOT_COUNT=%s`)\n' "${CODE_COUNT}" "${HOT_COUNT}"
-  printf -- '- **wrk Profile**: threads=`%s`, connections=`%s`, warmup=`%ss`, duration=`%ss`, breakdown_interval=`%ss`\n' \
-    "${THREADS}" "${CONNECTIONS}" "${WARMUP}" "${DURATION}" "${BREAKDOWN_INTERVAL}"
+  if [ "${HAS_REDIS_OUTAGE}" = "true" ] && [ "${HOT_COUNT_EXPLICIT}" != "true" ]; then
+    printf -- '- **Seeded Short Codes**: `%s` (`HOT_COUNT=%s`, `redis-outage` default `HOT_COUNT=%s` capped by total)\n' \
+      "${CODE_COUNT}" "${HOT_COUNT}" "${OUTAGE_DEFAULT_HOT_COUNT}"
+  else
+    printf -- '- **Seeded Short Codes**: `%s` (`HOT_COUNT=%s`)\n' "${CODE_COUNT}" "${HOT_COUNT}"
+  fi
+  if [ "${HAS_REDIS_OUTAGE}" = "true" ]; then
+    printf -- '- **wrk Profile**: threads=`%s`, connections=`%s`, warmup=`%ss`, duration=`%ss`, breakdown_interval=`%ss`, fault_delay=`%ss`, fault_duration=`%ss`\n' \
+      "${THREADS}" "${CONNECTIONS}" "${WARMUP}" "${DURATION}" "${BREAKDOWN_INTERVAL}" "${FAULT_DELAY}" "${FAULT_DURATION}"
+  else
+    printf -- '- **wrk Profile**: threads=`%s`, connections=`%s`, warmup=`%ss`, duration=`%ss`, breakdown_interval=`%ss`\n' \
+      "${THREADS}" "${CONNECTIONS}" "${WARMUP}" "${DURATION}" "${BREAKDOWN_INTERVAL}"
+  fi
   printf -- '- **Scenarios**: `%s`\n\n' "${SCENARIOS}"
 
   printf '## Throughput, Latency & Storage Load\n\n'
-  printf '| Scenario | QPS (req/s) | Avg Latency | P50 | P75 | P90 | P99 | HTTP 302 | HTTP 404 | Unexpected Errors | MySQL QPS | MySQL SELECT/s | MySQL INSERT/s | Redis OPS |\n'
-  printf '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n'
+  printf '| Scenario | QPS (req/s) | Avg Latency | P50 | P75 | P90 | P99 | HTTP 302 | HTTP 404 | HTTP 503 | Unexpected Errors | MySQL QPS | MySQL SELECT/s | MySQL INSERT/s | Redis OPS |\n'
+  printf '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n'
 } > "${SUMMARY_FILE}"
 
 for raw_scenario in "${SCENARIO_LIST[@]}"; do
   SCENARIO="$(printf '%s' "${raw_scenario}" | tr -d '[:space:]')"
-  LUA_SCRIPT="${SCRIPT_DIR}/${SCENARIO}.lua"
+  LUA_SCRIPT="$(resolve_lua_script "${SCENARIO}")"
   WARMUP_LOG="${OUTPUT_DIR}/${SCENARIO}_warmup.log"
   WRK_LOG="${OUTPUT_DIR}/${SCENARIO}_wrk.log"
   STATS_FILE="${OUTPUT_DIR}/${SCENARIO}_docker_stats.txt"
 
-  echo "=== Scenario: ${SCENARIO} ==="
+  SCENARIO_HOT_COUNT="${HOT_COUNT}"
+  if [ "${SCENARIO}" = "redis-outage" ] && [ "${HOT_COUNT_EXPLICIT}" != "true" ]; then
+    SCENARIO_HOT_COUNT="${OUTAGE_DEFAULT_HOT_COUNT}"
+  fi
+  if [ "${SCENARIO_HOT_COUNT}" -gt "${CODE_COUNT}" ]; then
+    SCENARIO_HOT_COUNT="${CODE_COUNT}"
+  fi
+
+  echo "=== Scenario: ${SCENARIO} (HOT_COUNT=${SCENARIO_HOT_COUNT}) ==="
+
+  REDIS_CID_FOR_OUTAGE=""
+  REDIS_CNAME_FOR_OUTAGE=""
+  EFF_FAULT_DELAY="${FAULT_DELAY}"
+  EFF_FAULT_DURATION="${FAULT_DURATION}"
+  EFF_FAULT_RECOVERY="0"
+  FAULT_CLAMPED="false"
+
+  if [ "${SCENARIO}" = "redis-outage" ]; then
+    REDIS_CID_FOR_OUTAGE="$(get_redis_container_id)"
+    if [ -z "${REDIS_CID_FOR_OUTAGE}" ]; then
+      echo "Error: cannot locate running 'redis' container via docker compose (${COMPOSE_FILE}) for redis-outage scenario." >&2
+      exit 1
+    fi
+    REDIS_CNAME_FOR_OUTAGE="$(docker inspect -f '{{.Name}}' "${REDIS_CID_FOR_OUTAGE}" 2>/dev/null | sed 's#^/##' | tr -d '\r[:space:]' || true)"
+    REDIS_CNAME_FOR_OUTAGE="${REDIS_CNAME_FOR_OUTAGE:-${REDIS_CID_FOR_OUTAGE}}"
+
+    IFS='|' read -r EFF_FAULT_DELAY EFF_FAULT_DURATION EFF_FAULT_RECOVERY FAULT_CLAMPED \
+      <<< "$(compute_fault_schedule "${DURATION}" "${FAULT_DELAY}" "${FAULT_DURATION}")"
+
+    if [ "${FAULT_CLAMPED}" = "true" ]; then
+      echo "[redis-outage] Warning: --duration (${DURATION}s) is shorter than --fault-delay (${FAULT_DELAY}s) + --fault-duration (${FAULT_DURATION}s) + recovery; clamped to delay=${EFF_FAULT_DELAY}s, pause=${EFF_FAULT_DURATION}s, recovery=${EFF_FAULT_RECOVERY}s (recommended --duration >= 35s)." >&2
+    elif [ "${DURATION}" -lt 35 ]; then
+      echo "[redis-outage] Note: --duration=${DURATION}s (delay=${EFF_FAULT_DELAY}s, pause=${EFF_FAULT_DURATION}s, recovery=${EFF_FAULT_RECOVERY}s); >=35s is recommended to observe full circuit-breaker self-healing."
+    fi
+  fi
 
   if [ "${WARMUP}" -gt 0 ]; then
-    echo "[${SCENARIO}] Warmup (${WARMUP}s, -t${THREADS} -c${CONNECTIONS})..."
-    SHORT_CODES_FILE="${CODES_FILE}" HOT_COUNT="${HOT_COUNT}" \
-      wrk -t"${THREADS}" -c"${CONNECTIONS}" -d"${WARMUP}s" -s "${LUA_SCRIPT}" "${BASE_URL}" \
-      > "${WARMUP_LOG}" 2>&1
+    if [ "${SCENARIO}" = "redis-outage" ]; then
+      echo "[${SCENARIO}] Targeted hot-set warmup (top ${SCENARIO_HOT_COUNT} hot codes only, Redis healthy)..."
+      warm_hot_codes_only "${SCENARIO_HOT_COUNT}" "${WARMUP_LOG}"
+    else
+      echo "[${SCENARIO}] Warmup (${WARMUP}s, -t${THREADS} -c${CONNECTIONS})..."
+      SHORT_CODES_FILE="${CODES_FILE}" HOT_COUNT="${SCENARIO_HOT_COUNT}" \
+        wrk -t"${THREADS}" -c"${CONNECTIONS}" -d"${WARMUP}s" -s "${LUA_SCRIPT}" "${BASE_URL}" \
+        > "${WARMUP_LOG}" 2>&1
+    fi
   else
     echo "[${SCENARIO}] Warmup skipped (--warmup 0)."
   fi
@@ -643,6 +1115,7 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   IFS='|' read -r MYSQL_Q_BEFORE MYSQL_SELECT_BEFORE MYSQL_INSERT_BEFORE <<< "$(get_mysql_counters)"
   REDIS_BEFORE="$(get_redis_commands)"
   METRICS_BEFORE="$(capture_cache_metrics)"
+  RESILIENCE_BEFORE="$(capture_resilience_metrics)"
   echo "[${SCENARIO}] Pre-run counters: MySQL Questions=${MYSQL_Q_BEFORE:-N/A}, Com_select=${MYSQL_SELECT_BEFORE:-N/A}, Com_insert=${MYSQL_INSERT_BEFORE:-N/A}, Redis commands=${REDIS_BEFORE:-N/A}"
 
   STATS_DELAY=$(( DURATION > 2 ? DURATION / 2 : 1 ))
@@ -655,7 +1128,7 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
     HOT_LINK_IDS=()
     while IFS= read -r lid; do
       [ -n "${lid}" ] && HOT_LINK_IDS+=("${lid}")
-    done <<< "$(extract_hot_link_ids)"
+    done <<< "$(extract_hot_link_ids "${SCENARIO_HOT_COUNT}")"
 
     if [ "${#HOT_LINK_IDS[@]}" -gt 0 ] && command -v curl >/dev/null 2>&1; then
       echo "[${SCENARIO}] Starting background invalidator (mode=PATCH /api/tracking-links/{id}/status, interval=${BREAKDOWN_INTERVAL}s, targets=${HOT_LINK_IDS[*]})..."
@@ -665,20 +1138,65 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
       HOT_SHORT_CODES=()
       while IFS= read -r scode; do
         [ -n "${scode}" ] && HOT_SHORT_CODES+=("${scode}")
-      done <<< "$(extract_hot_short_codes)"
+      done <<< "$(extract_hot_short_codes "${SCENARIO_HOT_COUNT}")"
       echo "[${SCENARIO}] Starting background invalidator (mode=redis-cli DEL fallback, interval=${BREAKDOWN_INTERVAL}s, targets=${HOT_SHORT_CODES[*]})..."
       run_breakdown_invalidator "redis" "${BREAKDOWN_INTERVAL}" "${BREAKDOWN_WAVE_FILE}" "${HOT_SHORT_CODES[@]}" &
       INVALIDATOR_PID=$!
     fi
   fi
 
+  MEASURE_START_UTC="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+  if [ "${SCENARIO}" = "redis-outage" ]; then
+    FAULT_LOG_FILE="${OUTPUT_DIR}/.${SCENARIO}_fault.tmp"
+    REDIS_OUTAGE_TARGET_CONTAINER="${REDIS_CID_FOR_OUTAGE}"
+    echo "[${SCENARIO}] Scheduling Redis fault injection on ${REDIS_CNAME_FOR_OUTAGE} (${REDIS_CID_FOR_OUTAGE}): delay=${EFF_FAULT_DELAY}s, pause=${EFF_FAULT_DURATION}s, recovery=${EFF_FAULT_RECOVERY}s..."
+    run_redis_fault_injector "${REDIS_CID_FOR_OUTAGE}" "${EFF_FAULT_DELAY}" "${EFF_FAULT_DURATION}" "${FAULT_LOG_FILE}" &
+    FAULT_INJECTOR_PID=$!
+  fi
+
   echo "[${SCENARIO}] Measuring (${DURATION}s, -t${THREADS} -c${CONNECTIONS})..."
   WRK_EXIT=0
-  SHORT_CODES_FILE="${CODES_FILE}" HOT_COUNT="${HOT_COUNT}" \
+  SHORT_CODES_FILE="${CODES_FILE}" CODES_FILE="${CODES_FILE}" \
+    HOT_COUNT="${SCENARIO_HOT_COUNT}" HOT_RATIO="${HOT_RATIO}" MISS_RATIO="${MISS_RATIO}" \
     wrk -t"${THREADS}" -c"${CONNECTIONS}" -d"${DURATION}s" --latency -s "${LUA_SCRIPT}" "${BASE_URL}" \
-    > "${WRK_LOG}" 2>&1 || WRK_EXIT=$?
+    > "${WRK_LOG}" 2>&1 &
+  WRK_PID=$!
+  wait "${WRK_PID}" || WRK_EXIT=$?
+  WRK_PID=""
+  MEASURE_END_UTC="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
 
   stop_breakdown_invalidator
+
+  if [ "${SCENARIO}" = "redis-outage" ]; then
+    if [ "${WRK_EXIT}" -eq 0 ] && [ -n "${FAULT_INJECTOR_PID}" ]; then
+      wait "${FAULT_INJECTOR_PID}" 2>/dev/null || true
+      FAULT_INJECTOR_PID=""
+    else
+      stop_fault_injector
+    fi
+    ensure_redis_unpaused "${REDIS_OUTAGE_TARGET_CONTAINER}"
+    REDIS_OUTAGE_TARGET_CONTAINER=""
+
+    PAUSE_UTC="$(parse_kv_file "${FAULT_LOG_FILE}" "PAUSE_UTC")"
+    PAUSE_STATUS="$(parse_kv_file "${FAULT_LOG_FILE}" "PAUSE_STATUS")"
+    UNPAUSE_UTC="$(parse_kv_file "${FAULT_LOG_FILE}" "UNPAUSE_UTC")"
+    UNPAUSE_STATUS="$(parse_kv_file "${FAULT_LOG_FILE}" "UNPAUSE_STATUS")"
+    rm -f "${FAULT_LOG_FILE}"
+    FAULT_LOG_FILE=""
+
+    {
+      printf '| `%s` (`%s`) | %ss (req: %ss) | %ss (req: %ss) | %ss | %s | %s (%s) | %s (%s) | %s |\n' \
+        "${REDIS_CNAME_FOR_OUTAGE}" \
+        "${REDIS_CID_FOR_OUTAGE:0:12}" \
+        "${EFF_FAULT_DELAY}" "${FAULT_DELAY}" \
+        "${EFF_FAULT_DURATION}" "${FAULT_DURATION}" \
+        "${EFF_FAULT_RECOVERY}" \
+        "${MEASURE_START_UTC}" \
+        "${PAUSE_UTC:-N/A}" "${PAUSE_STATUS:-N/A}" \
+        "${UNPAUSE_UTC:-N/A}" "${UNPAUSE_STATUS:-N/A}" \
+        "${MEASURE_END_UTC}"
+    } >> "${FAULT_TIMELINE_SECTION_FILE}"
+  fi
 
   wait "${STATS_PID}" 2>/dev/null || true
   STATS_PID=""
@@ -702,6 +1220,7 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   IFS='|' read -r MYSQL_Q_AFTER MYSQL_SELECT_AFTER MYSQL_INSERT_AFTER <<< "$(get_mysql_counters)"
   REDIS_AFTER="$(get_redis_commands)"
   METRICS_AFTER="$(capture_cache_metrics)"
+  RESILIENCE_AFTER="$(capture_resilience_metrics)"
   echo "[${SCENARIO}] Post-run counters: MySQL Questions=${MYSQL_Q_AFTER:-N/A}, Com_select=${MYSQL_SELECT_AFTER:-N/A}, Com_insert=${MYSQL_INSERT_AFTER:-N/A}, Redis commands=${REDIS_AFTER:-N/A}"
 
   MYSQL_QPS="$(calc_rate "${MYSQL_Q_BEFORE}" "${MYSQL_Q_AFTER}" "${DURATION}")"
@@ -710,19 +1229,31 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   REDIS_OPS="$(calc_rate "${REDIS_BEFORE}" "${REDIS_AFTER}" "${DURATION}")"
 
   IFS='|' read -r \
-    B_L1_HIT B_L1_MISS B_L1_BYPASS \
-    B_BLOOM_PASS B_BLOOM_REJ B_BLOOM_BYPASS B_BLOOM_NR B_BLOOM_ERR \
+    B_L1_HIT B_L1_STALE B_L1_MISS B_L1_BYPASS \
+    B_BLOOM_PASS B_BLOOM_REJ B_BLOOM_BYPASS B_BLOOM_NR B_BLOOM_CB_OPEN B_BLOOM_ERR \
     B_L2_HIT B_L2_MISS B_L2_BYPASS B_L2_ERR \
     B_SF_LEADER B_SF_COALESCED B_SF_BYPASS \
     B_LOCK_ACQ B_LOCK_CONT B_LOCK_BYPASS B_LOCK_ERR B_LOCK_FB <<< "${METRICS_BEFORE}"
   IFS='|' read -r \
-    A_L1_HIT A_L1_MISS A_L1_BYPASS \
-    A_BLOOM_PASS A_BLOOM_REJ A_BLOOM_BYPASS A_BLOOM_NR A_BLOOM_ERR \
+    A_L1_HIT A_L1_STALE A_L1_MISS A_L1_BYPASS \
+    A_BLOOM_PASS A_BLOOM_REJ A_BLOOM_BYPASS A_BLOOM_NR A_BLOOM_CB_OPEN A_BLOOM_ERR \
     A_L2_HIT A_L2_MISS A_L2_BYPASS A_L2_ERR \
     A_SF_LEADER A_SF_COALESCED A_SF_BYPASS \
     A_LOCK_ACQ A_LOCK_CONT A_LOCK_BYPASS A_LOCK_ERR A_LOCK_FB <<< "${METRICS_AFTER}"
 
+  IFS='|' read -r \
+    B_REF_OK B_REF_EVICT B_REF_COAL B_REF_SKIP_CB B_REF_QFULL B_REF_FAIL \
+    B_CB_PERM B_CB_PROBE B_CB_SHORT B_CB_BYPASS \
+    B_CB_C2O B_CB_O2HO B_CB_HO2C B_CB_HO2O _B_CB_STATE \
+    B_DB_ACQ B_DB_REJ B_DB_INTR B_DB_BYPASS <<< "${RESILIENCE_BEFORE}"
+  IFS='|' read -r \
+    A_REF_OK A_REF_EVICT A_REF_COAL A_REF_SKIP_CB A_REF_QFULL A_REF_FAIL \
+    A_CB_PERM A_CB_PROBE A_CB_SHORT A_CB_BYPASS \
+    A_CB_C2O A_CB_O2HO A_CB_HO2C A_CB_HO2O A_CB_STATE \
+    A_DB_ACQ A_DB_REJ A_DB_INTR A_DB_BYPASS <<< "${RESILIENCE_AFTER}"
+
   D_L1_HIT="$(calc_delta "${B_L1_HIT}" "${A_L1_HIT}")"
+  D_L1_STALE="$(calc_delta "${B_L1_STALE}" "${A_L1_STALE}")"
   D_L1_MISS="$(calc_delta "${B_L1_MISS}" "${A_L1_MISS}")"
   D_L1_BYPASS="$(calc_delta "${B_L1_BYPASS}" "${A_L1_BYPASS}")"
 
@@ -730,6 +1261,7 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   D_BLOOM_REJ="$(calc_delta "${B_BLOOM_REJ}" "${A_BLOOM_REJ}")"
   D_BLOOM_BYPASS="$(calc_delta "${B_BLOOM_BYPASS}" "${A_BLOOM_BYPASS}")"
   D_BLOOM_NR="$(calc_delta "${B_BLOOM_NR}" "${A_BLOOM_NR}")"
+  D_BLOOM_CB_OPEN="$(calc_delta "${B_BLOOM_CB_OPEN}" "${A_BLOOM_CB_OPEN}")"
   D_BLOOM_ERR="$(calc_delta "${B_BLOOM_ERR}" "${A_BLOOM_ERR}")"
 
   D_L2_HIT="$(calc_delta "${B_L2_HIT}" "${A_L2_HIT}")"
@@ -747,14 +1279,43 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   D_LOCK_ERR="$(calc_delta "${B_LOCK_ERR}" "${A_LOCK_ERR}")"
   D_LOCK_FB="$(calc_delta "${B_LOCK_FB}" "${A_LOCK_FB}")"
 
-  L1_HIT_RATE="$(calc_hit_rate "${D_L1_HIT}" "${D_L1_MISS}")"
+  D_REF_OK="$(calc_delta "${B_REF_OK}" "${A_REF_OK}")"
+  D_REF_EVICT="$(calc_delta "${B_REF_EVICT}" "${A_REF_EVICT}")"
+  D_REF_COAL="$(calc_delta "${B_REF_COAL}" "${A_REF_COAL}")"
+  D_REF_SKIP_CB="$(calc_delta "${B_REF_SKIP_CB}" "${A_REF_SKIP_CB}")"
+  D_REF_QFULL="$(calc_delta "${B_REF_QFULL}" "${A_REF_QFULL}")"
+  D_REF_FAIL="$(calc_delta "${B_REF_FAIL}" "${A_REF_FAIL}")"
+
+  D_CB_PERM="$(calc_delta "${B_CB_PERM}" "${A_CB_PERM}")"
+  D_CB_PROBE="$(calc_delta "${B_CB_PROBE}" "${A_CB_PROBE}")"
+  D_CB_SHORT="$(calc_delta "${B_CB_SHORT}" "${A_CB_SHORT}")"
+  D_CB_BYPASS="$(calc_delta "${B_CB_BYPASS}" "${A_CB_BYPASS}")"
+
+  D_CB_C2O="$(calc_delta "${B_CB_C2O}" "${A_CB_C2O}")"
+  D_CB_O2HO="$(calc_delta "${B_CB_O2HO}" "${A_CB_O2HO}")"
+  D_CB_HO2C="$(calc_delta "${B_CB_HO2C}" "${A_CB_HO2C}")"
+  D_CB_HO2O="$(calc_delta "${B_CB_HO2O}" "${A_CB_HO2O}")"
+  CB_END_STATE="$(format_cb_state "${A_CB_STATE}")"
+
+  D_DB_ACQ="$(calc_delta "${B_DB_ACQ}" "${A_DB_ACQ}")"
+  D_DB_REJ="$(calc_delta "${B_DB_REJ}" "${A_DB_REJ}")"
+  D_DB_INTR="$(calc_delta "${B_DB_INTR}" "${A_DB_INTR}")"
+  D_DB_BYPASS="$(calc_delta "${B_DB_BYPASS}" "${A_DB_BYPASS}")"
+
+  L1_HIT_RATE="$(calc_l1_hit_rate "${D_L1_HIT}" "${D_L1_STALE}" "${D_L1_MISS}")"
   L2_HIT_RATE="$(calc_hit_rate "${D_L2_HIT}" "${D_L2_MISS}" "${D_L2_ERR}")"
 
-  L1_SUMMARY="$(format_tuple "${D_L1_HIT}" "${D_L1_MISS}" "${D_L1_BYPASS}")"
+  L1_SUMMARY="$(format_tuple "${D_L1_HIT}" "${D_L1_STALE}" "${D_L1_MISS}" "${D_L1_BYPASS}")"
   BLOOM_SUMMARY="$(format_tuple "${D_BLOOM_PASS}" "${D_BLOOM_REJ}" "${D_BLOOM_BYPASS}" "${D_BLOOM_NR}" "${D_BLOOM_ERR}")"
+  BLOOM_RESILIENCE_SUMMARY="$(format_tuple "${D_BLOOM_PASS}" "${D_BLOOM_REJ}" "${D_BLOOM_BYPASS}" "${D_BLOOM_NR}" "${D_BLOOM_CB_OPEN}" "${D_BLOOM_ERR}")"
   L2_SUMMARY="$(format_tuple "${D_L2_HIT}" "${D_L2_MISS}" "${D_L2_BYPASS}" "${D_L2_ERR}")"
   SF_SUMMARY="$(format_tuple "${D_SF_LEADER}" "${D_SF_COALESCED}" "${D_SF_BYPASS}")"
   LOCK_SUMMARY="$(format_tuple "${D_LOCK_ACQ}" "${D_LOCK_CONT}" "${D_LOCK_BYPASS}" "${D_LOCK_ERR}" "${D_LOCK_FB}")"
+
+  REFRESH_SUMMARY="$(format_tuple "${D_REF_OK}" "${D_REF_EVICT}" "${D_REF_COAL}" "${D_REF_SKIP_CB}" "${D_REF_QFULL}" "${D_REF_FAIL}")"
+  CB_CALLS_SUMMARY="$(format_tuple "${D_CB_PERM}" "${D_CB_PROBE}" "${D_CB_SHORT}" "${D_CB_BYPASS}")"
+  CB_TRANS_SUMMARY="$(format_tuple "${D_CB_C2O}" "${D_CB_O2HO}" "${D_CB_HO2C}" "${D_CB_HO2O}")"
+  DB_LIMITER_SUMMARY="$(format_tuple "${D_DB_ACQ}" "${D_DB_REJ}" "${D_DB_INTR}" "${D_DB_BYPASS}")"
 
   QPS="$(parse_wrk_field "${WRK_LOG}" '/^Requests\/sec:/ {print $2; exit}')"
   AVG_LAT="$(parse_wrk_field "${WRK_LOG}" '$1 == "Latency" {print $2; exit}')"
@@ -766,12 +1327,15 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   CNT_302="$(parse_status_count "${WRK_LOG}" "STATUS_302")"
   CNT_404="$(parse_status_count "${WRK_LOG}" "STATUS_404")"
   CNT_410="$(parse_status_count "${WRK_LOG}" "STATUS_410")"
+  CNT_503="$(parse_status_count "${WRK_LOG}" "STATUS_503")"
   CNT_5XX="$(parse_status_count "${WRK_LOG}" "STATUS_5XX")"
   CNT_OTHER="$(parse_status_count "${WRK_LOG}" "STATUS_OTHER")"
+  LUA_SOCK_ERR="$(parse_status_count "${WRK_LOG}" "SOCKET_ERRORS")"
 
   CNT_302="${CNT_302:-0}"
   CNT_404="${CNT_404:-0}"
   CNT_410="${CNT_410:-0}"
+  CNT_503="${CNT_503:-0}"
   CNT_5XX="${CNT_5XX:-0}"
   CNT_OTHER="${CNT_OTHER:-0}"
 
@@ -787,15 +1351,19 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
     print s;
     exit;
   }' "${WRK_LOG}")"
-  SOCKET_ERR_SUM="${SOCKET_ERR_SUM:-0}"
-
-  if [ "${SCENARIO}" = "penetration" ]; then
-    UNEXPECTED_ERR=$(( CNT_410 + CNT_5XX + CNT_OTHER + SOCKET_ERR_SUM ))
-  else
-    UNEXPECTED_ERR=$(( CNT_404 + CNT_410 + CNT_5XX + CNT_OTHER + SOCKET_ERR_SUM ))
+  if [ -z "${SOCKET_ERR_SUM}" ]; then
+    SOCKET_ERR_SUM="${LUA_SOCK_ERR:-0}"
   fi
 
-  printf '| `%s` | %s | %s | %s | %s | %s | %s | %s | %s | %s (410:%s, 5xx:%s, other:%s, sock:%s) | %s | %s | %s | %s |\n' \
+  if [ "${SCENARIO}" = "redis-outage" ]; then
+    UNEXPECTED_ERR=$(( CNT_410 + CNT_5XX + CNT_OTHER + SOCKET_ERR_SUM ))
+  elif [ "${SCENARIO}" = "penetration" ]; then
+    UNEXPECTED_ERR=$(( CNT_410 + CNT_503 + CNT_5XX + CNT_OTHER + SOCKET_ERR_SUM ))
+  else
+    UNEXPECTED_ERR=$(( CNT_404 + CNT_410 + CNT_503 + CNT_5XX + CNT_OTHER + SOCKET_ERR_SUM ))
+  fi
+
+  printf '| `%s` | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s (410:%s, 5xx:%s, other:%s, sock:%s) | %s | %s | %s | %s |\n' \
     "${SCENARIO}" \
     "${QPS:-N/A}" \
     "${AVG_LAT:-N/A}" \
@@ -805,6 +1373,7 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
     "${P99:-N/A}" \
     "${CNT_302}" \
     "${CNT_404}" \
+    "${CNT_503}" \
     "${UNEXPECTED_ERR}" \
     "${CNT_410}" \
     "${CNT_5XX}" \
@@ -826,6 +1395,16 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
     "${LOCK_SUMMARY}" \
     "${INVALIDATION_WAVES}" >> "${TELEMETRY_SECTION_FILE}"
 
+  printf '| `%s` | %s | %s | %s | %s | %s | %s | %s |\n' \
+    "${SCENARIO}" \
+    "${L1_SUMMARY}" \
+    "${REFRESH_SUMMARY}" \
+    "${BLOOM_RESILIENCE_SUMMARY}" \
+    "${CB_CALLS_SUMMARY}" \
+    "${CB_TRANS_SUMMARY}" \
+    "${CB_END_STATE}" \
+    "${DB_LIMITER_SUMMARY}" >> "${RESILIENCE_SECTION_FILE}"
+
   {
     printf '### `%s`\n\n' "${SCENARIO}"
     if [ -s "${STATS_FILE}" ]; then
@@ -843,23 +1422,41 @@ done
 
 {
   printf '\n## Cache & Coalescing Telemetry\n\n'
-  printf '| Scenario | L1 Hit Rate | L1 (hit / miss / bypass) | Bloom (pass / rej / bypass / nr / err) | L2 Hit Rate | L2 (hit / miss / bypass / err) | Singleflight (leader / coalesced / bypass) | Dist Lock (acq / cont / bypass / err / fb) | Invalidation Waves |\n'
+  printf '| Scenario | L1 Hit Rate | L1 (fresh / stale / miss / bypass) | Bloom (pass / rej / bypass / nr / err) | L2 Hit Rate | L2 (hit / miss / bypass / err) | Singleflight (leader / coalesced / bypass) | Dist Lock (acq / cont / bypass / err / fb) | Invalidation Waves |\n'
   printf '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n'
   cat "${TELEMETRY_SECTION_FILE}"
+
+  printf '\n## v0.3.0 Resilience & Protection Telemetry\n\n'
+  printf '| Scenario | L1 (fresh / stale / miss / bypass) | L1 Refresh (ok / evict / coal / skip_cb / qfull / fail) | Bloom (pass / rej / bypass / nr / cb_open / err) | Redis CB Calls (perm / probe / short / bypass) | Redis CB Transitions (C->O / O->HO / HO->C / HO->O) | Redis CB End State | DB Backsource Limiter (acq / rej / intr / bypass) |\n'
+  printf '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n'
+  cat "${RESILIENCE_SECTION_FILE}"
+
+  if [ -s "${FAULT_TIMELINE_SECTION_FILE}" ]; then
+    printf '\n## Fault Injection Timeline (`redis-outage`)\n\n'
+    printf '| Redis Container | Fault Delay | Fault Duration | Recovery Window | Measurement Start | Redis Paused | Redis Unpaused | Measurement End |\n'
+    printf '| --- | ---: | ---: | ---: | --- | --- | --- | --- |\n'
+    cat "${FAULT_TIMELINE_SECTION_FILE}"
+  fi
+
   printf '\n## Container Resource Snapshots (`docker stats --no-stream`)\n\n'
   cat "${STATS_SECTION_FILE}"
+
   printf '## Notes\n\n'
-  printf -- '- For `uniform`, `hotkey`, and `breakdown`, expected HTTP status is `302`; `Unexpected Errors = 404 + 410 + 5xx + other + socket_errors`.\n'
-  printf -- '- For `penetration`, expected HTTP statuses are `302` (90%% valid codes) and `404` (10%% synthetic missing codes); `Unexpected Errors = 410 + 5xx + other + socket_errors`.\n'
+  printf -- '- For `uniform`, `hotkey`, and `breakdown`, expected HTTP status is `302`; `Unexpected Errors = 404 + 410 + 503 + 5xx(non-503) + other + socket_errors`.\n'
+  printf -- '- For `penetration`, expected HTTP statuses are `302` (90%% valid codes) and `404` (10%% synthetic missing codes); `Unexpected Errors = 410 + 503 + 5xx(non-503) + other + socket_errors`.\n'
+  printf -- '- For `redis-outage`, warmup hits only the top `HOT_COUNT` codes (default `50`) so cold tail codes remain uncached in L1; `302` (warmed hot set & valid cold links), `404` (synthetic missing codes), and `503` (controlled DB backsource load shedding) are tracked separately from `Unexpected Errors = 410 + 5xx(non-503) + other + socket_errors`.\n'
   printf -- '- During `breakdown`, warmup runs cleanly without invalidation; during measurement only, top `HOT_COUNT` hotspot links are invalidated every `--breakdown-interval` seconds via `PATCH /api/tracking-links/{id}/status` (`{"status":"ACTIVE"}`, evicting both L2 Redis and L1 Caffeine via `AFTER_COMMIT`) when `--meta-file` provides `hotLinks`, or via `redis-cli DEL cl:route:{code}` fallback.\n'
+  printf -- '- `L1 Hit Rate` counts `(fresh + stale) / (fresh + stale + miss)` on `v0.3.0+` images (falling back cleanly to `fresh / (fresh + miss)` when `result:stale_hit` is unavailable on older `v0.2.0` images).\n'
   printf -- '- `MySQL QPS`, `MySQL SELECT/s`, and `MySQL INSERT/s` are computed from `SHOW GLOBAL STATUS` deltas (`Questions`, `Com_select`, `Com_insert`) divided by `--duration`.\n'
   printf -- '- `Redis OPS` is computed from `INFO stats` (`total_commands_processed`) delta divided by `--duration`.\n'
-  printf -- '- `Cache & Coalescing Telemetry` reports Micrometer counter deltas from `/actuator/metrics/*`; older images without `/actuator/metrics` gracefully display `N/A`.\n'
+  printf -- '- `Cache & Coalescing Telemetry` and `v0.3.0 Resilience & Protection Telemetry` report Micrometer counter deltas (plus end-of-scenario `campaignlink.cache.redis.circuit_breaker.state` gauge) from `/actuator/metrics/*`; older images without a meter or tag gracefully display `N/A`.\n'
 } >> "${SUMMARY_FILE}"
 
-rm -f "${STATS_SECTION_FILE}" "${TELEMETRY_SECTION_FILE}"
+rm -f "${STATS_SECTION_FILE}" "${TELEMETRY_SECTION_FILE}" "${RESILIENCE_SECTION_FILE}" "${FAULT_TIMELINE_SECTION_FILE}"
 STATS_SECTION_FILE=""
 TELEMETRY_SECTION_FILE=""
+RESILIENCE_SECTION_FILE=""
+FAULT_TIMELINE_SECTION_FILE=""
 
 echo ""
 echo "=== Benchmark Summary (${SUMMARY_FILE}) ==="

@@ -39,9 +39,18 @@
      - **主模式**（提供 `--meta-file bench-results/seed_meta.json` 且含 `hotLinks` 时）：对前 `HOT_COUNT` 条热点短链发送 `PATCH /api/tracking-links/{id}/status`（请求体 `{"status":"ACTIVE"}`），利用写事务 `AFTER_COMMIT` 监听器同时精确清除 L2 Redis 与本机 L1 Caffeine，且保持短链 `ACTIVE` 状态不引入 `410` 错误；
      - **兜底模式**（未传 `--meta-file` 或缺少 `hotLinks` 时）：通过 `redis-cli DEL cl:route:{code...}` 直接删除 L2 Redis 热点键。
 
+5. **`redis-outage`（Experiment 4：Redis 故障演练 / 熔断与陈旧兜底，[`scripts/bench/redis_outage.lua`](../../scripts/bench/redis_outage.lua)）**
+   - **混合冷热流量拆分**：默认将前 `HOT_COUNT=50` 条合法短码划为预热热集（占 `HOT_RATIO=80%` 流量），其余长尾合法短码占 `15%` 流量，合成不存在随机短码（`zzMiss` + 6 位 Base62）占 `MISS_RATIO=5%` 流量。
+   - **定向预热阶段**：正式采样前在 Redis 健康时，**仅**对前 `HOT_COUNT` 条热点短码发送预热请求，确保热集进入 L1 Caffeine 而长尾冷链在 L1 中保持真正未命中状态。
+   - **三阶段故障注入窗口**（仅在正式采样期间注入，推荐 `--duration >= 35`s，若 `--duration` 较短则自动优雅缩放，并注册 `EXIT/INT/TERM` 安全 `trap` 保证异常退出时必然执行 `docker unpause`）：
+     1. **Phase 1（健康基线，前 `--fault-delay` 秒，默认 `5s`）**：Redis 正常，熔断器处于 `CLOSED` 态，热链直接 `FRESH_HIT` 返回 `302`；
+     2. **Phase 2（Redis 冻结故障期，`docker pause redis` 持续 `--fault-duration` 秒，默认 `15s`）**：冷链与不存在短码触发 Lettuce `100ms` 命令超时并快速打穿连续失败阈值，推动 `RedisCircuitBreaker` 由 `CLOSED -> OPEN`，后续 Redis 访问以 ~0ms 短路（`short_circuited` / `circuit_open`）；预热热链跨过逻辑 TTL 后以 L1 `STALE_HIT` 持续零等待返回 `302` 且后台刷新因熔断打开被跳过（`skipped_circuit_open`）；L1 未命中的冷链与不存在短码进入 `RouteDbBacksourceLimiter` 有界回源（许可内返回 `302`/`404`，超限时返回受控 `503` 快速降级，与非预期 `5xx`/socket 错误独立统计）；
+     3. **Phase 3（故障恢复窗口，`docker unpause redis` 后至采样结束）**：熔断冷却期（`openDuration`）到期后进入 `HALF_OPEN` 有界探测，探测成功后自动恢复 `CLOSED` 态自愈。
+
 工作流内置场景预设（`scenario` 输入项）：
 - `baseline`：依次运行 `uniform,hotkey,penetration`
-- `all`：依次运行 `uniform,hotkey,penetration,breakdown`
+- `all`：依次运行 `uniform,hotkey,penetration,breakdown`（保持与 `v0.2.0` 完全向后兼容）
+- `redis-outage`：运行 Experiment 4 Redis 故障演练（支持可选输入 `fault_delay_seconds` 默认 `5`、`fault_duration_seconds` 默认 `15`）
 - 也可单独选择 `uniform`、`hotkey`、`penetration` 或 `breakdown`
 
 ---
@@ -50,30 +59,41 @@
 
 ### 1. `cache_profile` 预设矩阵
 
-[`benchmark.yml`](../../.github/workflows/benchmark.yml) 提供 `cache_profile` 选项，用于在同一 `v0.2.0` 镜像上隔离验证 L1、L2、Singleflight 与分布式锁的增量收益（`v0.1.0` 镜像会忽略这些未知环境变量，保持向后兼容）：
+[`benchmark.yml`](../../.github/workflows/benchmark.yml) 提供 `cache_profile` 选项，用于在同一镜像上隔离验证 `v0.2.0`（L1/L2/Singleflight/分布式锁）与 `v0.3.0`（布隆过滤器、L1 逻辑过期、Redis 熔断与 MySQL 回源限流）的增量收益（旧版本镜像会忽略未知环境变量，保持向后兼容）：
 
-| `cache_profile` | `CACHE_L1_ENABLED` | `CACHE_L2_ENABLED` | `SINGLEFLIGHT_ENABLED` | `CACHE_LOCK_ENABLED` | 实验对照目的 |
-| --- | :---: | :---: | :---: | :---: | --- |
-| `default` | `true` | `true` | `true` | `true` | `v0.2.0` 完整默认配置（L1 + L2 + Singleflight + 分布式锁） |
-| `l2-only` | `false` | `true` | `false` | `false` | 纯 L2 Redis 缓存（无 L1、无并发保护），衡量单层 Redis 缓存收益与击穿风险 |
-| `l2-protected` | `false` | `true` | `true` | `true` | L2 Redis + Singleflight + 分布式锁（关闭 L1），隔离量化防击穿保护效果 |
-| `l1-l2-unprotected` | `true` | `true` | `false` | `false` | L1 + L2 多级缓存但关闭 Singleflight 与分布式锁，对比击穿波次下的并发回源放大 |
-| `mysql-only` | `false` | `false` | `false` | `false` | 关闭全部缓存与保护开关，在 `v0.2.0` 代码基线上复现纯 MySQL 回源基线 |
+| `cache_profile` | 关键覆盖变量（其余沿用 `docker-compose.bench.yaml` 默认值） | 实验对照目的 |
+| --- | --- | --- |
+| `default` | `L1=true`、`L2=true`、`SF=true`、`LOCK=true`、`BLOOM=true`、`L1_LOGICAL_EXPIRE=true`、`REDIS_CB=true`、`DB_LIMITER=true` | 完整默认配置（`v0.2.0` / `v0.3.0` 全防护开启） |
+| `l2-only` | `CACHE_L1_ENABLED=false`、`CACHE_L2_ENABLED=true`、`SINGLEFLIGHT_ENABLED=false`、`CACHE_LOCK_ENABLED=false` | 纯 L2 Redis 缓存（无 L1、无并发保护），衡量单层 Redis 缓存收益与击穿风险 |
+| `l2-protected` | `CACHE_L1_ENABLED=false`、`CACHE_L2_ENABLED=true`、`SINGLEFLIGHT_ENABLED=true`、`CACHE_LOCK_ENABLED=true` | L2 Redis + Singleflight + 分布式锁（关闭 L1），隔离量化防击穿保护效果 |
+| `l1-l2-unprotected` | `CACHE_L1_ENABLED=true`、`CACHE_L2_ENABLED=true`、`SINGLEFLIGHT_ENABLED=false`、`CACHE_LOCK_ENABLED=false` | L1 + L2 多级缓存但关闭 Singleflight 与分布式锁，对比击穿波次下的并发回源放大 |
+| `mysql-only` | `CACHE_L1_ENABLED=false`、`CACHE_L2_ENABLED=false`、`SINGLEFLIGHT_ENABLED=false`、`CACHE_LOCK_ENABLED=false` | 关闭全部缓存与并发锁开关，复现纯 MySQL 回源基线 |
+| `bloom-off` | 默认全开，仅覆盖 `CACHE_BLOOM_ENABLED=false` | `v0.3.0` A/B 对照：在 `penetration` 场景下隔离量化 Redis BitMap 布隆过滤器防穿透收益 |
+| `logical-expire-off` | 默认全开，仅覆盖 `CACHE_L1_LOGICAL_EXPIRE_ENABLED=false` | `v0.3.0` A/B 对照：在 `uniform -c 300` 场景下隔离量化 L1 逻辑过期与异步刷新对 P99 尾延迟毛刺的平滑效果 |
+| `fault-drill` | 默认全开，叠加 `CACHE_L1_TTL_SECONDS=5`、`CACHE_L1_LOGICAL_TTL_JITTER_SECONDS=0`、`CACHE_L1_STALE_TTL_SECONDS=300`、`CACHE_REDIS_CB_OPEN_DURATION=5s`、`CACHE_DB_BACKSOURCE_LIMITER_MAX_CONCURRENT=10`、`CACHE_DB_BACKSOURCE_LIMITER_ACQUIRE_TIMEOUT=20ms` | `v0.3.0` Experiment 4（`redis-outage`）确定性故障演练调优：确保单次 35s–40s 压测完整观测 `CLOSED -> OPEN -> HALF_OPEN -> CLOSED`、L1 `STALE_HIT` 兜底与回源限流受控 `503` |
 
-### 2. MySQL 读/写拆解与 Micrometer 遥测表
+### 2. MySQL 读/写拆解、Cache 遥测与 `v0.3.0` 韧性防护遥测
 
-`run_bench.sh` 在 `summary.md` 中新增了两类关键诊断信息：
+`run_bench.sh` 在 `summary.md` 中输出三类诊断信息（旧镜像未暴露 `/actuator/metrics` 或缺少新指标/标签时均优雅降级为 `N/A`，绝不中断压测）：
 
-1. **MySQL 读/写拆解（`MySQL SELECT/s` vs `MySQL INSERT/s`）**
-   - 除总 `Questions`（`MySQL QPS`）外，同时采集 `Com_select` 与 `Com_insert` 增量速率。
-   - 在 `v0.2.0` 开启多级缓存后，除去每次同步 `click_event` `INSERT` 伴随的 JDBC 会话状态探测外，路由业务读库在 `uniform`/`hotkey` 几乎降为 `0`（净业务读放大可由 `MySQL SELECT/s - MySQL INSERT/s` 直观识别，例如 `penetration` 中的无效短码穿透），而同步落库点击明细（`INSERT INTO click_event`）对应的 `MySQL INSERT/s` 会凸显为下一阶段（`v0.4.0` 异步统计）的主要写瓶颈。
-2. **Cache & Coalescing Telemetry（Micrometer 计数器增量）**
-   - 每个场景正式采样前后分别采集 `/actuator/metrics/*` 计数器并计算窗口增量（若旧镜像未暴露 `/actuator/metrics` 返回 `404` 或指标不存在，优雅展示 `N/A` 且绝不中断压测）：
-     - **L1（Caffeine）**：`campaignlink.cache.l1.requests`（`result:hit` / `miss` / `bypass`）及 `L1 Hit Rate`；
-     - **L2（Redis）**：`campaignlink.cache.l2.requests`（`result:hit` / `miss` / `bypass` / `error`）及 `L2 Hit Rate`；
-     - **Singleflight**：`campaignlink.cache.singleflight.requests`（`result:leader` / `coalesced` / `bypass`）；
-     - **分布式锁**：`campaignlink.cache.lock.acquire.requests`（`result:acquired` / `contended` / `bypass` / `error`）与 `campaignlink.cache.lock.fallback`；
-     - **Invalidation Waves**：`breakdown` 场景在测量窗口内成功完成的热点失效波次数（其他场景显示 `-`）。
+1. **吞吐、延迟与 MySQL 读/写拆解（`HTTP 503` 与 `MySQL SELECT/s` vs `MySQL INSERT/s`）**
+   - 吞吐主表在 `HTTP 302` / `HTTP 404` 旁独立拆出 **`HTTP 503`**（受控回源限流降级计数），将受控 `503` 与非预期 `5xx`/socket 异常清晰分离；在 `redis-outage` 场景下，`302`、`404`（不存在短码）与 `503`（受控限流降级）均不计入 `Unexpected Errors`。
+   - 除总 `Questions`（`MySQL QPS`）外，同时采集 `Com_select` 与 `Com_insert` 增量速率，直观识别路由业务读库放大与 `click_event` 同步写库瓶颈。
+2. **Cache & Coalescing Telemetry（向后兼容 `v0.2.0` 遥测表）**
+   - **L1（Caffeine）**：`campaignlink.cache.l1.requests`（`result:hit` / `stale_hit` / `miss` / `bypass`）及 `L1 Hit Rate`（`v0.3.0+` 按 `(fresh + stale) / (fresh + stale + miss)` 计算；旧 `v0.2.0` 镜像缺少 `stale_hit` 时自动回退为 `fresh / (fresh + miss)`）；
+   - **L2（Redis）**：`campaignlink.cache.l2.requests`（`result:hit` / `miss` / `bypass` / `error`）及 `L2 Hit Rate`；
+   - **Singleflight**：`campaignlink.cache.singleflight.requests`（`result:leader` / `coalesced` / `bypass`）；
+   - **分布式锁**：`campaignlink.cache.lock.acquire.requests`（`result:acquired` / `contended` / `bypass` / `error`）与 `campaignlink.cache.lock.fallback`；
+   - **Invalidation Waves**：`breakdown` 场景在测量窗口内成功完成的热点失效波次数（其他场景显示 `-`）。
+3. **`v0.3.0` Resilience & Protection Telemetry（新增韧性防护汇总表）**
+   - **L1 逻辑过期与后台异步刷新**：`campaignlink.cache.l1.requests`（`hit` / `stale_hit` / `miss` / `bypass`）与 `campaignlink.cache.l1.refresh.requests`（`success` / `evicted` / `coalesced` / `skipped_circuit_open` / `rejected_queue_full` / `failed`）；
+   - **布隆过滤器**：`campaignlink.cache.bloom.requests`（`passed` / `rejected` / `bypass` / `not_ready` / `circuit_open` / `error`）；
+   - **Redis 熔断器**：
+     - 许可决策计数 `campaignlink.cache.redis.circuit_breaker.calls`（`outcome:permitted` / `probe_permitted` / `short_circuited` / `bypass`）；
+     - 状态转换计数 `campaignlink.cache.redis.circuit_breaker.transitions`（`from:closed&to:open`、`from:open&to:half_open`、`from:half_open&to:closed`、`from:half_open&to:open`）；
+     - 场景结束瞬时状态 Gauge `campaignlink.cache.redis.circuit_breaker.state`（`0=CLOSED`、`1=HALF_OPEN`、`2=OPEN`）；
+   - **MySQL 回源并发限流器**：`campaignlink.cache.db_backsource.requests`（`result:acquired` / `rejected` / `interrupted` / `bypass`）；
+   - **Fault Injection Timeline**：运行 `redis-outage` 时额外记录 Redis 容器 ID、生效延迟/冻结/恢复窗口及 `docker pause` / `docker unpause` 精确 UTC 时间戳。
 
 ---
 
@@ -83,11 +103,12 @@
 
 1. 打开仓库的 **Actions** → 选择左侧 **Benchmark** 工作流；
 2. 点击 **Run workflow**，按需选择分支与参数：
-   - `image_tag`：填写 GHCR 已发布标签（如 `0.1.0`、`0.2.0`），或填 `local` 基于当前分支 `Dockerfile` 本地构建；
-   - `scenario`：`baseline` / `uniform` / `hotkey` / `penetration` / `breakdown` / `all`；
-   - `cache_profile`：`default` / `l2-only` / `l2-protected` / `l1-l2-unprotected` / `mysql-only`（默认 `default`）；
-   - `connections`（默认 `100`）、`threads`（默认 `4`）、`warmup_seconds`（默认 `10`）、`duration_seconds`（默认 `30`）、`link_count`（默认 `1000`）；
-3. 运行完成后，在工作流 **Summary** 页面直接查看吞吐延迟表、MySQL 读写拆解与 **Cache & Coalescing Telemetry** 汇总表，并可在 **Artifacts** 中下载 `benchmark-results-<image_tag>-<cache_profile>-<scenario>`（保留 30 天）。
+   - `image_tag`：填写 GHCR 已发布标签（如 `0.1.0`、`0.2.0`、`0.3.0`），或填 `local` 基于当前分支 `Dockerfile` 本地构建；
+   - `scenario`：`baseline` / `uniform` / `hotkey` / `penetration` / `breakdown` / `all` / `redis-outage`；
+   - `cache_profile`：`default` / `l2-only` / `l2-protected` / `l1-l2-unprotected` / `mysql-only` / `bloom-off` / `logical-expire-off` / `fault-drill`（默认 `default`）；
+   - `connections`（默认 `100`）、`threads`（默认 `4`）、`warmup_seconds`（默认 `10`）、`duration_seconds`（默认 `30`；`redis-outage` 推荐 `35`–`40`）、`link_count`（默认 `1000`）；
+   - `fault_delay_seconds`（默认 `5`，仅 `redis-outage` 生效）、`fault_duration_seconds`（默认 `15`，仅 `redis-outage` 生效）；
+3. 运行完成后，在工作流 **Summary** 页面直接查看吞吐延迟表（含 `HTTP 503` 与 MySQL 读写拆解）、**Cache & Coalescing Telemetry**、**`v0.3.0` Resilience & Protection Telemetry** 与故障注入时间线，并可在 **Artifacts** 中下载 `benchmark-results-<image_tag>-<cache_profile>-<scenario>`（保留 30 天）。
 
 ### 2. 使用 `gh` CLI 触发 `v0.2.0` A/B 对照矩阵
 
@@ -161,7 +182,71 @@ gh workflow run benchmark.yml \
   -f cache_profile=default
 ```
 
-### 3. 本地复现命令（Linux / macOS / WSL2）
+### 3. 使用 `gh` CLI 触发 `v0.3.0` 比较与故障演练矩阵
+
+> 以下命令用于发布或预演 `v0.3.0` 时采集对比数据（在正式打标 `0.3.0` 前可将 `-f image_tag=0.3.0` 替换为 `-f image_tag=local --ref main`）：
+
+```bash
+# 实验 1（防穿透 A/B 对照）：penetration 场景关闭 vs 开启 Redis BitMap 布隆过滤器
+gh workflow run benchmark.yml \
+  -f image_tag=0.3.0 \
+  -f scenario=penetration \
+  -f cache_profile=bloom-off \
+  -f connections=100 \
+  -f duration_seconds=30
+
+gh workflow run benchmark.yml \
+  -f image_tag=0.3.0 \
+  -f scenario=penetration \
+  -f cache_profile=default \
+  -f connections=100 \
+  -f duration_seconds=30
+
+# 实验 2（L1 逻辑过期 P99 平滑 A/B 对照）：uniform 高压拐点档（-c 300, 60s）关闭 vs 开启逻辑过期
+gh workflow run benchmark.yml \
+  -f image_tag=0.3.0 \
+  -f scenario=uniform \
+  -f cache_profile=logical-expire-off \
+  -f connections=300 \
+  -f duration_seconds=60
+
+gh workflow run benchmark.yml \
+  -f image_tag=0.3.0 \
+  -f scenario=uniform \
+  -f cache_profile=default \
+  -f connections=300 \
+  -f duration_seconds=60
+
+# 实验 3（v0.3.0 全量回归）：常态档 -c 100 与高压拐点档 -c 300
+gh workflow run benchmark.yml \
+  -f image_tag=0.3.0 \
+  -f scenario=all \
+  -f cache_profile=default \
+  -f connections=100 \
+  -f duration_seconds=30
+
+gh workflow run benchmark.yml \
+  -f image_tag=0.3.0 \
+  -f scenario=all \
+  -f cache_profile=default \
+  -f connections=300 \
+  -f duration_seconds=60
+
+# 实验 4（Redis 故障演练）：确定性 fault-drill 预设 + 5s 基线 / 15s Redis 冻结 / 20s 恢复自愈
+gh workflow run benchmark.yml \
+  -f image_tag=0.3.0 \
+  -f scenario=redis-outage \
+  -f cache_profile=fault-drill \
+  -f connections=100 \
+  -f threads=4 \
+  -f warmup_seconds=10 \
+  -f duration_seconds=40 \
+  -f fault_delay_seconds=5 \
+  -f fault_duration_seconds=15 \
+  -f link_count=1000
+```
+
+### 4. 本地复现命令（Linux / macOS / WSL2）
 
 ```bash
 # 1. 启动压测栈（可按需设置 APP_IMAGE 及缓存开关变量）
@@ -194,6 +279,26 @@ bash scripts/bench/run_bench.sh \
   --compose-file scripts/bench/docker-compose.bench.yaml \
   --image-tag 0.2.0 \
   --output-dir bench-results
+
+# 3b. 可选：在 v0.3.0 镜像上执行 Experiment 4 Redis 故障演练（需使用 fault-drill 环境变量启动栈）
+# CACHE_L1_TTL_SECONDS=5 CACHE_L1_LOGICAL_TTL_JITTER_SECONDS=0 CACHE_L1_STALE_TTL_SECONDS=300 \
+# CACHE_REDIS_CB_OPEN_DURATION=5s CACHE_DB_BACKSOURCE_LIMITER_MAX_CONCURRENT=10 \
+# CACHE_DB_BACKSOURCE_LIMITER_ACQUIRE_TIMEOUT=20ms \
+#   docker compose -f scripts/bench/docker-compose.bench.yaml up -d
+bash scripts/bench/run_bench.sh \
+  --base-url http://127.0.0.1:8080 \
+  --codes-file bench-results/short_codes.txt \
+  --cache-profile fault-drill \
+  --scenarios redis-outage \
+  --threads 4 \
+  --connections 100 \
+  --warmup 10 \
+  --duration 40 \
+  --fault-delay 5 \
+  --fault-duration 15 \
+  --compose-file scripts/bench/docker-compose.bench.yaml \
+  --image-tag local \
+  --output-dir bench-results-outage
 
 # 4. 清理容器与数据卷
 docker compose -f scripts/bench/docker-compose.bench.yaml down -v
@@ -238,7 +343,8 @@ docker compose -f scripts/bench/docker-compose.bench.yaml down -v
 | `v0.1.0` | 纯 MySQL 基线 | 4535.79 | 23.89ms | 21.30ms | 47.00ms | 82.93ms | 13748 | 0 | 16790.97 | 0.43 | [报告](./v0.1.0-baseline.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/51073928819) |
 | `v0.2.0` (`l2-only`) | 纯 L2 Redis 消融对照（无 L1/防击穿） | 4029.84 | 25.31ms | 23.95ms | 42.62ms | 66.23ms | 11994 | 0 | 7672.70 | 4036.60 | [报告](./v0.2.0-cache.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52307823753) |
 | `v0.2.0` (`default`) | 多级缓存 + 防击穿（L1/L2/Singleflight/分布式锁） | 5192.12 | 20.13ms | 19.15ms | 37.33ms | 60.19ms | 15677 | 0 | 9874.30 | 3171.10 | [报告](./v0.2.0-cache.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52307817739) |
-| `v0.3.0` | 异常保护（防穿透 / 雪崩与容错） | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待补充 |
+| `v0.3.0` (`bloom-off`) | 异常保护消融对照（关闭布隆过滤器） | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待补充 |
+| `v0.3.0` (`default`) | 异常保护（布隆过滤器 + 熔断 + 限流 + L1 逻辑过期） | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待补充 |
 | `v0.4.0` | 异步统计与热点晋升 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待补充 |
 
 #### 4. `breakdown` 场景（100% Top-2 热点 + 周期性热点失效，`breakdown_interval=2s`）
@@ -258,7 +364,8 @@ docker compose -f scripts/bench/docker-compose.bench.yaml down -v
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `v0.1.0` | 纯 MySQL 基线 | 2956.52 | 103.28ms | 96.34ms | 175.71ms | 264.67ms | 0 | 11856.45 | 0.40 | [报告](./v0.1.0-baseline.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/51076353271) |
 | `v0.2.0` (`default`) | 多级缓存 + 防击穿（L1/L2/Singleflight/分布式锁） | 3504.67 | 99.23ms | 73.12ms | 203.86ms | 406.05ms | 0 | 7030.27 | 33.73 | [报告](./v0.2.0-cache.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52307831015) |
-| `v0.3.0` | 异常保护（防穿透 / 雪崩与容错） | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待补充 |
+| `v0.3.0` (`logical-expire-off`) | 异常保护消融对照（关闭 L1 逻辑过期） | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待补充 |
+| `v0.3.0` (`default`) | 异常保护（开启 L1 逻辑过期与异步刷新） | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待补充 |
 | `v0.4.0` | 异步统计与热点晋升 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待补充 |
 
 #### 2. `hotkey` 场景（80% 热点 Top-2 + 20% 长尾）
@@ -284,3 +391,9 @@ docker compose -f scripts/bench/docker-compose.bench.yaml down -v
 | 版本 / `cache_profile` | 架构阶段 | QPS (req/s) | Avg Latency | P50 | P90 | P99 | 异常错误数 | MySQL SELECT/s | MySQL INSERT/s | Redis OPS | 报告 / Run 链接 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `v0.2.0` / `default` | L1 + L2 + Singleflight + 分布式锁 | 4213.44 | 76.76ms | 50.50ms | 157.61ms | 249.87ms | 0 | 4224.82 | 4222.12 | 7.52 | [报告](./v0.2.0-cache.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52307831015) |
+
+### C. Experiment 4：Redis 故障演练（`redis-outage`，`cache_profile=fault-drill`，`-t4 -c100`，`duration=40s`，`fault_delay=5s`，`fault_duration=15s`）
+
+| 版本 / `cache_profile` | QPS (req/s) | P99 | HTTP 302 | HTTP 404 | HTTP 503 (受控降级) | 异常错误数 | L1 Stale Hit | L1 Refresh `skipped_circuit_open` | Redis CB Transitions (`C->O / O->HO / HO->C / HO->O`) | Redis CB 终态 | DB Limiter (`acq / rej`) | 报告 / Run 链接 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `v0.3.0` / `fault-drill` | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待实测 | 待补充 |
