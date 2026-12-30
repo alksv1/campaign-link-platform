@@ -75,6 +75,11 @@ campaign-link:
       enabled: ${CACHE_L1_ENABLED:true}
       max-size: ${CACHE_L1_MAX_SIZE:10000}
       ttl-seconds: ${CACHE_L1_TTL_SECONDS:30}
+      logical-expire-enabled: ${CACHE_L1_LOGICAL_EXPIRE_ENABLED:true}
+      stale-ttl-seconds: ${CACHE_L1_STALE_TTL_SECONDS:300}
+      logical-ttl-jitter-seconds: ${CACHE_L1_LOGICAL_TTL_JITTER_SECONDS:5}
+      refresh-threads: ${CACHE_L1_REFRESH_THREADS:4}
+      refresh-queue-capacity: ${CACHE_L1_REFRESH_QUEUE_CAPACITY:256}
     l2:
       enabled: ${CACHE_L2_ENABLED:true}
       key-prefix: "cl:route:"

@@ -13,6 +13,12 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 import java.time.Clock;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 @Configuration
 @EnableConfigurationProperties({
@@ -26,9 +32,37 @@ import java.time.Clock;
 })
 public class RedirectConfig {
 
+    public static final String L1_REFRESH_EXECUTOR_BEAN = "l1RouteRefreshExecutor";
+
     @Bean
     @ConditionalOnMissingBean
     public Clock systemClock() {
         return Clock.systemDefaultZone();
+    }
+
+    /**
+     * L1 逻辑过期后台异步刷新专用有界守护线程池。
+     * <p>
+     * 使用固定有界线程数 + 有界 {@link ArrayBlockingQueue} + {@link ThreadPoolExecutor.AbortPolicy}：
+     * 队列满时快速拒绝并由调用方保留现有 L1 陈旧条目兜底，防止过期波峰积压任务拖垮 JVM 堆或阻塞跳转热路径；
+     * 线程设为守护线程并在 Spring 容器关闭时执行 {@code shutdownNow} 干净退出。
+     */
+    @Bean(name = L1_REFRESH_EXECUTOR_BEAN, destroyMethod = "shutdownNow")
+    public ExecutorService l1RouteRefreshExecutor(L1RouteCacheProperties properties) {
+        AtomicInteger threadSequence = new AtomicInteger(1);
+        ThreadFactory daemonThreadFactory = runnable -> {
+            Thread thread = new Thread(runnable, "l1-route-refresh-" + threadSequence.getAndIncrement());
+            thread.setDaemon(true);
+            return thread;
+        };
+        return new ThreadPoolExecutor(
+                properties.refreshThreads(),
+                properties.refreshThreads(),
+                0L,
+                TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(properties.refreshQueueCapacity()),
+                daemonThreadFactory,
+                new ThreadPoolExecutor.AbortPolicy()
+        );
     }
 }

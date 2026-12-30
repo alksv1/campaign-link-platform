@@ -65,6 +65,7 @@ class RedisCircuitBreakerTest {
 
         // 3. OPEN 窗口内（未满 10s）全部短路，额外 onFailure/onSuccess 不改变 OPEN 状态
         fakeNanos.addAndGet(Duration.ofSeconds(9).toNanos());
+        assertThat(breaker.isOpen()).isTrue();
         assertThat(breaker.tryAcquirePermission()).isFalse();
         assertThat(breaker.tryAcquirePermission()).isFalse();
         breaker.onFailure();
@@ -74,8 +75,13 @@ class RedisCircuitBreakerTest {
         assertThat(transitionCount("open", "half_open")).isZero();
         assertThat(callCount("short_circuited")).isEqualTo(2.0);
 
-        // 4. 满 10s 后首次申请许可触发 OPEN -> HALF_OPEN（放行第 1 个探测）
+        // 4. 满 10s 后 isOpen() 只读返回 false 且不触发状态转换或消耗探测名额；首次申请许可再触发 OPEN -> HALF_OPEN
         fakeNanos.addAndGet(Duration.ofSeconds(1).toNanos());
+        assertThat(breaker.isOpen()).isFalse();
+        assertThat(breaker.state()).isEqualTo(RedisCircuitBreaker.State.OPEN);
+        assertThat(transitionCount("open", "half_open")).isZero();
+        assertThat(callCount("probe_permitted")).isZero();
+
         assertThat(breaker.tryAcquirePermission()).isTrue();
         assertThat(breaker.state()).isEqualTo(RedisCircuitBreaker.State.HALF_OPEN);
         assertThat(breaker.isOpen()).isFalse();

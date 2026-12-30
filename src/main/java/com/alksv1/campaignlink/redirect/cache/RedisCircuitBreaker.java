@@ -239,8 +239,20 @@ public class RedisCircuitBreaker {
         return state;
     }
 
+    /**
+     * 只读判断熔断器当前是否仍处于有效打开（短路）窗口内，不消耗半开探测名额也不触发状态转换。
+     * <p>
+     * 当开关关闭、处于 {@link State#CLOSED}/{@link State#HALF_OPEN}，或虽处于 {@link State#OPEN} 但
+     * {@code openDuration} 冷却窗口已到期（已具备进入半开探测的条件）时均返回 {@code false}，
+     * 使得 L1 后台异步刷新等调用方在故障期直接跳过回源保护 MySQL，并在冷却窗口到期后能够自然触发恢复探测。
+     */
     public boolean isOpen() {
-        return state == State.OPEN;
+        if (!properties.enabled() || state != State.OPEN) {
+            return false;
+        }
+        synchronized (stateLock) {
+            return state == State.OPEN && (nanoTimeSupplier.getAsLong() - openedAtNanos < openDurationNanos);
+        }
     }
 
     public boolean isEnabled() {
