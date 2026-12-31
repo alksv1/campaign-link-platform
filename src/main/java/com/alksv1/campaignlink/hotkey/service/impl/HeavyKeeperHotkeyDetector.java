@@ -3,6 +3,7 @@ package com.alksv1.campaignlink.hotkey.service.impl;
 import com.alksv1.campaignlink.hotkey.config.HotkeyProperties;
 import com.alksv1.campaignlink.hotkey.model.HotkeyEntry;
 import com.alksv1.campaignlink.hotkey.service.HotkeyDetector;
+import com.alksv1.campaignlink.hotkey.service.HotkeyPromotionManager;
 import com.alksv1.campaignlink.hotkey.support.HeavyKeeperSketch;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
@@ -58,8 +59,10 @@ public class HeavyKeeperHotkeyDetector implements HotkeyDetector, SmartLifecycle
     private static final long LOG_THROTTLE_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(5);
     private static final int MAX_DRAIN_CHUNK_SIZE = 1024;
     private static final long MAX_DECAY_CYCLES_PER_TICK = 64L;
+    private static final long PROMOTION_RECONCILE_POLL_CAP_MILLIS = 1000L;
 
     private final HotkeyProperties properties;
+    private final HotkeyPromotionManager promotionManager;
     private final Clock clock;
     private final ArrayBlockingQueue<String> queue;
     private final HeavyKeeperSketch sketch;
@@ -89,10 +92,19 @@ public class HeavyKeeperHotkeyDetector implements HotkeyDetector, SmartLifecycle
     @Autowired
     public HeavyKeeperHotkeyDetector(
             HotkeyProperties properties,
+            HotkeyPromotionManager promotionManager,
             MeterRegistry meterRegistry,
             Clock clock
     ) {
-        this(properties, meterRegistry, clock, HeavyKeeperSketch.DEFAULT_PRNG_SEED);
+        this(properties, promotionManager, meterRegistry, clock, HeavyKeeperSketch.DEFAULT_PRNG_SEED);
+    }
+
+    public HeavyKeeperHotkeyDetector(
+            HotkeyProperties properties,
+            MeterRegistry meterRegistry,
+            Clock clock
+    ) {
+        this(properties, null, meterRegistry, clock, HeavyKeeperSketch.DEFAULT_PRNG_SEED);
     }
 
     public HeavyKeeperHotkeyDetector(
@@ -101,7 +113,18 @@ public class HeavyKeeperHotkeyDetector implements HotkeyDetector, SmartLifecycle
             Clock clock,
             long prngSeed
     ) {
+        this(properties, null, meterRegistry, clock, prngSeed);
+    }
+
+    public HeavyKeeperHotkeyDetector(
+            HotkeyProperties properties,
+            HotkeyPromotionManager promotionManager,
+            MeterRegistry meterRegistry,
+            Clock clock,
+            long prngSeed
+    ) {
         this.properties = Objects.requireNonNull(properties, "properties must not be null");
+        this.promotionManager = promotionManager;
         Objects.requireNonNull(meterRegistry, "meterRegistry must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
         this.queue = new ArrayBlockingQueue<>(properties.sampleQueueCapacity());
@@ -331,6 +354,8 @@ public class HeavyKeeperHotkeyDetector implements HotkeyDetector, SmartLifecycle
                     lastDecayMillis = decayResult.nextAnchorMillis();
                     if (dirty || decayResult.decayed()) {
                         publishSnapshot();
+                    } else {
+                        reconcilePromotion(this.snapshot.orderedEntries());
                     }
                     completeWaiters(flushWaiters);
                     continue;
@@ -352,6 +377,9 @@ public class HeavyKeeperHotkeyDetector implements HotkeyDetector, SmartLifecycle
 
                 long elapsedMillis = Math.max(0L, clock.millis() - lastDecayMillis);
                 long waitMillis = Math.max(1L, halfLifeMillis - elapsedMillis);
+                if (hasTrackedPromotionKeys()) {
+                    waitMillis = Math.min(waitMillis, PROMOTION_RECONCILE_POLL_CAP_MILLIS);
+                }
                 String first = pollNextSample(TimeUnit.MILLISECONDS.toNanos(waitMillis));
 
                 boolean dirty = false;
@@ -371,6 +399,8 @@ public class HeavyKeeperHotkeyDetector implements HotkeyDetector, SmartLifecycle
 
                 if (dirty) {
                     publishSnapshot();
+                } else if (hasTrackedPromotionKeys()) {
+                    reconcilePromotion(this.snapshot.orderedEntries());
                 }
             }
         } finally {
@@ -418,7 +448,21 @@ public class HeavyKeeperHotkeyDetector implements HotkeyDetector, SmartLifecycle
     }
 
     private void publishSnapshot() {
-        this.snapshot = HotkeySnapshot.from(sketch.snapshotTopK());
+        HotkeySnapshot next = HotkeySnapshot.from(sketch.snapshotTopK());
+        this.snapshot = next;
+        reconcilePromotion(next.orderedEntries());
+    }
+
+    private void reconcilePromotion(List<HotkeyEntry> orderedEntries) {
+        if (promotionManager == null) {
+            return;
+        }
+        promotionManager.reconcile(orderedEntries);
+    }
+
+    private boolean hasTrackedPromotionKeys() {
+        return promotionManager != null
+                && (promotionManager.activeHotCount() > 0 || promotionManager.coolingCount() > 0);
     }
 
     private String pollNextSample(long waitNanos) {

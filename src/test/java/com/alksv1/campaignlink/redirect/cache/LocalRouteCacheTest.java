@@ -367,6 +367,67 @@ class LocalRouteCacheTest {
     }
 
     @Test
+    void extendsFreshHitWindowForHotKeyOverrideClampsToPhysicalTtlAndPreservesHardEviction() {
+        L1RouteCacheProperties props = new L1RouteCacheProperties(true, 100, 30, true, 300, 5, 4, 256);
+        AtomicLong injectedJitter = new AtomicLong(0L);
+        LocalRouteCache cache = new LocalRouteCache(props, meterRegistry, fakeTicker, max -> injectedJitter.get());
+
+        // 1. 热点覆盖逻辑 TTL=120s（jitter=0）：60s、119s 时均为 FRESH_HIT，120s 后进入 STALE_HIT
+        RouteSnapshot hotSnapshot = sampleSnapshot("HotTtl01");
+        assertThat(cache.putIfUnchanged(hotSnapshot, cache.currentInvalidationGeneration(), 120L)).isTrue();
+
+        advanceBy(Duration.ofSeconds(60));
+        assertThat(cache.lookup("HotTtl01").status()).isEqualTo(LocalRouteCache.LookupStatus.FRESH_HIT);
+        advanceBy(Duration.ofSeconds(59));
+        assertThat(cache.lookup("HotTtl01").status()).isEqualTo(LocalRouteCache.LookupStatus.FRESH_HIT);
+        advanceBy(Duration.ofSeconds(1));
+        assertThat(cache.lookup("HotTtl01").status()).isEqualTo(LocalRouteCache.LookupStatus.STALE_HIT);
+
+        // 2. 热点覆盖 + jitter 均被钳制在物理 TTL（330s）以内，不会超过物理窗口
+        injectedJitter.set(4L);
+        RouteSnapshot clampedHot = sampleSnapshot("HotTtl02");
+        assertThat(cache.putIfUnchanged(clampedHot, cache.currentInvalidationGeneration(), 500L)).isTrue();
+        advanceBy(Duration.ofSeconds(329));
+        assertThat(cache.lookup("HotTtl02").status()).isEqualTo(LocalRouteCache.LookupStatus.FRESH_HIT);
+        advanceBy(Duration.ofSeconds(1));
+        assertThat(cache.lookup("HotTtl02").status()).isEqualTo(LocalRouteCache.LookupStatus.MISS);
+
+        // 3. 覆盖值不大于默认 ttlSeconds 时退回常规 30s + jitter
+        injectedJitter.set(0L);
+        RouteSnapshot smallerOverride = sampleSnapshot("HotTtl03");
+        assertThat(cache.putIfUnchanged(smallerOverride, cache.currentInvalidationGeneration(), 15L)).isTrue();
+        advanceBy(Duration.ofSeconds(29));
+        assertThat(cache.lookup("HotTtl03").status()).isEqualTo(LocalRouteCache.LookupStatus.FRESH_HIT);
+        advanceBy(Duration.ofSeconds(1));
+        assertThat(cache.lookup("HotTtl03").status()).isEqualTo(LocalRouteCache.LookupStatus.STALE_HIT);
+
+        // 4. 显式写失效（evict）必须立刻硬删除 HOT_L1 条目，并拒绝持有旧代次的并发回填
+        RouteSnapshot evictableHot = sampleSnapshot("HotTtl04");
+        long genBefore = cache.currentInvalidationGeneration();
+        assertThat(cache.putIfUnchanged(evictableHot, genBefore, 120L)).isTrue();
+        assertThat(cache.lookup("HotTtl04").status()).isEqualTo(LocalRouteCache.LookupStatus.FRESH_HIT);
+
+        cache.evict("HotTtl04");
+        cache.cleanUp();
+        assertThat(cache.lookup("HotTtl04").status()).isEqualTo(LocalRouteCache.LookupStatus.MISS);
+        assertThat(cache.putIfUnchanged(evictableHot, genBefore, 120L)).isFalse();
+        assertThat(cache.lookup("HotTtl04").status()).isEqualTo(LocalRouteCache.LookupStatus.MISS);
+        assertThat(backfillSkippedCount()).isEqualTo(1.0);
+    }
+
+    @Test
+    void ignoresHotKeyLogicalTtlOverrideWhenLogicalExpirationIsDisabled() {
+        L1RouteCacheProperties legacyProps = new L1RouteCacheProperties(true, 100, 30, false, 300, 5, 4, 256);
+        LocalRouteCache cache = new LocalRouteCache(legacyProps, meterRegistry, fakeTicker, max -> 0L);
+
+        assertThat(cache.putIfUnchanged(sampleSnapshot("NoLogH01"), cache.currentInvalidationGeneration(), 120L)).isTrue();
+        advanceBy(Duration.ofSeconds(29));
+        assertThat(cache.lookup("NoLogH01").status()).isEqualTo(LocalRouteCache.LookupStatus.FRESH_HIT);
+        advanceBy(Duration.ofSeconds(1));
+        assertThat(cache.lookup("NoLogH01").status()).isEqualTo(LocalRouteCache.LookupStatus.MISS);
+    }
+
+    @Test
     void rejectsInvalidL1CachePropertiesAndLookupResults() {
         assertThatThrownBy(() -> new L1RouteCacheProperties(true, 0, 30))
                 .isInstanceOf(IllegalArgumentException.class);

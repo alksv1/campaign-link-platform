@@ -1,5 +1,7 @@
 package com.alksv1.campaignlink.config;
 
+import com.alksv1.campaignlink.hotkey.model.HotkeyState;
+import com.alksv1.campaignlink.hotkey.service.impl.DefaultHotkeyPromotionManager;
 import com.alksv1.campaignlink.hotkey.service.impl.HeavyKeeperHotkeyDetector;
 import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RedisCircuitBreaker;
@@ -108,7 +110,11 @@ class ActuatorMetricsExposureTest {
                             HeavyKeeperHotkeyDetector.DECAYS_METRIC,
                             HeavyKeeperHotkeyDetector.QUEUE_SIZE_METRIC,
                             HeavyKeeperHotkeyDetector.TRACKED_COUNT_METRIC,
-                            HeavyKeeperHotkeyDetector.TOP1_COUNT_METRIC
+                            HeavyKeeperHotkeyDetector.TOP1_COUNT_METRIC,
+                            DefaultHotkeyPromotionManager.ACTIVE_COUNT_METRIC,
+                            DefaultHotkeyPromotionManager.COOLING_COUNT_METRIC,
+                            DefaultHotkeyPromotionManager.TRANSITIONS_METRIC,
+                            DefaultHotkeyPromotionManager.L1_PROMOTIONS_METRIC
                     )));
 
             mvc.perform(get("/actuator/metrics/{metric}", LocalRouteCache.REQUESTS_METRIC))
@@ -210,6 +216,34 @@ class ActuatorMetricsExposureTest {
             mvc.perform(get("/actuator/metrics/{metric}", HeavyKeeperHotkeyDetector.TOP1_COUNT_METRIC))
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$.name").value(HeavyKeeperHotkeyDetector.TOP1_COUNT_METRIC));
+
+            mvc.perform(get("/actuator/metrics/{metric}", DefaultHotkeyPromotionManager.ACTIVE_COUNT_METRIC))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value(DefaultHotkeyPromotionManager.ACTIVE_COUNT_METRIC));
+
+            mvc.perform(get("/actuator/metrics/{metric}", DefaultHotkeyPromotionManager.COOLING_COUNT_METRIC))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value(DefaultHotkeyPromotionManager.COOLING_COUNT_METRIC));
+
+            mvc.perform(get("/actuator/metrics/{metric}", DefaultHotkeyPromotionManager.TRANSITIONS_METRIC))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value(DefaultHotkeyPromotionManager.TRANSITIONS_METRIC))
+                    .andExpect(jsonPath("$.availableTags[?(@.tag=='from')].values[*]",
+                            hasItems(
+                                    HotkeyState.COLD.tagValue(),
+                                    HotkeyState.HOT_L1.tagValue(),
+                                    HotkeyState.COOLING.tagValue()
+                            )))
+                    .andExpect(jsonPath("$.availableTags[?(@.tag=='to')].values[*]",
+                            hasItems(
+                                    HotkeyState.COLD.tagValue(),
+                                    HotkeyState.HOT_L1.tagValue(),
+                                    HotkeyState.COOLING.tagValue()
+                            )));
+
+            mvc.perform(get("/actuator/metrics/{metric}", DefaultHotkeyPromotionManager.L1_PROMOTIONS_METRIC))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value(DefaultHotkeyPromotionManager.L1_PROMOTIONS_METRIC));
         }
     }
 

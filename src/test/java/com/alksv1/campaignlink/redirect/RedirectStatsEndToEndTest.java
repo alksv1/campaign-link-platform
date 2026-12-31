@@ -1,5 +1,8 @@
 package com.alksv1.campaignlink.redirect;
 
+import com.alksv1.campaignlink.hotkey.service.HotkeyDetector;
+import com.alksv1.campaignlink.hotkey.service.HotkeyPromotionManager;
+import com.alksv1.campaignlink.hotkey.service.impl.DefaultHotkeyPromotionManager;
 import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
 import com.alksv1.campaignlink.stats.entity.ClickEvent;
 import com.alksv1.campaignlink.stats.mapper.ClickEventMapper;
@@ -85,6 +88,12 @@ class RedirectStatsEndToEndTest {
 
     @Autowired
     private MeterRegistry meterRegistry;
+
+    @Autowired
+    private HotkeyDetector hotkeyDetector;
+
+    @Autowired
+    private HotkeyPromotionManager hotkeyPromotionManager;
 
     @Autowired
     private ClickEventMapper clickEventMapper;
@@ -613,6 +622,70 @@ class RedirectStatsEndToEndTest {
         assertThat(buckets.get(1))
                 .containsEntry("CHANNEL", "wechat")
                 .containsEntry("CLICK_COUNT", 1L);
+    }
+
+    @Test
+    void detectsHotShortCodePromotesToHotL1AndExposesViaHotkeysEndpoint() throws Exception {
+        MvcResult campaignResult = mvc.perform(post("/api/campaigns")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "name": "热点探测与晋升端到端活动",
+                                  "status": "ACTIVE",
+                                  "startAt": "2026-06-14T00:00:00",
+                                  "endAt": "2026-06-20T23:59:59"
+                                }
+                                """))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long campaignId = extractLongField(campaignResult.getResponse().getContentAsString(), "id");
+
+        MvcResult linkResult = mvc.perform(post("/api/campaigns/{campaignId}/tracking-links", campaignId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "channel": "douyin",
+                                  "targetUrl": "https://example.com/e2e-hotkey",
+                                  "status": "ACTIVE"
+                                }
+                                """))
+                .andExpect(status().isCreated())
+                .andReturn();
+        String shortCode = extractStringField(linkResult.getResponse().getContentAsString(), "shortCode");
+
+        double promotionsBefore = meterRegistry.get(DefaultHotkeyPromotionManager.L1_PROMOTIONS_METRIC)
+                .counter()
+                .count();
+
+        // 连续发起 200 次 302 跳转（绝大多数命中 L1 FRESH_HIT，但前置旁路采样仍全部计入 HeavyKeeper）
+        for (int i = 0; i < 200; i++) {
+            mvc.perform(get("/r/{shortCode}", shortCode))
+                    .andExpect(status().isFound())
+                    .andExpect(header().string(HttpHeaders.LOCATION, "https://example.com/e2e-hotkey"));
+        }
+        hotkeyDetector.flushNow();
+
+        assertThat(hotkeyPromotionManager.isHot(shortCode)).isTrue();
+
+        mvc.perform(get("/api/hotkeys").param("limit", "5"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.enabled").value(true))
+                .andExpect(jsonPath("$.promotionEnabled").value(true))
+                .andExpect(jsonPath("$.activeHotCount").value(org.hamcrest.Matchers.greaterThanOrEqualTo(1)))
+                .andExpect(jsonPath("$.hotkeys[0].shortCode").value(shortCode))
+                .andExpect(jsonPath("$.hotkeys[0].estimatedCount").value(200))
+                .andExpect(jsonPath("$.hotkeys[0].state").value("HOT_L1"))
+                .andExpect(jsonPath("$.hotkeys[0].promotedAt").isNotEmpty());
+
+        // 清空本机 L1 后再次访问，触发 HOT_L1 延长逻辑 TTL 回填并递增 l1.promotions 计数
+        localRouteCache.evict(shortCode);
+        mvc.perform(get("/r/{shortCode}", shortCode))
+                .andExpect(status().isFound());
+
+        double promotionsAfter = meterRegistry.get(DefaultHotkeyPromotionManager.L1_PROMOTIONS_METRIC)
+                .counter()
+                .count();
+        assertThat(promotionsAfter - promotionsBefore).isEqualTo(1.0);
     }
 
     private static long extractLongField(String json, String fieldName) {

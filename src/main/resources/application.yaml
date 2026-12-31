@@ -147,3 +147,9 @@ campaign-link:
     sample-queue-capacity: ${HOTKEY_SAMPLE_QUEUE_CAPACITY:16384}
     sample-rate: ${HOTKEY_SAMPLE_RATE:1}
     shutdown-timeout: ${HOTKEY_SHUTDOWN_TIMEOUT:2s}
+    promotion-enabled: ${HOTKEY_PROMOTION_ENABLED:true}
+    promote-threshold: ${HOTKEY_PROMOTE_THRESHOLD:200}
+    demote-threshold: ${HOTKEY_DEMOTE_THRESHOLD:100}
+    min-hold-duration: ${HOTKEY_MIN_HOLD_DURATION:15s}
+    cooling-duration: ${HOTKEY_COOLING_DURATION:10s}
+    hot-l1-logical-ttl-seconds: ${HOTKEY_HOT_L1_LOGICAL_TTL_SECONDS:120}
