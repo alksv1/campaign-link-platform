@@ -139,6 +139,72 @@ jobs:
           name: app-jar
           path: dist
 
+      - name: Start RocketMQ 5.3.2 containers for integration smoke
+        run: |
+          set -euo pipefail
+          docker network create ci-rocketmq-net
+          mkdir -p /tmp/ci-rocketmq
+          cat <<'EOF' > /tmp/ci-rocketmq/broker.conf
+          brokerClusterName = DefaultCluster
+          brokerName = broker-a
+          brokerId = 0
+          deleteWhen = 04
+          fileReservedTime = 48
+          brokerRole = ASYNC_MASTER
+          flushDiskType = ASYNC_FLUSH
+          autoCreateTopicEnable = true
+          autoCreateSubscriptionGroup = true
+          brokerIP1 = 127.0.0.1
+          EOF
+
+          docker run -d --name ci-rocketmq-namesrv \
+            --network ci-rocketmq-net \
+            -p 127.0.0.1:9876:9876 \
+            -e JAVA_OPT_EXT="-Xms128m -Xmx128m -Xmn64m" \
+            apache/rocketmq:5.3.2 sh mqnamesrv
+
+          NAMESRV_READY=false
+          for _ in $(seq 1 30); do
+            if docker exec ci-rocketmq-namesrv bash -c 'exec 3<>/dev/tcp/127.0.0.1/9876' 2>/dev/null; then
+              NAMESRV_READY=true
+              break
+            fi
+            sleep 1
+          done
+          if [ "${NAMESRV_READY}" != "true" ]; then
+            echo "Timed out waiting for RocketMQ NameServer on port 9876" >&2
+            docker logs ci-rocketmq-namesrv || true
+            exit 1
+          fi
+
+          docker run -d --name ci-rocketmq-broker \
+            --network ci-rocketmq-net \
+            -p 127.0.0.1:10911:10911 \
+            -v /tmp/ci-rocketmq/broker.conf:/home/rocketmq/rocketmq-5.3.2/conf/broker.conf:ro \
+            -e NAMESRV_ADDR="ci-rocketmq-namesrv:9876" \
+            -e JAVA_OPT_EXT="-Xms256m -Xmx256m -Xmn128m -XX:MaxDirectMemorySize=256m" \
+            apache/rocketmq:5.3.2 sh mqbroker -n ci-rocketmq-namesrv:9876 -c /home/rocketmq/rocketmq-5.3.2/conf/broker.conf
+
+          BROKER_READY=false
+          for _ in $(seq 1 45); do
+            if docker exec ci-rocketmq-broker bash -c 'exec 3<>/dev/tcp/127.0.0.1/10911' 2>/dev/null \
+              && docker exec -e JAVA_OPT_EXT="-Xms128m -Xmx128m -Xmn64m" ci-rocketmq-broker \
+                sh mqadmin clusterList -n ci-rocketmq-namesrv:9876 2>/dev/null | grep -q "broker-a"; then
+              BROKER_READY=true
+              break
+            fi
+            sleep 2
+          done
+          if [ "${BROKER_READY}" != "true" ]; then
+            echo "Timed out waiting for RocketMQ Broker to register with NameServer" >&2
+            docker logs ci-rocketmq-broker || true
+            exit 1
+          fi
+
+          docker exec -e JAVA_OPT_EXT="-Xms128m -Xmx128m -Xmn64m" ci-rocketmq-broker \
+            sh mqadmin updateTopic -n ci-rocketmq-namesrv:9876 -c DefaultCluster -t campaign-link-click-stats -r 4 -w 4
+          echo "RocketMQ 5.3.2 ready and topic campaign-link-click-stats pre-created."
+
       - name: Run integration smoke test
         env:
           SPRING_DATASOURCE_URL: jdbc:mysql://127.0.0.1:3306/campaign_link?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
@@ -146,7 +212,19 @@ jobs:
           SPRING_DATA_REDIS_HOST: 127.0.0.1
           SPRING_DATA_REDIS_PORT: "6379"
           SPRING_FLYWAY_ENABLED: "true"
+          STATS_ROCKETMQ_ENABLED: "true"
+          STATS_ROCKETMQ_NAMESRV_ADDR: "127.0.0.1:9876"
+          MANAGEMENT_ENDPOINTS_INCLUDE: "health,metrics"
         run: bash ./scripts/smoke.sh
+
+      - name: Dump RocketMQ logs on failure
+        if: failure()
+        run: |
+          set +e
+          echo "===== RocketMQ NameServer Logs ====="
+          docker logs --tail=200 ci-rocketmq-namesrv || true
+          echo "===== RocketMQ Broker Logs ====="
+          docker logs --tail=200 ci-rocketmq-broker || true
 
       - name: Upload smoke application log on failure
         if: failure()
@@ -156,3 +234,11 @@ jobs:
           path: app.log
           retention-days: 7
           if-no-files-found: ignore
+
+      - name: Clean up RocketMQ containers
+        if: always()
+        run: |
+          set +e
+          docker rm -f ci-rocketmq-broker ci-rocketmq-namesrv >/dev/null 2>&1 || true
+          docker network rm ci-rocketmq-net >/dev/null 2>&1 || true
+          rm -rf /tmp/ci-rocketmq || true

@@ -2,6 +2,42 @@ include:
   - docker-compose.infra.yaml
 
 services:
+  rocketmq-namesrv:
+    image: apache/rocketmq:5.3.2
+    container_name: campaign-rocketmq-namesrv
+    command: sh mqnamesrv
+    ports:
+      - "127.0.0.1:9876:9876"
+    environment:
+      JAVA_OPT_EXT: "-Xms128m -Xmx128m -Xmn64m"
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9876'"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+  rocketmq-broker:
+    image: apache/rocketmq:5.3.2
+    container_name: campaign-rocketmq-broker
+    command: sh mqbroker -n rocketmq-namesrv:9876 -c /home/rocketmq/rocketmq-5.3.2/conf/broker.conf
+    ports:
+      - "127.0.0.1:10911:10911"
+    depends_on:
+      rocketmq-namesrv:
+        condition: service_healthy
+    environment:
+      NAMESRV_ADDR: rocketmq-namesrv:9876
+      JAVA_OPT_EXT: "-Xms256m -Xmx256m -Xmn128m -XX:MaxDirectMemorySize=256m"
+    volumes:
+      - ./docker/rocketmq/broker.conf:/home/rocketmq/rocketmq-5.3.2/conf/broker.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/10911'"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+      start_period: 10s
+
   app:
     build: .
     container_name: campaign-app
@@ -11,6 +47,8 @@ services:
       mysql:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      rocketmq-broker:
         condition: service_healthy
     environment:
       SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/${MYSQL_DATABASE:-campaign_link}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
@@ -74,6 +112,20 @@ services:
       STATS_DEGRADATION_CONSECUTIVE_FAILURES_TO_LEVEL2: ${STATS_DEGRADATION_CONSECUTIVE_FAILURES_TO_LEVEL2:-3}
       STATS_DEGRADATION_FAILURE_COOLDOWN: ${STATS_DEGRADATION_FAILURE_COOLDOWN:-15s}
       STATS_DEGRADATION_RECOVERY_COOLDOWN: ${STATS_DEGRADATION_RECOVERY_COOLDOWN:-5s}
+      STATS_ROCKETMQ_ENABLED: ${STATS_ROCKETMQ_ENABLED:-true}
+      STATS_ROCKETMQ_NAMESRV_ADDR: ${STATS_ROCKETMQ_NAMESRV_ADDR:-rocketmq-namesrv:9876}
+      STATS_ROCKETMQ_TOPIC: ${STATS_ROCKETMQ_TOPIC:-campaign-link-click-stats}
+      STATS_ROCKETMQ_TAG: ${STATS_ROCKETMQ_TAG:-batch}
+      STATS_ROCKETMQ_PRODUCER_GROUP: ${STATS_ROCKETMQ_PRODUCER_GROUP:-campaign-link-stats-producer}
+      STATS_ROCKETMQ_CONSUMER_GROUP: ${STATS_ROCKETMQ_CONSUMER_GROUP:-campaign-link-stats-consumer}
+      STATS_ROCKETMQ_CONSUMER_ENABLED: ${STATS_ROCKETMQ_CONSUMER_ENABLED:-true}
+      STATS_ROCKETMQ_SEND_TIMEOUT: ${STATS_ROCKETMQ_SEND_TIMEOUT:-1500ms}
+      STATS_ROCKETMQ_SEND_RETRY_TIMES: ${STATS_ROCKETMQ_SEND_RETRY_TIMES:-0}
+      STATS_ROCKETMQ_CONSUME_THREAD_MIN: ${STATS_ROCKETMQ_CONSUME_THREAD_MIN:-2}
+      STATS_ROCKETMQ_CONSUME_THREAD_MAX: ${STATS_ROCKETMQ_CONSUME_THREAD_MAX:-4}
+      STATS_ROCKETMQ_CONSUME_BATCH_MAX_SIZE: ${STATS_ROCKETMQ_CONSUME_BATCH_MAX_SIZE:-16}
+      STATS_ROCKETMQ_MAX_RECONSUME_TIMES: ${STATS_ROCKETMQ_MAX_RECONSUME_TIMES:-5}
+      STATS_ROCKETMQ_VIP_CHANNEL_ENABLED: ${STATS_ROCKETMQ_VIP_CHANNEL_ENABLED:-false}
       MANAGEMENT_ENDPOINTS_INCLUDE: ${MANAGEMENT_ENDPOINTS_INCLUDE:-health}
       SPRINGDOC_ENABLED: ${SPRINGDOC_ENABLED:-true}
       SCALAR_ENABLED: ${SCALAR_ENABLED:-true}

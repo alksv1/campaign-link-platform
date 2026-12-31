@@ -16,7 +16,7 @@ wait_for_campaign_stats() {
   local campaign_id="$1"
   local expected_clicks="$2"
   local expected_channel="$3"
-  local max_attempts="${4:-10}"
+  local max_attempts="${4:-20}"
   local interval_seconds="${5:-0.5}"
   local stats_body=""
 
@@ -60,6 +60,10 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+
+if [ "${STATS_ROCKETMQ_ENABLED:-false}" = "true" ] && [ -z "${MANAGEMENT_ENDPOINTS_INCLUDE:-}" ]; then
+  export MANAGEMENT_ENDPOINTS_INCLUDE="health,metrics"
+fi
 
 java -jar "${JAR_PATH}" > "${APP_LOG}" 2>&1 &
 APP_PID=$!
@@ -238,10 +242,31 @@ printf '%s' "${MISSING_BODY}" | jq -e '.code == "TRACKING_LINK_NOT_FOUND"' > /de
 
 wait_for_campaign_stats "${CREATED_ID}" 3 "douyin"
 
+if [ "${STATS_ROCKETMQ_ENABLED:-false}" = "true" ]; then
+  PRODUCE_OK_BODY=$(curl_with_timeout -fsS "${BASE_URL}/actuator/metrics/campaignlink.stats.mq.produce?tag=result:success")
+  PRODUCE_FAIL_BODY=$(curl_with_timeout -fsS "${BASE_URL}/actuator/metrics/campaignlink.stats.mq.produce?tag=result:failed")
+  CONSUME_APPLIED_BODY=$(curl_with_timeout -fsS "${BASE_URL}/actuator/metrics/campaignlink.stats.mq.consume?tag=result:applied")
+  CONSUME_RETRY_BODY=$(curl_with_timeout -fsS "${BASE_URL}/actuator/metrics/campaignlink.stats.mq.consume?tag=result:retry")
+  CONSUME_MALFORMED_BODY=$(curl_with_timeout -fsS "${BASE_URL}/actuator/metrics/campaignlink.stats.mq.consume?tag=result:malformed")
+
+  PRODUCE_OK=$(printf '%s' "${PRODUCE_OK_BODY}" | jq -er '.measurements[] | select(.statistic == "COUNT") | .value')
+  PRODUCE_FAIL=$(printf '%s' "${PRODUCE_FAIL_BODY}" | jq -er '.measurements[] | select(.statistic == "COUNT") | .value')
+  CONSUME_APPLIED=$(printf '%s' "${CONSUME_APPLIED_BODY}" | jq -er '.measurements[] | select(.statistic == "COUNT") | .value')
+  CONSUME_RETRY=$(printf '%s' "${CONSUME_RETRY_BODY}" | jq -er '.measurements[] | select(.statistic == "COUNT") | .value')
+  CONSUME_MALFORMED=$(printf '%s' "${CONSUME_MALFORMED_BODY}" | jq -er '.measurements[] | select(.statistic == "COUNT") | .value')
+
+  echo "RocketMQ stats metrics verified: produce_success=${PRODUCE_OK}, produce_failed=${PRODUCE_FAIL}, consume_applied=${CONSUME_APPLIED}, consume_retry=${CONSUME_RETRY}, consume_malformed=${CONSUME_MALFORMED}"
+  awk -v ok="${PRODUCE_OK}" 'BEGIN { exit (ok > 0 ? 0 : 1) }'
+  awk -v fail="${PRODUCE_FAIL}" 'BEGIN { exit (fail == 0 ? 0 : 1) }'
+  awk -v app="${CONSUME_APPLIED}" 'BEGIN { exit (app > 0 ? 0 : 1) }'
+  awk -v ret="${CONSUME_RETRY}" 'BEGIN { exit (ret == 0 ? 0 : 1) }'
+  awk -v mal="${CONSUME_MALFORMED}" 'BEGIN { exit (mal == 0 ? 0 : 1) }'
+fi
+
 grep -q "启动预热 Redis 布隆过滤器完成" "${APP_LOG}"
 
-if grep -E "WARN.*LocalRouteCache|ERROR.*LocalRouteCache|WARN.*RedisRouteCache|ERROR.*RedisRouteCache|WARN.*RouteCacheInvalidationListener|ERROR.*RouteCacheInvalidationListener|WARN.*RouteDistributedLock|ERROR.*RouteDistributedLock|WARN.*RouteBloomFilter|ERROR.*RouteBloomFilter|WARN.*RedisCircuitBreaker|ERROR.*RedisCircuitBreaker|WARN.*RouteDbBacksourceLimiter|ERROR.*RouteDbBacksourceLimiter|WARN.*RedirectServiceImpl|ERROR.*RedirectServiceImpl|WARN.*AsyncAggregatingClickEventRecorder|ERROR.*AsyncAggregatingClickEventRecorder|WARN.*StatsDegradationController|ERROR.*StatsDegradationController|L2 Redis 路由缓存|L1 本地路由缓存|L1 路由缓存后台异步刷新|路由分布式锁|布隆过滤器失败|布隆过滤器中断|布隆过滤器返回异常|校验 Redis 布隆过滤器连通性失败|Redis 熔断器|MySQL 路由回源|路由回源限流|异步点击聚合队列已满|异步点击聚合批次落库失败|异步点击聚合器关闭等待超时|统计链路自动降级|统计链路处于 Level 2" "${APP_LOG}"; then
-  echo "Unexpected route cache, Bloom filter, distributed lock, Redis circuit breaker, DB backsource limiter, or async click aggregator warning/error found in application log!"
+if grep -E "WARN.*LocalRouteCache|ERROR.*LocalRouteCache|WARN.*RedisRouteCache|ERROR.*RedisRouteCache|WARN.*RouteCacheInvalidationListener|ERROR.*RouteCacheInvalidationListener|WARN.*RouteDistributedLock|ERROR.*RouteDistributedLock|WARN.*RouteBloomFilter|ERROR.*RouteBloomFilter|WARN.*RedisCircuitBreaker|ERROR.*RedisCircuitBreaker|WARN.*RouteDbBacksourceLimiter|ERROR.*RouteDbBacksourceLimiter|WARN.*RedirectServiceImpl|ERROR.*RedirectServiceImpl|WARN.*AsyncAggregatingClickEventRecorder|ERROR.*AsyncAggregatingClickEventRecorder|WARN.*StatsDegradationController|ERROR.*StatsDegradationController|WARN.*RocketMqClickBatchDispatcher|ERROR.*RocketMqClickBatchDispatcher|WARN.*ClickStatsRocketMqConsumer|ERROR.*ClickStatsRocketMqConsumer|L2 Redis 路由缓存|L1 本地路由缓存|L1 路由缓存后台异步刷新|路由分布式锁|布隆过滤器失败|布隆过滤器中断|布隆过滤器返回异常|校验 Redis 布隆过滤器连通性失败|Redis 熔断器|MySQL 路由回源|路由回源限流|异步点击聚合队列已满|异步点击聚合批次落库失败|异步点击聚合器关闭等待超时|统计链路自动降级|统计链路处于 Level 2|序列化点击统计批次失败|发送点击统计批次到 RocketMQ|RocketMQ 发送点击统计批次返回非 SEND_OK|忽略无法反序列化的点击统计 RocketMQ 毒丸消息|消费点击统计批次落库失败" "${APP_LOG}"; then
+  echo "Unexpected route cache, Bloom filter, distributed lock, Redis circuit breaker, DB backsource limiter, async click aggregator, or RocketMQ warning/error found in application log!"
   exit 1
 fi
 

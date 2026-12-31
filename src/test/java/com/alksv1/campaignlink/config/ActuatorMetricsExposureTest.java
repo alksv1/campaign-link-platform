@@ -8,12 +8,17 @@ import com.alksv1.campaignlink.redirect.cache.RouteDbBacksourceLimiter;
 import com.alksv1.campaignlink.redirect.service.impl.RedirectServiceImpl;
 import com.alksv1.campaignlink.stats.service.impl.AsyncAggregatingClickEventRecorder;
 import com.alksv1.campaignlink.stats.service.impl.ClickStatsBatchServiceImpl;
+import com.alksv1.campaignlink.stats.service.impl.ClickStatsRocketMqConsumer;
+import com.alksv1.campaignlink.stats.service.impl.RocketMqClickBatchDispatcher;
+import com.alksv1.campaignlink.stats.support.RocketMqConsumerClient;
+import com.alksv1.campaignlink.stats.support.RocketMqProducerClient;
 import com.alksv1.campaignlink.stats.support.StatsDegradationController;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
 import static org.hamcrest.Matchers.hasItems;
@@ -177,6 +182,62 @@ class ActuatorMetricsExposureTest {
             mvc.perform(get("/actuator/metrics/{metric}", ClickStatsBatchServiceImpl.BATCH_CLICKS_PERSISTED_METRIC))
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$.name").value(ClickStatsBatchServiceImpl.BATCH_CLICKS_PERSISTED_METRIC));
+        }
+    }
+
+    @Nested
+    @SpringBootTest(properties = {
+            "spring.datasource.url=jdbc:h2:mem:actuator_rocketmq_metrics_test;MODE=MySQL",
+            "spring.datasource.driver-class-name=org.h2.Driver",
+            "spring.datasource.username=sa",
+            "spring.datasource.password=",
+            "management.health.redis.enabled=false",
+            "campaign-link.cache.bloom.warmup-on-startup=false",
+            "MANAGEMENT_ENDPOINTS_INCLUDE=health,metrics",
+            "STATS_ROCKETMQ_ENABLED=true"
+    })
+    @AutoConfigureMockMvc
+    class RocketMqMetricsExposure {
+
+        @MockitoBean
+        private RocketMqProducerClient producerClient;
+
+        @MockitoBean
+        private RocketMqConsumerClient consumerClient;
+
+        @Autowired
+        private MockMvc mvc;
+
+        @Test
+        void exposesPreRegisteredRocketMqProducerAndConsumerMetrics() throws Exception {
+            mvc.perform(get("/actuator/metrics"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.names", hasItems(
+                            RocketMqClickBatchDispatcher.PRODUCE_METRIC,
+                            RocketMqClickBatchDispatcher.PRODUCE_LATENCY_METRIC,
+                            ClickStatsRocketMqConsumer.CONSUME_METRIC,
+                            ClickStatsRocketMqConsumer.CONSUME_LATENCY_METRIC
+                    )));
+
+            mvc.perform(get("/actuator/metrics/{metric}", RocketMqClickBatchDispatcher.PRODUCE_METRIC))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value(RocketMqClickBatchDispatcher.PRODUCE_METRIC))
+                    .andExpect(jsonPath("$.availableTags[?(@.tag=='result')].values[*]",
+                            hasItems("success", "failed")));
+
+            mvc.perform(get("/actuator/metrics/{metric}", RocketMqClickBatchDispatcher.PRODUCE_LATENCY_METRIC))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value(RocketMqClickBatchDispatcher.PRODUCE_LATENCY_METRIC));
+
+            mvc.perform(get("/actuator/metrics/{metric}", ClickStatsRocketMqConsumer.CONSUME_METRIC))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value(ClickStatsRocketMqConsumer.CONSUME_METRIC))
+                    .andExpect(jsonPath("$.availableTags[?(@.tag=='result')].values[*]",
+                            hasItems("applied", "duplicate", "empty", "retry", "malformed")));
+
+            mvc.perform(get("/actuator/metrics/{metric}", ClickStatsRocketMqConsumer.CONSUME_LATENCY_METRIC))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value(ClickStatsRocketMqConsumer.CONSUME_LATENCY_METRIC));
         }
     }
 }

@@ -21,13 +21,17 @@ on:
           - breakdown
           - all
           - redis-outage
+          - mq-outage
       cache_profile:
-        description: 'Cache and protection feature-flag preset (v0.2.0+/v0.3.0+; unknown vars ignored by older images)'
+        description: 'Cache, protection and stats pipeline preset (v0.2.0+/v0.3.0+/v0.4.0+; unknown vars ignored by older images)'
         required: false
         default: 'default'
         type: choice
         options:
           - default
+          - sync-stats
+          - async-direct
+          - mq-fault-drill
           - l2-only
           - l2-protected
           - l1-l2-unprotected
@@ -61,12 +65,12 @@ on:
         default: '1000'
         type: string
       fault_delay_seconds:
-        description: 'Seconds into redis-outage measurement before pausing Redis (redis-outage only)'
+        description: 'Seconds into outage measurement before pausing target container (redis-outage / mq-outage only)'
         required: false
         default: '5'
         type: string
       fault_duration_seconds:
-        description: 'Seconds Redis remains paused during redis-outage before unpausing (redis-outage only)'
+        description: 'Seconds target container remains paused during outage before unpausing (redis-outage / mq-outage only)'
         required: false
         default: '15'
         type: string
@@ -130,7 +134,7 @@ jobs:
             all)
               SCENARIOS="uniform,hotkey,penetration,breakdown"
               ;;
-            uniform|hotkey|penetration|breakdown|redis-outage)
+            uniform|hotkey|penetration|breakdown|redis-outage|mq-outage)
               SCENARIOS="${SCENARIO_PRESET}"
               ;;
             *)
@@ -153,12 +157,55 @@ jobs:
           CACHE_DB_BACKSOURCE_LIMITER_MAX_CONCURRENT="20"
           CACHE_DB_BACKSOURCE_LIMITER_ACQUIRE_TIMEOUT="20ms"
 
+          # Default v0.4.0 async stats, degradation & RocketMQ flags
+          STATS_ASYNC_ENABLED="true"
+          STATS_ASYNC_FLUSH_INTERVAL="1000ms"
+          STATS_DEGRADATION_ENABLED="true"
+          STATS_DEGRADATION_CONSECUTIVE_FAILURES_TO_LEVEL2="3"
+          STATS_DEGRADATION_FAILURE_COOLDOWN="15s"
+          STATS_DEGRADATION_RECOVERY_COOLDOWN="5s"
+          STATS_ROCKETMQ_ENABLED="false"
+          STATS_ROCKETMQ_SEND_TIMEOUT="1500ms"
+
           case "${CACHE_PROFILE}" in
             default)
               CACHE_L1_ENABLED="true"
               CACHE_L2_ENABLED="true"
               SINGLEFLIGHT_ENABLED="true"
               CACHE_LOCK_ENABLED="true"
+              STATS_ASYNC_ENABLED="true"
+              STATS_ROCKETMQ_ENABLED="true"
+              STATS_DEGRADATION_ENABLED="true"
+              ;;
+            sync-stats)
+              CACHE_L1_ENABLED="true"
+              CACHE_L2_ENABLED="true"
+              SINGLEFLIGHT_ENABLED="true"
+              CACHE_LOCK_ENABLED="true"
+              STATS_ASYNC_ENABLED="false"
+              STATS_ROCKETMQ_ENABLED="false"
+              ;;
+            async-direct)
+              CACHE_L1_ENABLED="true"
+              CACHE_L2_ENABLED="true"
+              SINGLEFLIGHT_ENABLED="true"
+              CACHE_LOCK_ENABLED="true"
+              STATS_ASYNC_ENABLED="true"
+              STATS_ROCKETMQ_ENABLED="false"
+              ;;
+            mq-fault-drill)
+              CACHE_L1_ENABLED="true"
+              CACHE_L2_ENABLED="true"
+              SINGLEFLIGHT_ENABLED="true"
+              CACHE_LOCK_ENABLED="true"
+              STATS_ASYNC_ENABLED="true"
+              STATS_ASYNC_FLUSH_INTERVAL="500ms"
+              STATS_ROCKETMQ_ENABLED="true"
+              STATS_ROCKETMQ_SEND_TIMEOUT="1000ms"
+              STATS_DEGRADATION_ENABLED="true"
+              STATS_DEGRADATION_CONSECUTIVE_FAILURES_TO_LEVEL2="3"
+              STATS_DEGRADATION_FAILURE_COOLDOWN="5s"
+              STATS_DEGRADATION_RECOVERY_COOLDOWN="3s"
               ;;
             l2-only)
               CACHE_L1_ENABLED="false"
@@ -218,6 +265,11 @@ jobs:
               ;;
           esac
 
+          if [ "${SCENARIO_PRESET}" = "mq-outage" ] && [ "${STATS_ROCKETMQ_ENABLED}" != "true" ]; then
+            echo "Error: scenario 'mq-outage' requires a profile with STATS_ROCKETMQ_ENABLED=true (use 'mq-fault-drill' or 'default', got '${CACHE_PROFILE}')." >&2
+            exit 1
+          fi
+
           if [ "${IMAGE_TAG}" = "local" ]; then
             APP_IMAGE="campaign-link-platform:local"
           else
@@ -247,6 +299,14 @@ jobs:
             printf 'CACHE_DB_BACKSOURCE_LIMITER_ENABLED=%s\n' "${CACHE_DB_BACKSOURCE_LIMITER_ENABLED}"
             printf 'CACHE_DB_BACKSOURCE_LIMITER_MAX_CONCURRENT=%s\n' "${CACHE_DB_BACKSOURCE_LIMITER_MAX_CONCURRENT}"
             printf 'CACHE_DB_BACKSOURCE_LIMITER_ACQUIRE_TIMEOUT=%s\n' "${CACHE_DB_BACKSOURCE_LIMITER_ACQUIRE_TIMEOUT}"
+            printf 'STATS_ASYNC_ENABLED=%s\n' "${STATS_ASYNC_ENABLED}"
+            printf 'STATS_ASYNC_FLUSH_INTERVAL=%s\n' "${STATS_ASYNC_FLUSH_INTERVAL}"
+            printf 'STATS_DEGRADATION_ENABLED=%s\n' "${STATS_DEGRADATION_ENABLED}"
+            printf 'STATS_DEGRADATION_CONSECUTIVE_FAILURES_TO_LEVEL2=%s\n' "${STATS_DEGRADATION_CONSECUTIVE_FAILURES_TO_LEVEL2}"
+            printf 'STATS_DEGRADATION_FAILURE_COOLDOWN=%s\n' "${STATS_DEGRADATION_FAILURE_COOLDOWN}"
+            printf 'STATS_DEGRADATION_RECOVERY_COOLDOWN=%s\n' "${STATS_DEGRADATION_RECOVERY_COOLDOWN}"
+            printf 'STATS_ROCKETMQ_ENABLED=%s\n' "${STATS_ROCKETMQ_ENABLED}"
+            printf 'STATS_ROCKETMQ_SEND_TIMEOUT=%s\n' "${STATS_ROCKETMQ_SEND_TIMEOUT}"
           } >> "${GITHUB_ENV}"
           {
             printf 'safe_image_tag=%s\n' "${SAFE_IMAGE_TAG}"
@@ -256,7 +316,7 @@ jobs:
 
           echo "Resolved APP_IMAGE=${APP_IMAGE}"
           echo "Resolved SCENARIOS=${SCENARIOS} (fault_delay=${FAULT_DELAY_SECONDS}s, fault_duration=${FAULT_DURATION_SECONDS}s)"
-          echo "Resolved CACHE_PROFILE=${CACHE_PROFILE} (L1=${CACHE_L1_ENABLED}, L1_TTL=${CACHE_L1_TTL_SECONDS}s, LOGICAL_EXPIRE=${CACHE_L1_LOGICAL_EXPIRE_ENABLED}, L2=${CACHE_L2_ENABLED}, SF=${SINGLEFLIGHT_ENABLED}, LOCK=${CACHE_LOCK_ENABLED}, BLOOM=${CACHE_BLOOM_ENABLED}, CB_OPEN=${CACHE_REDIS_CB_OPEN_DURATION}, DB_LIMITER=${CACHE_DB_BACKSOURCE_LIMITER_ENABLED}, DB_MAX_CONC=${CACHE_DB_BACKSOURCE_LIMITER_MAX_CONCURRENT})"
+          echo "Resolved CACHE_PROFILE=${CACHE_PROFILE} (L1=${CACHE_L1_ENABLED}, L1_TTL=${CACHE_L1_TTL_SECONDS}s, LOGICAL_EXPIRE=${CACHE_L1_LOGICAL_EXPIRE_ENABLED}, L2=${CACHE_L2_ENABLED}, SF=${SINGLEFLIGHT_ENABLED}, LOCK=${CACHE_LOCK_ENABLED}, BLOOM=${CACHE_BLOOM_ENABLED}, CB_OPEN=${CACHE_REDIS_CB_OPEN_DURATION}, DB_LIMITER=${CACHE_DB_BACKSOURCE_LIMITER_ENABLED}, DB_MAX_CONC=${CACHE_DB_BACKSOURCE_LIMITER_MAX_CONCURRENT}, STATS_ASYNC=${STATS_ASYNC_ENABLED}, STATS_MQ=${STATS_ROCKETMQ_ENABLED}, FLUSH=${STATS_ASYNC_FLUSH_INTERVAL}, MQ_TIMEOUT=${STATS_ROCKETMQ_SEND_TIMEOUT}, FAIL_COOLDOWN=${STATS_DEGRADATION_FAILURE_COOLDOWN}, REC_COOLDOWN=${STATS_DEGRADATION_RECOVERY_COOLDOWN})"
 
       - name: Install wrk
         run: |
@@ -288,7 +348,32 @@ jobs:
       - name: Start benchmark stack and wait for app health
         run: |
           set -euo pipefail
-          docker compose -f scripts/bench/docker-compose.bench.yaml up -d
+          COMPOSE_ARGS=(-f scripts/bench/docker-compose.bench.yaml)
+          if [ "${STATS_ROCKETMQ_ENABLED}" = "true" ]; then
+            COMPOSE_ARGS+=(--profile rocketmq)
+            docker compose "${COMPOSE_ARGS[@]}" up -d rocketmq-namesrv rocketmq-broker
+
+            BROKER_READY=false
+            for _ in $(seq 1 45); do
+              if docker compose "${COMPOSE_ARGS[@]}" exec -T -e JAVA_OPT_EXT="-Xms128m -Xmx128m -Xmn64m" rocketmq-broker \
+                sh mqadmin clusterList -n rocketmq-namesrv:9876 2>/dev/null | grep -q "broker-a"; then
+                BROKER_READY=true
+                break
+              fi
+              sleep 2
+            done
+            if [ "${BROKER_READY}" != "true" ]; then
+              echo "Timed out waiting for RocketMQ Broker to register with NameServer." >&2
+              docker compose "${COMPOSE_ARGS[@]}" logs --no-color --tail=100 rocketmq-namesrv rocketmq-broker || true
+              exit 1
+            fi
+
+            docker compose "${COMPOSE_ARGS[@]}" exec -T -e JAVA_OPT_EXT="-Xms128m -Xmx128m -Xmn64m" rocketmq-broker \
+              sh mqadmin updateTopic -n rocketmq-namesrv:9876 -c DefaultCluster -t campaign-link-click-stats -r 4 -w 4
+            echo "RocketMQ 5.3.2 ready and topic campaign-link-click-stats pre-created."
+          fi
+
+          docker compose "${COMPOSE_ARGS[@]}" up -d
 
           HEALTH_URL="http://127.0.0.1:8080/actuator/health"
           READY=false
@@ -306,7 +391,7 @@ jobs:
 
           if [ "${READY}" != "true" ]; then
             echo "Timed out waiting for ${HEALTH_URL} to report UP." >&2
-            docker compose -f scripts/bench/docker-compose.bench.yaml ps || true
+            docker compose "${COMPOSE_ARGS[@]}" ps || true
             exit 1
           fi
 
@@ -359,9 +444,13 @@ jobs:
         if: failure()
         run: |
           set +e
-          docker compose -f scripts/bench/docker-compose.bench.yaml ps
+          docker compose -f scripts/bench/docker-compose.bench.yaml --profile rocketmq ps
           echo "===== app logs ====="
-          docker compose -f scripts/bench/docker-compose.bench.yaml logs --no-color --tail=200 app
+          docker compose -f scripts/bench/docker-compose.bench.yaml --profile rocketmq logs --no-color --tail=200 app
+          if [ "${STATS_ROCKETMQ_ENABLED}" = "true" ]; then
+            echo "===== rocketmq-broker logs ====="
+            docker compose -f scripts/bench/docker-compose.bench.yaml --profile rocketmq logs --no-color --tail=100 rocketmq-broker
+          fi
 
       - name: Upload benchmark artifacts
         if: always()
@@ -376,4 +465,4 @@ jobs:
         if: always()
         run: |
           set +e
-          docker compose -f scripts/bench/docker-compose.bench.yaml down -v --remove-orphans
+          docker compose -f scripts/bench/docker-compose.bench.yaml --profile rocketmq down -v --remove-orphans
