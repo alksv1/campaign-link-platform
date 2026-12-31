@@ -12,6 +12,31 @@ curl_with_timeout() {
   curl --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_MAX_TIME}" "$@"
 }
 
+wait_for_campaign_stats() {
+  local campaign_id="$1"
+  local expected_clicks="$2"
+  local expected_channel="$3"
+  local max_attempts="${4:-10}"
+  local interval_seconds="${5:-0.5}"
+  local stats_body=""
+
+  for _ in $(seq 1 "${max_attempts}"); do
+    stats_body=$(curl_with_timeout -fsS "${BASE_URL}/api/campaigns/${campaign_id}/stats")
+    if printf '%s' "${stats_body}" | jq -e \
+      --argjson id "${campaign_id}" \
+      --argjson expected "${expected_clicks}" \
+      --arg ch "${expected_channel}" \
+      '.campaignId == $id and .totalClicks == $expected and (.channelStats | length == 1) and .channelStats[0].channel == $ch and .channelStats[0].clicks == $expected' > /dev/null; then
+      echo "GET /api/campaigns/${campaign_id}/stats response: ${stats_body}"
+      return 0
+    fi
+    sleep "${interval_seconds}"
+  done
+
+  echo "Timed out waiting for campaign ${campaign_id} stats to reach totalClicks=${expected_clicks}. Last response: ${stats_body}"
+  return 1
+}
+
 JAR_FILES=("${JAR_DIR}"/*.jar)
 if [ "${#JAR_FILES[@]}" -ne 1 ] || [ ! -f "${JAR_FILES[0]}" ]; then
   echo "Expected exactly one JAR in ${JAR_DIR}/, found:"
@@ -140,10 +165,7 @@ SECOND_CACHE_CONTROL_HEADER=$(printf '%s\n' "${SECOND_REDIRECT_RESPONSE}" | awk 
 test "${SECOND_LOCATION_HEADER}" = "${TARGET_URL}"
 printf '%s' "${SECOND_CACHE_CONTROL_HEADER}" | grep -iq "no-store"
 
-STATS_BODY=$(curl_with_timeout -fsS "${BASE_URL}/api/campaigns/${CREATED_ID}/stats")
-echo "GET /api/campaigns/${CREATED_ID}/stats response: ${STATS_BODY}"
-printf '%s' "${STATS_BODY}" | jq -e --argjson id "${CREATED_ID}" \
-  '.campaignId == $id and .totalClicks == 2 and (.channelStats | length == 1) and .channelStats[0].channel == "douyin" and .channelStats[0].clicks == 2' > /dev/null
+wait_for_campaign_stats "${CREATED_ID}" 2 "douyin"
 
 # Verify L2 Redis cache invalidation after tracking link status write commit
 DISABLE_LINK_BODY=$(curl_with_timeout -fsS -X PATCH "${BASE_URL}/api/tracking-links/${LINK_ID}/status" \
@@ -214,15 +236,12 @@ test -z "${MISSING_LOCATION_HEADER}"
 MISSING_BODY=$(printf '%s\n' "${MISSING_REDIRECT_RESPONSE}" | awk 'found {print} /^$/ {found=1}')
 printf '%s' "${MISSING_BODY}" | jq -e '.code == "TRACKING_LINK_NOT_FOUND"' > /dev/null
 
-FINAL_STATS_BODY=$(curl_with_timeout -fsS "${BASE_URL}/api/campaigns/${CREATED_ID}/stats")
-echo "Final GET /api/campaigns/${CREATED_ID}/stats response: ${FINAL_STATS_BODY}"
-printf '%s' "${FINAL_STATS_BODY}" | jq -e --argjson id "${CREATED_ID}" \
-  '.campaignId == $id and .totalClicks == 3 and (.channelStats | length == 1) and .channelStats[0].channel == "douyin" and .channelStats[0].clicks == 3' > /dev/null
+wait_for_campaign_stats "${CREATED_ID}" 3 "douyin"
 
 grep -q "启动预热 Redis 布隆过滤器完成" "${APP_LOG}"
 
-if grep -E "WARN.*LocalRouteCache|ERROR.*LocalRouteCache|WARN.*RedisRouteCache|ERROR.*RedisRouteCache|WARN.*RouteCacheInvalidationListener|ERROR.*RouteCacheInvalidationListener|WARN.*RouteDistributedLock|ERROR.*RouteDistributedLock|WARN.*RouteBloomFilter|ERROR.*RouteBloomFilter|WARN.*RedisCircuitBreaker|ERROR.*RedisCircuitBreaker|WARN.*RouteDbBacksourceLimiter|ERROR.*RouteDbBacksourceLimiter|WARN.*RedirectServiceImpl|ERROR.*RedirectServiceImpl|L2 Redis 路由缓存|L1 本地路由缓存|L1 路由缓存后台异步刷新|路由分布式锁|布隆过滤器失败|布隆过滤器中断|布隆过滤器返回异常|校验 Redis 布隆过滤器连通性失败|Redis 熔断器|MySQL 路由回源|路由回源限流" "${APP_LOG}"; then
-  echo "Unexpected L1/L2 route cache, L1 async refresh, Bloom filter, distributed lock, Redis circuit breaker, or DB backsource limiter warning/error found in application log!"
+if grep -E "WARN.*LocalRouteCache|ERROR.*LocalRouteCache|WARN.*RedisRouteCache|ERROR.*RedisRouteCache|WARN.*RouteCacheInvalidationListener|ERROR.*RouteCacheInvalidationListener|WARN.*RouteDistributedLock|ERROR.*RouteDistributedLock|WARN.*RouteBloomFilter|ERROR.*RouteBloomFilter|WARN.*RedisCircuitBreaker|ERROR.*RedisCircuitBreaker|WARN.*RouteDbBacksourceLimiter|ERROR.*RouteDbBacksourceLimiter|WARN.*RedirectServiceImpl|ERROR.*RedirectServiceImpl|WARN.*AsyncAggregatingClickEventRecorder|ERROR.*AsyncAggregatingClickEventRecorder|L2 Redis 路由缓存|L1 本地路由缓存|L1 路由缓存后台异步刷新|路由分布式锁|布隆过滤器失败|布隆过滤器中断|布隆过滤器返回异常|校验 Redis 布隆过滤器连通性失败|Redis 熔断器|MySQL 路由回源|路由回源限流|异步点击聚合队列已满|异步点击聚合批次落库失败|异步点击聚合器关闭等待超时" "${APP_LOG}"; then
+  echo "Unexpected route cache, Bloom filter, distributed lock, Redis circuit breaker, DB backsource limiter, or async click aggregator warning/error found in application log!"
   exit 1
 fi
 
