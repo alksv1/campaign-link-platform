@@ -222,7 +222,7 @@ public class RouteCacheInvalidationListener {
 
         if (!event.blocked() && hotkeyPromotionManager != null) {
             try {
-                hotkeyPromotionManager.unsuppressAll(shortCodes);
+                hotkeyPromotionManager.unsuppressAll(shortCodes, event.banVersion());
             } catch (RuntimeException exception) {
                 log.warn(
                         "活动解封后解除热点晋升抑制失败，已忽略: campaignId={}",
@@ -256,8 +256,7 @@ public class RouteCacheInvalidationListener {
 
         if (event.blocked() && hotkeyPromotionManager != null) {
             try {
-                hotkeyPromotionManager.suppressAll(shortCodes);
-                hotkeyPromotionManager.evictAll(shortCodes);
+                hotkeyPromotionManager.suppressAll(shortCodes, event.banVersion());
             } catch (RuntimeException exception) {
                 log.warn(
                         "活动封禁后清理热点晋升状态失败，已忽略: campaignId={}",

@@ -7,12 +7,14 @@ import com.alksv1.campaignlink.redirect.cache.L1RouteCacheProperties;
 import com.alksv1.campaignlink.redirect.cache.L2RouteCacheProperties;
 import com.alksv1.campaignlink.redirect.cache.RedisCircuitBreakerProperties;
 import com.alksv1.campaignlink.redirect.cache.SingleflightProperties;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 import java.time.Clock;
+import java.time.ZoneId;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ThreadFactory;
@@ -36,8 +38,8 @@ public class RedirectConfig {
 
     @Bean
     @ConditionalOnMissingBean
-    public Clock systemClock() {
-        return Clock.systemDefaultZone();
+    public Clock systemClock(@Value("${campaign-link.time-zone:Asia/Shanghai}") String timeZone) {
+        return Clock.system(ZoneId.of(timeZone));
     }
 
     /**

@@ -285,7 +285,41 @@ $env:SPRING_DATASOURCE_URL="jdbc:mysql://localhost:3306/campaign_link?useUnicode
 .\mvnw.cmd spring-boot:run
 ```
 
-启动后同样可访问 `http://localhost:8080/actuator/health` 与 `http://localhost:8080/scalar` 验证服务状态（本地 `application.yaml` 默认启用异步聚合直连批量落库 `STATS_ASYNC_ENABLED=true` / `STATS_ROCKETMQ_ENABLED=false`，无需本机额外启动 RocketMQ；如需在 IDE 中联调 RocketMQ，可先运行 `docker compose up -d rocketmq-namesrv rocketmq-broker` 并设置 `STATS_ROCKETMQ_ENABLED=true`）；停止仅基础设施容器可执行 `docker compose -f docker-compose.infra.yaml down`。
+4. 本地 `application.yaml` 默认启用异步聚合直连批量落库（`STATS_ASYNC_ENABLED=true`、`STATS_ROCKETMQ_ENABLED=false`），无需额外启动 RocketMQ。如需在宿主机 IDE / Maven 中联调 RocketMQ（`STATS_ROCKETMQ_ENABLED=true`，默认连接 `127.0.0.1:9876`），请使用专用的宿主机联调编排文件 [`docker-compose.rocketmq-host.yaml`](docker-compose.rocketmq-host.yaml)（挂载 [`docker/rocketmq/broker-host.conf`](docker/rocketmq/broker-host.conf)，配置 `brokerIP1 = 127.0.0.1`，并在 `127.0.0.1` 上暴露 `9876`、`10909`、`10911`、`10912` 端口），而**不要**直接从 `docker-compose.yaml` 单独拉起 `rocketmq-broker`（后者为容器网络内 `app` 配置了 `brokerIP1 = rocketmq-broker`，宿主机 JVM 无法解析）：
+
+```bash
+# 与 MySQL + Redis 基础设施一并启动（宿主机 IDE 联调推荐）
+docker compose -f docker-compose.infra.yaml -f docker-compose.rocketmq-host.yaml up -d
+
+# 或仅启动 RocketMQ（配合本机已有的 MySQL / Redis）
+docker compose -f docker-compose.rocketmq-host.yaml up -d
+```
+
+启动本地应用时设置 `STATS_ROCKETMQ_ENABLED=true` 即可直连宿主机回环 RocketMQ：
+
+```bash
+# Linux / macOS（若使用 docker-compose.infra.yaml 的 MySQL，同时保留上述 SPRING_DATASOURCE_URL 环境变量）
+STATS_ROCKETMQ_ENABLED=true ./mvnw spring-boot:run
+```
+
+```powershell
+# Windows PowerShell（若使用 docker-compose.infra.yaml 的 MySQL，同时保留上述 SPRING_DATASOURCE_URL 环境变量）
+$env:STATS_ROCKETMQ_ENABLED="true"
+.\mvnw.cmd spring-boot:run
+```
+
+启动后同样可访问 `http://localhost:8080/actuator/health` 与 `http://localhost:8080/scalar` 验证服务状态；停止容器可按实际启动方式执行：
+
+```bash
+# 仅基础设施
+docker compose -f docker-compose.infra.yaml down
+
+# 基础设施 + 宿主机联调 RocketMQ
+docker compose -f docker-compose.infra.yaml -f docker-compose.rocketmq-host.yaml down
+
+# 仅宿主机联调 RocketMQ
+docker compose -f docker-compose.rocketmq-host.yaml down
+```
 
 ---
 
@@ -379,7 +413,7 @@ curl -sS http://localhost:8080/api/campaigns/1/stats
   - **双层风控封禁闸门收敛模型**：在接收 `POST /api/campaigns/{id}/block` 的实例上，事务提交后 0ms 立即生效于本机封禁闸门、L1/L2 清理与热点抑制（零泄漏）；同时通过 Redis Lua 单调 `banVersion` 守卫同步持久化至共享键 `cl:ban:campaign:{campaignId}`，新启动节点经 `CampaignBanSyncRunner`（`RISK_BAN_SYNC_ON_STARTUP=true`）启动全量加载，其余存量实例在 L2 回源/刷新或 L1 TTL 到期时自动同步最新 `banVersion` 并清理本地缓存（未内置跨实例实时推送广播通道，多节点场景需结合业务 SLO 权衡 L1 逻辑/物理 TTL 配置或在接入层配合网关拦截）。
   - **单机容量天花板**：在 4 vCPU 单机基准测试中，MySQL 写瓶颈与 Redis 热点瓶颈均已消除，当前单机容量天花板位于 JVM 应用层 CPU（`~225%–283%`，峰值 `~46.2k–49.1k req/s`）。
 - **布隆过滤器容量规划**：`RouteBloomFilter` 基于共享 Redis BitMap 实现，支持启动预热与建链增量写入，不支持按单条短码删除位图位；部署前需按预期短码总量合理配置 `CACHE_BLOOM_EXPECTED_INSERTIONS` 与 `CACHE_BLOOM_FPP`。
-- **默认本地回环监听**：仓库内默认 Compose 文件仅将宿主机端口（含 App `8080`、MySQL `3306`、Redis `6379`、RocketMQ NameServer `9876` 与 Broker `10911`）绑定至 `127.0.0.1` 回环地址，避免本地服务无意暴露到局域网或公网。
+- **默认本地回环监听**：仓库内默认 Compose 文件仅将宿主机端口（含 App `8080`、MySQL `3306`、Redis `6379`、RocketMQ NameServer `9876` 与 Broker `10911`，宿主机联调编排另含 `10909`/`10912`）绑定至 `127.0.0.1` 回环地址，避免本地服务无意暴露到局域网或公网。
 - **管理接口认证授权**：在网关层为管理类接口（`/api/**`）接入认证与授权，避免管理面直接暴露公网。
 - **监控端点访问控制**：默认仅暴露 `/actuator/health`（`MANAGEMENT_ENDPOINTS_INCLUDE=health`）；若按需启用 `metrics` 等监控端点，务必将 `/actuator/**` 限制在内网或独立运维端口访问。
 - **外部 Secret 注入**：通过外部 Secret 管理系统注入数据库凭据，避免使用默认 Compose 凭据或明文配置。
