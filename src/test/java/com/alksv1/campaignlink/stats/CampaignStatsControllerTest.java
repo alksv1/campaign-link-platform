@@ -3,7 +3,10 @@ package com.alksv1.campaignlink.stats;
 import com.alksv1.campaignlink.campaign.entity.Campaign;
 import com.alksv1.campaignlink.campaign.mapper.CampaignMapper;
 import com.alksv1.campaignlink.stats.dto.ClickEventRecordCommand;
+import com.alksv1.campaignlink.stats.model.ClickStatsBatch;
+import com.alksv1.campaignlink.stats.model.ClickStatsBucket;
 import com.alksv1.campaignlink.stats.service.ClickEventRecorder;
+import com.alksv1.campaignlink.stats.service.ClickStatsBatchService;
 import com.alksv1.campaignlink.trackinglink.entity.TrackingLink;
 import com.alksv1.campaignlink.trackinglink.mapper.TrackingLinkMapper;
 import org.junit.jupiter.api.Test;
@@ -12,6 +15,9 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.annotation.Transactional;
+
+import java.time.LocalDateTime;
+import java.util.List;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -39,6 +45,9 @@ class CampaignStatsControllerTest {
 
     @Autowired
     private ClickEventRecorder clickEventRecorder;
+
+    @Autowired
+    private ClickStatsBatchService clickStatsBatchService;
 
     @Test
     void returnsZeroTotalClicksAndEmptyChannelStatsWhenCampaignHasNoClicks() throws Exception {
@@ -83,6 +92,44 @@ class CampaignStatsControllerTest {
                 .andExpect(jsonPath("$.channelStats[1].clicks").value(2))
                 .andExpect(jsonPath("$.channelStats[2].channel").value("weibo"))
                 .andExpect(jsonPath("$.channelStats[2].clicks").value(2));
+    }
+
+    @Test
+    void mergesLegacyClickEventsAndMinuteAggregatedStatsInHttpResponse() throws Exception {
+        long campaignId = createCampaign("双源统计合并活动");
+        TrackingLink wechatLink = createTrackingLink(campaignId, "wechat", "StMgWx01");
+        TrackingLink weiboLink = createTrackingLink(campaignId, "weibo", "StMgWb01");
+        TrackingLink douyinLink = createTrackingLink(campaignId, "douyin", "StMgDy01");
+        TrackingLink bilibiliLink = createTrackingLink(campaignId, "bilibili", "StMgBl01");
+
+        // 历史明细表 click_event：wechat=2, weibo=3
+        recordClick(wechatLink, null, "MicroMessenger/8.0", "10.0.0.1");
+        recordClick(wechatLink, null, "MicroMessenger/8.0", "10.0.0.2");
+        recordClick(weiboLink, null, "WeiboApp", "10.0.0.3");
+        recordClick(weiboLink, null, "WeiboApp", "10.0.0.4");
+        recordClick(weiboLink, null, "WeiboApp", "10.0.0.5");
+
+        // 新分钟聚合表 click_stats_minute：wechat=+4(=6), douyin=+3, bilibili=+3
+        LocalDateTime minute = LocalDateTime.of(2026, 6, 15, 16, 0, 0);
+        clickStatsBatchService.persistBatch(new ClickStatsBatch("ctrl-dual-source-001", List.of(
+                new ClickStatsBucket(campaignId, wechatLink.getId(), "wechat", minute, "MOBILE", "WECHAT", 4L),
+                new ClickStatsBucket(campaignId, douyinLink.getId(), "douyin", minute, "MOBILE", "DOUYIN", 3L),
+                new ClickStatsBucket(campaignId, bilibiliLink.getId(), "bilibili", minute, "DESKTOP", "CHROME", 3L)
+        )));
+
+        mvc.perform(get("/api/campaigns/{campaignId}/stats", campaignId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.campaignId").value(campaignId))
+                .andExpect(jsonPath("$.totalClicks").value(15))
+                .andExpect(jsonPath("$.channelStats.length()").value(4))
+                .andExpect(jsonPath("$.channelStats[0].channel").value("wechat"))
+                .andExpect(jsonPath("$.channelStats[0].clicks").value(6))
+                .andExpect(jsonPath("$.channelStats[1].channel").value("bilibili"))
+                .andExpect(jsonPath("$.channelStats[1].clicks").value(3))
+                .andExpect(jsonPath("$.channelStats[2].channel").value("douyin"))
+                .andExpect(jsonPath("$.channelStats[2].clicks").value(3))
+                .andExpect(jsonPath("$.channelStats[3].channel").value("weibo"))
+                .andExpect(jsonPath("$.channelStats[3].clicks").value(3));
     }
 
     @Test

@@ -1,6 +1,9 @@
 package com.alksv1.campaignlink.redirect;
 
 import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
+import com.alksv1.campaignlink.stats.model.ClickStatsBatch;
+import com.alksv1.campaignlink.stats.model.ClickStatsBucket;
+import com.alksv1.campaignlink.stats.service.ClickStatsBatchService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -64,10 +67,15 @@ class RedirectStatsEndToEndTest {
     @Autowired
     private LocalRouteCache localRouteCache;
 
+    @Autowired
+    private ClickStatsBatchService clickStatsBatchService;
+
     @AfterEach
     void tearDown() {
         List<String> shortCodes = jdbcTemplate.queryForList("SELECT short_code FROM tracking_link", String.class);
         localRouteCache.evictAll(shortCodes);
+        jdbcTemplate.update("DELETE FROM click_stats_minute");
+        jdbcTemplate.update("DELETE FROM click_batch_dedup");
         jdbcTemplate.update("DELETE FROM click_event");
         jdbcTemplate.update("DELETE FROM tracking_link");
         jdbcTemplate.update("DELETE FROM campaign");
@@ -360,6 +368,73 @@ class RedirectStatsEndToEndTest {
                 campaignId
         );
         assertThat(recordedCount).isEqualTo(1);
+    }
+
+    @Test
+    void mergesLiveRedirectClickEventsWithMinuteAggregatedBatchesInCampaignStats() throws Exception {
+        MvcResult campaignResult = mvc.perform(post("/api/campaigns")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "name": "双源合并端到端活动",
+                                  "status": "ACTIVE",
+                                  "startAt": "2026-06-14T00:00:00",
+                                  "endAt": "2026-06-20T23:59:59"
+                                }
+                                """))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long campaignId = extractLongField(campaignResult.getResponse().getContentAsString(), "id");
+
+        MvcResult wechatLinkResult = mvc.perform(post("/api/campaigns/{campaignId}/tracking-links", campaignId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "channel": "wechat",
+                                  "targetUrl": "https://example.com/dual-source?utm_source=wechat",
+                                  "status": "ACTIVE"
+                                }
+                                """))
+                .andExpect(status().isCreated())
+                .andReturn();
+        String wechatBody = wechatLinkResult.getResponse().getContentAsString();
+        long wechatLinkId = extractLongField(wechatBody, "id");
+        String wechatCode = extractStringField(wechatBody, "shortCode");
+
+        MvcResult douyinLinkResult = mvc.perform(post("/api/campaigns/{campaignId}/tracking-links", campaignId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "channel": "douyin",
+                                  "targetUrl": "https://example.com/dual-source?utm_source=douyin",
+                                  "status": "ACTIVE"
+                                }
+                                """))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long douyinLinkId = extractLongField(douyinLinkResult.getResponse().getContentAsString(), "id");
+
+        // 真实跳转写入 click_event（wechat: 2）
+        mvc.perform(get("/r/{shortCode}", wechatCode))
+                .andExpect(status().isFound());
+        mvc.perform(get("/r/{shortCode}", wechatCode))
+                .andExpect(status().isFound());
+
+        // 分钟聚合批次写入 click_stats_minute（wechat: +3, douyin: +5）
+        clickStatsBatchService.persistBatch(new ClickStatsBatch("e2e-dual-source-001", List.of(
+                new ClickStatsBucket(campaignId, wechatLinkId, "wechat", FIXED_NOW, "MOBILE", "WECHAT", 3L),
+                new ClickStatsBucket(campaignId, douyinLinkId, "douyin", FIXED_NOW, "MOBILE", "DOUYIN", 5L)
+        )));
+
+        mvc.perform(get("/api/campaigns/{campaignId}/stats", campaignId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.campaignId").value(campaignId))
+                .andExpect(jsonPath("$.totalClicks").value(10))
+                .andExpect(jsonPath("$.channelStats.length()").value(2))
+                .andExpect(jsonPath("$.channelStats[0].channel").value("douyin"))
+                .andExpect(jsonPath("$.channelStats[0].clicks").value(5))
+                .andExpect(jsonPath("$.channelStats[1].channel").value("wechat"))
+                .andExpect(jsonPath("$.channelStats[1].clicks").value(5));
     }
 
     private static long extractLongField(String json, String fieldName) {

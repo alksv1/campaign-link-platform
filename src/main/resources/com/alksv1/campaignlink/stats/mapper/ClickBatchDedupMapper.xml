@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.alksv1.campaignlink.stats.mapper.ClickBatchDedupMapper">
+
+    <insert id="insertIgnore">
+        INSERT IGNORE INTO click_batch_dedup (
+            batch_id, item_count, total_clicks
+        )
+        VALUES (
+            #{batchId}, #{itemCount}, #{totalClicks}
+        )
+    </insert>
+</mapper>
