@@ -6,20 +6,20 @@
 
 ## 一、固定控制变量（Control Variables）
 
-为确保不同版本（`v0.1.0` → `v0.4.0`）以及 `v0.2.0` 内部不同缓存策略（`cache_profile`）之间的压测结果具备严格可比性，GitHub Actions 压测工作流（[`.github/workflows/benchmark.yml`](../../.github/workflows/benchmark.yml)）与编排文件（[`scripts/bench/docker-compose.bench.yaml`](../../scripts/bench/docker-compose.bench.yaml)）固定了以下实验条件：
+为确保不同版本（`v0.1.0` → `v0.5.0`）以及各版本内部不同策略预设（`cache_profile`）之间的压测结果具备严格可比性，GitHub Actions 压测工作流（[`.github/workflows/benchmark.yml`](../../.github/workflows/benchmark.yml)）与编排文件（[`scripts/bench/docker-compose.bench.yaml`](../../scripts/bench/docker-compose.bench.yaml)）固定了以下实验条件：
 
 | 控制项 | 固定配置 | 说明 |
 | --- | --- | --- |
 | 执行环境 | GitHub Actions `ubuntu-latest`（4 vCPU / 16 GB RAM） | 避免本机环境差异影响横向对比 |
 | 应用 JVM | `JAVA_TOOL_OPTIONS="-Xms512m -Xmx512m"` | 固定堆内存大小，消除动态扩容抖动 |
 | 文档与监控端点 | `SPRINGDOC_ENABLED=false`、`SCALAR_ENABLED=false`、`MANAGEMENT_ENDPOINTS_INCLUDE=health,metrics` | 关闭文档端点，仅按需暴露健康与 Micrometer 指标（`v0.1.0` 忽略未知变量并优雅降级为 `N/A`） |
-| 数据库 | `mysql:8.4`（`SPRING_FLYWAY_ENABLED=true`） | 每次压测全新初始化并自动执行 Flyway 迁移（`V1`–`V4`） |
+| 数据库 | `mysql:8.4`（`SPRING_FLYWAY_ENABLED=true`） | 每次压测全新初始化并自动执行 Flyway 迁移（`V1`–`V5`） |
 | Redis | `redis:7.4-alpine`，限制 `cpus: "0.5"`、`mem_limit: 256m` | 固定单机热点瓶颈，便于对比多级缓存与热点保护收益 |
-| RocketMQ（可选 `--profile rocketmq`） | `apache/rocketmq:5.3.2`：`rocketmq-namesrv`（`0.5 CPU / 256MB`，JVM `128m`）+ `rocketmq-broker`（`1.0 CPU / 768MB`，JVM `256m`） | 仅在 `STATS_ROCKETMQ_ENABLED=true` 预设（如 `v0.4.0 default` / `mq-fault-drill`）下启动并预创建 `campaign-link-click-stats` Topic |
+| RocketMQ（可选 `--profile rocketmq`） | `apache/rocketmq:5.3.2`：`rocketmq-namesrv`（`0.5 CPU / 256MB`，JVM `128m`）+ `rocketmq-broker`（`1.0 CPU / 768MB`，JVM `256m`） | 仅在 `STATS_ROCKETMQ_ENABLED=true` 预设（如 `v0.4.0` / `v0.5.0` `default`、`mq-fault-drill`）下启动并预创建 `campaign-link-click-stats` Topic |
 | 数据集规模 | 1 个 `ACTIVE` 活动 + 1,000 条 `ACTIVE` 渠道短链（轮换 `douyin` / `wechat` / `weibo` / `xiaohongshu`） | 由 `scripts/bench/seed.py` 自动造数，并在 `seed_meta.json` 的 `hotLinks` 默认记录前 100 条热点短链 ID 与短码（可通过 `--hot-meta-count` 调整，上限为 `--count`） |
 | 热点定义 | 前 `HOT_COUNT=2` 条短码作为爆款热点 | 固定热点集中度 |
 | 压测客户端 | `wrk`，默认 `-t4 -c100`，预热 `10s`，正式采样 `30s` | 带 `--latency` 采集 P50 / P75 / P90 / P99 |
-| 存储与缓存指标 | MySQL `Questions` / `Com_select` / `Com_insert` 增量 ÷ 时长；Redis `total_commands_processed` 增量 ÷ 时长；Actuator Micrometer 缓存、韧性防护与异步统计/MQ 管线计数器增量；`GET /api/campaigns/{id}/stats` 增量 | 区分 MySQL 读/写负载并量化 L1/L2 命中率、Singleflight 合并、分布式锁、三级降级与 RocketMQ 削峰效果 |
+| 存储与缓存指标 | MySQL `Questions` / `Com_select` / `Com_insert` 增量 ÷ 时长；Redis `total_commands_processed` 增量 ÷ 时长；Actuator Micrometer 缓存、韧性防护、异步统计/MQ 管线、HeavyKeeper 热点探测与风控封禁计数器增量；`GET /api/campaigns/{id}/stats` 增量与 `GET /api/hotkeys` 快照 | 区分 MySQL 读/写负载并量化 L1/L2 命中率、Singleflight 合并、分布式锁、三级降级、RocketMQ 削峰、HeavyKeeper Top-K 精度与风控零泄漏拦截效果 |
 
 ---
 
@@ -55,10 +55,20 @@
      2. **Phase 2（Broker 冻结故障期，`docker pause rocketmq-broker` 持续 `--fault-duration` 秒，默认 `15s`）**：异步生产者发送超时失败达到 `consecutiveFailuresToLevel2`（默认 `3` 次）后立即触发 `StatsDegradationController` 切入 `LEVEL_2` 故障保护，在热路径入口零对象分配短路弃数以保护 302 延迟与队列安全；冷却到期后步降至 `LEVEL_1` 半开探测（跳过 UA 解析、保留 100% 精确 PV 并按确定性步长保留 10% 渠道归因）；
      3. **Phase 3（故障恢复窗口，`docker unpause rocketmq-broker` 后至采样结束，外加最长 10s 追平窗）**：Broker 解冻后半开探测发送成功，连续失败清零，降级控制器经滞回冷却自动恢复 `LEVEL_0 (0)`，消费者恢复正常幂等落库。
 
+7. **`zipf`（Zipf 长尾偏斜分布，[`scripts/bench/zipf.lua`](../../scripts/bench/zipf.lua)）**
+   - 对全部 1,000 条合法短码预计算精确离散 Zipf（默认 $s=1.2$）累积分布函数（CDF），头部热点高度集中而长尾短码持续被采样，预期状态码全部为 `302`。用于验证 HeavyKeeper 固定内存 Top-K 探测精度、半衰期衰减与四态滞回自动晋升（`COLD / HOT_L1 / COOLING`）。
+
+8. **`ban-purge`（Experiment 5：在线风控紧急封禁与零泄漏强制清理演练，[`scripts/bench/ban_purge.lua`](../../scripts/bench/ban_purge.lua)）**
+   - 持续高频压测活动 `1` 的前 `HOT_COUNT=2` 条爆款短码；预热期先将其自动晋升至 `HOT_L1`（`120s` 延长逻辑 TTL）；
+   - 正式采样第 `--fault-delay` 秒（`v0.5.0` 官方演练采用 `10s`）在线高并发冲击下实时调用 `POST /api/campaigns/{id}/block`，随后立即发起 100 次串行零泄漏审计探针；
+   - 校验封禁前 `302` 与封禁后 `410` 均正常计数且 `Unexpected Errors == 0`，100 次探针 `100/100` 返回 `410 Gone`（`0` 次 `302` 泄漏），本地封禁闸门 O(1) 短路零穿透后端存储，以及被封短码立即驱逐并抑制在 `COLD` 态。
+
 工作流内置场景预设（`scenario` 输入项）：
 - `baseline`：依次运行 `uniform,hotkey,penetration`
 - `all`：依次运行 `uniform,hotkey,penetration,breakdown`（保持与 `v0.2.0` 完全向后兼容）
+- `zipf`：运行 Zipf（$s=1.2$）偏斜负载压测，观测 HeavyKeeper 探测与滞回自动晋升
 - `redis-outage`：运行 Experiment 4 Redis 故障演练（支持可选输入 `fault_delay_seconds` 默认 `5`、`fault_duration_seconds` 默认 `15`）
+- `ban-purge`：运行 Experiment 5 在线风控封禁与缓存/热点强制清理演练（支持可选输入 `fault_delay_seconds`，推荐 `10`）
 - `mq-outage`：运行 Experiment 6 RocketMQ Broker 故障演练（需配合 `mq-fault-drill` 或 `default` 预设，支持 `fault_delay_seconds` / `fault_duration_seconds`）
 - 也可单独选择 `uniform`、`hotkey`、`penetration` 或 `breakdown`
 
@@ -68,11 +78,11 @@
 
 ### 1. `cache_profile` 预设矩阵
 
-[`benchmark.yml`](../../.github/workflows/benchmark.yml) 提供 `cache_profile` 选项，用于在同一镜像上隔离验证 `v0.2.0`（L1/L2/Singleflight/分布式锁）、`v0.3.0`（布隆过滤器、L1 逻辑过期、Redis 熔断与 MySQL 回源限流）以及 `v0.4.0`（异步点击聚合、三级降级与 RocketMQ 削峰解耦）的增量收益（旧版本镜像会忽略未知环境变量，保持向后兼容）：
+[`benchmark.yml`](../../.github/workflows/benchmark.yml) 提供 `cache_profile` 选项，用于在同一镜像上隔离验证 `v0.2.0`（L1/L2/Singleflight/分布式锁）、`v0.3.0`（布隆过滤器、L1 逻辑过期、Redis 熔断与 MySQL 回源限流）、`v0.4.0`（异步点击聚合、三级降级与 RocketMQ 削峰解耦）以及 `v0.5.0`（HeavyKeeper 热点探测/自动晋升与版本化风控紧急封禁）的增量收益（旧版本镜像会忽略未知环境变量，保持向后兼容）：
 
 | `cache_profile` | 关键覆盖变量（其余沿用 `docker-compose.bench.yaml` 默认值） | 实验对照目的 |
 | --- | --- | --- |
-| `default` | `L1=true`、`L2=true`、`SF=true`、`LOCK=true`、`BLOOM=true`、`L1_LOGICAL_EXPIRE=true`、`REDIS_CB=true`、`DB_LIMITER=true`、`STATS_ASYNC=true`、`STATS_ROCKETMQ=true`、`STATS_DEGRADATION=true` | 完整默认配置（`v0.4.0` 全防护 + 异步统计 + RocketMQ + 三级降级全开；旧镜像自动忽略新变量） |
+| `default` | `L1=true`、`L2=true`、`SF=true`、`LOCK=true`、`BLOOM=true`、`L1_LOGICAL_EXPIRE=true`、`REDIS_CB=true`、`DB_LIMITER=true`、`STATS_ASYNC=true`、`STATS_ROCKETMQ=true`、`STATS_DEGRADATION=true`（`v0.5.0+` 同时默认开启 `HOTKEY_ENABLED=true`、`HOTKEY_PROMOTION_ENABLED=true`、`RISK_BAN_SYNC_ON_STARTUP=true`） | 完整默认配置（全防护 + 异步统计 + RocketMQ + 三级降级 + 热点探测晋升 + 风控封禁闸门全开；旧镜像自动忽略新变量） |
 | `sync-stats` | 缓存/韧性全开，覆盖 `STATS_ASYNC_ENABLED=false`、`STATS_ROCKETMQ_ENABLED=false` | `v0.4.0` 同镜像 A/B 基线：关闭异步统计与 RocketMQ，退回同步 `click_event INSERT` |
 | `async-direct` | 缓存/韧性全开，覆盖 `STATS_ASYNC_ENABLED=true`、`STATS_ROCKETMQ_ENABLED=false` | `v0.4.0` 同镜像 A/B 对照：开启 JVM 异步聚合与三级降级，但关闭 RocketMQ 直连 MySQL 批量 UPSERT |
 | `mq-fault-drill` | `default` 基础上覆盖 `STATS_ASYNC_FLUSH_INTERVAL=500ms`、`STATS_ROCKETMQ_SEND_TIMEOUT=1000ms`、`STATS_DEGRADATION_CONSECUTIVE_FAILURES_TO_LEVEL2=3`、`STATS_DEGRADATION_FAILURE_COOLDOWN=5s`、`STATS_DEGRADATION_RECOVERY_COOLDOWN=3s` | `v0.4.0` Experiment 6（`mq-outage`）确定性故障演练调优：确保单次 40s 压测完整观测 `LEVEL_0 -> LEVEL_2 -> LEVEL_1 (10% 采样探测) -> LEVEL_0` 自愈闭环 |
@@ -84,9 +94,9 @@
 | `logical-expire-off` | 默认全开，仅覆盖 `CACHE_L1_LOGICAL_EXPIRE_ENABLED=false` | `v0.3.0` A/B 对照：在 `uniform -c 300` 场景下隔离量化 L1 逻辑过期与异步刷新对 P99 尾延迟毛刺的平滑效果 |
 | `fault-drill` | 默认全开，叠加 `CACHE_L1_TTL_SECONDS=5`、`CACHE_L1_LOGICAL_TTL_JITTER_SECONDS=0`、`CACHE_L1_STALE_TTL_SECONDS=300`、`CACHE_REDIS_CB_OPEN_DURATION=5s`、`CACHE_DB_BACKSOURCE_LIMITER_MAX_CONCURRENT=10`、`CACHE_DB_BACKSOURCE_LIMITER_ACQUIRE_TIMEOUT=20ms` | `v0.3.0` Experiment 4（`redis-outage`）确定性故障演练调优：确保单次 35s–40s 压测完整观测 `CLOSED -> OPEN -> HALF_OPEN -> CLOSED`、L1 `STALE_HIT` 兜底与回源限流受控 `503` |
 
-### 2. MySQL 读/写拆解、Cache 遥测与 `v0.3.0` / `v0.4.0` 韧性与异步管线遥测
+### 2. MySQL 读/写拆解、Cache 遥测与 `v0.3.0` / `v0.4.0` / `v0.5.0` 韧性、异步与热点风控遥测
 
-`run_bench.sh` 在 `summary.md` 中输出四类诊断信息（旧镜像未暴露 `/actuator/metrics` 或缺少新指标/标签时均优雅降级为 `N/A`，绝不中断压测）：
+`run_bench.sh` 在 `summary.md` 中输出五类诊断信息（旧镜像未暴露 `/actuator/metrics` 或缺少新指标/标签时均优雅降级为 `N/A`，绝不中断压测）：
 
 1. **吞吐、延迟与 MySQL 读/写拆解（`HTTP 503` 与 `MySQL SELECT/s` vs `MySQL INSERT/s`）**
    - 吞吐主表在 `HTTP 302` / `HTTP 404` 旁独立拆出 **`HTTP 503`**（受控回源限流降级计数），将受控 `503` 与非预期 `5xx`/socket 异常清晰分离；在 `penetration` 与 `redis-outage` 混合场景下，按请求类别拆分 `VALID_302` / `VALID_404` / `VALID_503` 与 `MISSING_404` / `MISSING_302` / `MISSING_503`，仅将 `MISSING_404` 视为预期 `404`（并在 `redis-outage` 中将 `VALID_503`/`MISSING_503` 视为受控限流降级），任何命中合法短链却返回 `404`（`VALID_404`）或不存在短码返回 `302`（`MISSING_302`）均计入 `Unexpected Errors`。
@@ -112,6 +122,10 @@
    - **RocketMQ 生产与消费**：`campaignlink.stats.mq.produce`（`success` / `failed`）与 `campaignlink.stats.mq.consume`（`applied` / `duplicate` / `empty` / `retry` / `malformed`）；
    - **批次幂等落库与统计接口核对**：`campaignlink.stats.batch.persist`（`applied` / `duplicate` / `empty`）、`campaignlink.stats.batch.clicks.persisted` 与采样前后 `GET /api/campaigns/{id}/stats` 增量（`Campaign Stats Delta`）；
    - **Fault Injection Timeline (`mq-outage`)**：运行 `mq-outage` 时记录 Broker 容器 ID、暂停/解冻精确 UTC 时间戳，并执行 7 项自动化 `Drill Validation` 校验（`Unexpected Errors == 0`、`mq_produce_failed >= 3`、`degradation_to_level2 >= 1`、`dropped_degraded > 0`、`degradation_level_end == LEVEL_0`、`mq_consume_applied > 0`、`campaign_stats_delta > 0`）。
+5. **`v0.5.0` Hotkey Detection & Risk-Control Telemetry（新增热点探测与风控封禁汇总表）**
+   - **HeavyKeeper 采样与半衰期衰减**：`campaignlink.hotkey.samples`（`enqueued` / `dropped_queue_full` / `skipped_sampling` / `dropped_shutdown`）、`campaignlink.hotkey.decays`、`campaignlink.hotkey.queue.size`、`campaignlink.hotkey.tracked.count` 与 `campaignlink.hotkey.top1.count`；
+   - **滞回状态机与 L1 热点晋升**：`campaignlink.hotkey.transitions`（`cold->hot_l1`、`hot_l1->cooling`、`cooling->hot_l1`、`cooling->cold`）、`campaignlink.hotkey.active.count`、`campaignlink.hotkey.cooling.count`、`campaignlink.hotkey.l1.promotions` 及场景结束瞬时 `GET /api/hotkeys?limit=3` Top-3 快照；
+   - **版本化风控封禁与零泄漏审计（`ban-purge`）**：`campaignlink.risk.ban.operations`（`action:block` / `unblock`）、`campaignlink.risk.redirect.blocked`、`campaignlink.risk.ban.stale_version_rejected`、`campaignlink.risk.ban.active.count`；运行 `ban-purge` 时额外输出 `Risk-Control Ban & Purge Timeline` 并执行自动化 `Drill Validation` 校验（`ban_http_status == 200`、`ban_version >= 1`、`post_ban_probe == 100/100` `410` 且 `0` `302` 泄漏、`wrk_302 > 0`、`wrk_410 > 0`、`Unexpected Errors == 0`、`risk_redirect_blocked > 0`、`banned_codes_still_hot == 0`）。
 
 ---
 
@@ -121,12 +135,12 @@
 
 1. 打开仓库的 **Actions** → 选择左侧 **Benchmark** 工作流；
 2. 点击 **Run workflow**，按需选择分支与参数：
-   - `image_tag`：填写 GHCR 已发布标签（如 `0.1.0`、`0.2.0`、`0.3.0`、`0.4.0`），或填 `local` 基于当前分支 `Dockerfile` 本地构建；
-   - `scenario`：`baseline` / `uniform` / `hotkey` / `penetration` / `breakdown` / `all` / `redis-outage` / `mq-outage`；
+   - `image_tag`：填写 GHCR 已发布标签（如 `0.1.0`、`0.2.0`、`0.3.0`、`0.4.0`、`0.5.0`），或填 `local` 基于当前分支 `Dockerfile` 本地构建；
+   - `scenario`：`baseline` / `uniform` / `hotkey` / `zipf` / `penetration` / `breakdown` / `all` / `redis-outage` / `mq-outage` / `ban-purge`；
    - `cache_profile`：`default` / `sync-stats` / `async-direct` / `mq-fault-drill` / `l2-only` / `l2-protected` / `l1-l2-unprotected` / `mysql-only` / `bloom-off` / `logical-expire-off` / `fault-drill`（默认 `default`）；
-   - `connections`（默认 `100`）、`threads`（默认 `4`）、`warmup_seconds`（默认 `10`）、`duration_seconds`（默认 `30`；`redis-outage` / `mq-outage` 推荐 `35`–`40`）、`link_count`（默认 `1000`）；
-   - `fault_delay_seconds`（默认 `5`，仅 `redis-outage` / `mq-outage` 生效）、`fault_duration_seconds`（默认 `15`，仅 `redis-outage` / `mq-outage` 生效）；
-3. 运行完成后，在工作流 **Summary** 页面直接查看吞吐延迟表（含 `HTTP 503` 与 MySQL 读写拆解）、**Cache & Coalescing Telemetry**、**`v0.3.0` Resilience & Protection Telemetry**、**`v0.4.0` Async Stats & RocketMQ Pipeline Telemetry** 与故障注入时间线，并可在 **Artifacts** 中下载 `benchmark-results-<image_tag>-<cache_profile>-<scenario>`（保留 30 天）。
+   - `connections`（默认 `100`）、`threads`（默认 `4`）、`warmup_seconds`（默认 `10`）、`duration_seconds`（默认 `30`；`redis-outage` / `mq-outage` 推荐 `35`–`40`，`zipf` 长窗档推荐 `60`）、`link_count`（默认 `1000`）；
+   - `fault_delay_seconds`（默认 `5`，`redis-outage` / `mq-outage` / `ban-purge` 生效；`ban-purge` 推荐 `10`）、`fault_duration_seconds`（默认 `15`，仅 `redis-outage` / `mq-outage` 生效）；
+3. 运行完成后，在工作流 **Summary** 页面直接查看吞吐延迟表（含 `HTTP 503` 与 MySQL 读写拆解）、**Cache & Coalescing Telemetry**、**`v0.3.0` Resilience & Protection Telemetry**、**`v0.4.0` Async Stats & RocketMQ Pipeline Telemetry**、**`v0.5.0` Hotkey Detection & Auto-Promotion Telemetry** 与故障/风控演练时间线，并可在 **Artifacts** 中下载 `benchmark-results-<image_tag>-<cache_profile>-<scenario>`（保留 30 天）。
 
 ### 2. 使用 `gh` CLI 触发 `v0.2.0` A/B 对照矩阵
 
@@ -289,7 +303,30 @@ gh workflow run benchmark.yml \
   -f link_count=1000
 ```
 
-### 5. 本地复现命令（Linux / macOS / WSL2）
+### 5. 使用 `gh` CLI 触发 `v0.5.0` Zipf 热点探测、回归与 Experiment 5 风控演练矩阵
+
+```bash
+# 1. Zipf (s=1.2) 偏斜负载：常态档 (-c 100 -d 30s) 与高压长窗档 (-c 300 -d 60s)
+gh workflow run benchmark.yml -f image_tag=0.5.0 -f scenario=zipf -f cache_profile=default -f connections=100 -f duration_seconds=30
+gh workflow run benchmark.yml -f image_tag=0.5.0 -f scenario=zipf -f cache_profile=default -f connections=300 -f duration_seconds=60
+
+# 2. 全量 4 场景回归校验（vs v0.4.0 default）
+gh workflow run benchmark.yml -f image_tag=0.5.0 -f scenario=all -f cache_profile=default -f connections=100 -f duration_seconds=30
+
+# 3. Experiment 5（在线风控紧急封禁与零泄漏强制清理演练）：ban-purge
+gh workflow run benchmark.yml \
+  -f image_tag=0.5.0 \
+  -f scenario=ban-purge \
+  -f cache_profile=default \
+  -f connections=100 \
+  -f threads=4 \
+  -f warmup_seconds=10 \
+  -f duration_seconds=30 \
+  -f fault_delay_seconds=10 \
+  -f link_count=1000
+```
+
+### 6. 本地复现命令（Linux / macOS / WSL2）
 
 ```bash
 # 1. 启动压测栈（可按需设置 APP_IMAGE 及缓存开关变量）
@@ -358,6 +395,7 @@ docker compose -f scripts/bench/docker-compose.bench.yaml down -v
 > - **`v0.2.0`**：[`v0.2.0-cache.md`](./v0.2.0-cache.md)（常态档 `default -c 100`：[Run #52307817739](https://github.com/alksv1/campaign-link-platform/actions/runs/52307817739)；消融对照 `l2-only -c 100`：[Run #52307823753](https://github.com/alksv1/campaign-link-platform/actions/runs/52307823753)；高压拐点档 `default -c 300`：[Run #52307831015](https://github.com/alksv1/campaign-link-platform/actions/runs/52307831015)）
 > - **`v0.3.0`**：[`v0.3.0-resilience.md`](./v0.3.0-resilience.md)（常态档 `default -c 100`：[Run #52904685215](https://github.com/alksv1/campaign-link-platform/actions/runs/52904685215)；防穿透消融 `bloom-off -c 100`：[Run #52904691999](https://github.com/alksv1/campaign-link-platform/actions/runs/52904691999)；高压拐点档 `default -c 300`：[Run #52904688489](https://github.com/alksv1/campaign-link-platform/actions/runs/52904688489)；Experiment 4 故障演练 `fault-drill -c 100`：[Run #52904695959](https://github.com/alksv1/campaign-link-platform/actions/runs/52904695959)）
 > - **`v0.4.0`**：[`v0.4.0-async-stats.md`](./v0.4.0-async-stats.md)（同镜像同步基线 `sync-stats -c 100`：[Run #52928430449](https://github.com/alksv1/campaign-link-platform/actions/runs/52928430449)；本地直连异步 `async-direct -c 100`：[Run #52928440066](https://github.com/alksv1/campaign-link-platform/actions/runs/52928440066)；RocketMQ 默认常态档 `default -c 100`：[Run #52928411071](https://github.com/alksv1/campaign-link-platform/actions/runs/52928411071)；RocketMQ 高压拐点档 `default -c 300`：[Run #52928421085](https://github.com/alksv1/campaign-link-platform/actions/runs/52928421085)；Experiment 6 MQ 故障演练 `mq-fault-drill -c 100`：[Run #52928451809](https://github.com/alksv1/campaign-link-platform/actions/runs/52928451809)）
+> - **`v0.5.0`**：[`v0.5.0-hotkey-risk.md`](./v0.5.0-hotkey-risk.md)（Zipf 常态档 `zipf -c 100`：[Run #52949479649](https://github.com/alksv1/campaign-link-platform/actions/runs/52949479649)；Zipf 高压长窗档 `zipf -c 300`：[Run #52949491036](https://github.com/alksv1/campaign-link-platform/actions/runs/52949491036)；全量回归 `all -c 100`：[Run #52949500558](https://github.com/alksv1/campaign-link-platform/actions/runs/52949500558)；Experiment 5 风控封禁演练 `ban-purge -c 100`：[Run #52949509252](https://github.com/alksv1/campaign-link-platform/actions/runs/52949509252)）
 
 ### A. 常态档（`-t4 -c100`，`warmup=10s`，`duration=30s`）
 
@@ -372,6 +410,7 @@ docker compose -f scripts/bench/docker-compose.bench.yaml down -v
 | `v0.4.0` (`sync-stats`) | 同镜像同步统计对照（关闭异步聚合与 RocketMQ） | 6485.23 | 17.83ms | 13.88ms | 38.33ms | 72.78ms | 0 | 12985.20 | 33.80 | [报告](./v0.4.0-async-stats.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52928430449) |
 | `v0.4.0` (`async-direct`) | 异步内存聚合 + 直连批量 UPSERT（高基数触发 `LEVEL_2` 弃数 `348,375`） | 21532.41 | 5.76ms | 4.30ms | 9.42ms | 40.18ms | 0 | 109.50 | 33.80 | [报告](./v0.4.0-async-stats.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52928440066) |
 | `v0.4.0` (`default`) | 异步统计 + 三级降级 + RocketMQ 削峰解耦（全程 `LEVEL_0` 零弃数） | 16313.59 | 8.77ms | 5.46ms | 15.35ms | 81.68ms | 0 | 155.17 | 33.80 | [报告](./v0.4.0-async-stats.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52928411071) |
+| `v0.5.0` (`default`) | HeavyKeeper 热点探测/自动晋升 + 版本化风控封禁闸门（`+7.1%` vs `v0.4.0`） | 17469.88 | 7.97ms | 5.09ms | - | 69.79ms | 0 | INSERT `49.30/s` | - | [报告](./v0.5.0-hotkey-risk.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52949500558) |
 
 #### 2. `hotkey` 场景（80% 热点 Top-2 + 20% 长尾）
 
@@ -384,6 +423,7 @@ docker compose -f scripts/bench/docker-compose.bench.yaml down -v
 | `v0.4.0` (`sync-stats`) | 同镜像同步统计对照（关闭异步聚合与 RocketMQ） | 7465.35 | 15.45ms | 12.55ms | 31.28ms | 68.28ms | 0 | 14945.20 | 33.77 | [报告](./v0.4.0-async-stats.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52928430449) |
 | `v0.4.0` (`async-direct`) | 异步内存聚合 + 直连批量 UPSERT（全程 `LEVEL_0`） | 32650.66 | 3.12ms | 2.95ms | 4.94ms | 8.58ms | 0 | 67.40 | 33.80 | [报告](./v0.4.0-async-stats.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52928440066) |
 | `v0.4.0` (`default`) | 异步统计 + 三级降级 + RocketMQ 削峰解耦（全程 `LEVEL_0`） | 38258.61 | 2.69ms | 2.48ms | 4.32ms | 8.00ms | 0 | 78.60 | 33.77 | [报告](./v0.4.0-async-stats.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52928411071) |
+| `v0.5.0` (`default`) | HeavyKeeper 热点探测/自动晋升 + 风控封禁闸门（L1 Refresh `1000->881`, `-11.9%`） | 37577.06 | 2.84ms | 2.54ms | - | 10.97ms | 0 | INSERT `21.93/s` | - | [报告](./v0.5.0-hotkey-risk.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52949500558) |
 
 #### 3. `penetration` 场景（70% 热点 + 20% 长尾 + 10% 不存在短码）
 
@@ -397,6 +437,7 @@ docker compose -f scripts/bench/docker-compose.bench.yaml down -v
 | `v0.4.0` (`sync-stats`) | 同镜像同步统计对照（关闭异步聚合与 RocketMQ） | 7485.60 | 16.01ms | 12.98ms | 34.09ms | 73.98ms | 22427 | 0 | 13489.87 | 2276.13 | [报告](./v0.4.0-async-stats.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52928430449) |
 | `v0.4.0` (`async-direct`) | 异步内存聚合 + 直连批量 UPSERT（Bloom 100% 拦截） | 27340.82 | 3.96ms | 3.51ms | 6.53ms | 15.77ms | 82080 | 0 | 56.43 | 8242.67 | [报告](./v0.4.0-async-stats.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52928440066) |
 | `v0.4.0` (`default`) | 异步统计 + 三级降级 + RocketMQ 削峰解耦（Bloom 100% 拦截） | 32104.29 | 3.27ms | 2.96ms | 5.46ms | 11.16ms | 96512 | 0 | 66.00 | 9686.93 | [报告](./v0.4.0-async-stats.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52928411071) |
+| `v0.5.0` (`default`) | HeavyKeeper 抗扫描零污染 + 风控封禁闸门（Bloom 100% 拦截，`Active/Cooling=2/0`） | 33118.89 | 3.28ms | 2.86ms | - | 13.64ms | 99548 | 0 | - | - | [报告](./v0.5.0-hotkey-risk.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52949500558) |
 
 #### 4. `breakdown` 场景（100% Top-2 热点 + 周期性热点失效，`breakdown_interval=2s`）
 
@@ -408,6 +449,7 @@ docker compose -f scripts/bench/docker-compose.bench.yaml down -v
 | `v0.4.0` / `sync-stats` | 同镜像同步统计对照（关闭异步聚合与 RocketMQ） | 7816.91 | 14.15ms | 12.13ms | 28.99ms | 51.86ms | 0 | 7827.47 | 7824.47 | 398.13 | [报告](./v0.4.0-async-stats.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52928430449) |
 | `v0.4.0` / `async-direct` | 异步内存聚合 + 直连批量 UPSERT | 36879.31 | 2.76ms | 2.65ms | 4.27ms | 7.55ms | 0 | 10.40 | 7.40 | 342.00 | [报告](./v0.4.0-async-stats.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52928440066) |
 | `v0.4.0` / `default` | 异步统计 + 三级降级 + RocketMQ 削峰解耦 | 44691.52 | 2.28ms | 2.15ms | 3.56ms | 6.57ms | 0 | 11.93 | 8.93 | 364.60 | [报告](./v0.4.0-async-stats.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52928411071) |
+| `v0.5.0` / `default` | HeavyKeeper 热点晋升（44 次重建即恢复 120s 热点 TTL）+ 风控闸门（14 完整波次） | 46225.35 | 2.28ms | 2.10ms | - | 8.29ms | 0 | - | 9.27 | - | [报告](./v0.5.0-hotkey-risk.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52949500558) |
 
 ### B. 高压拐点档（`-t4 -c300`，`duration=60s`，`warmup=15s`（`v0.1.0`）/ `10s`（`v0.2.0` / `v0.3.0` / `v0.4.0`））
 
@@ -457,3 +499,16 @@ docker compose -f scripts/bench/docker-compose.bench.yaml down -v
 | 版本 / `cache_profile` | QPS (req/s) | P50 / P99 | HTTP 302 | 异常错误数 | Async (`enq / qfull / shed`) | MQ Produce (`ok / fail`) | Degradation (`toL1 / toL2 / toL0 / end`) | L1 Sampled (`samp / unsamp`) | MQ Consume (`app / dup / ret`) | Clicks Persisted / Stats Delta | Drill Validation | 报告 / Run 链接 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
 | `v0.4.0` / `mq-fault-drill` | 32113.68 | `2.76ms` / `12.63ms` | 1285842 | 0 | `840851 / 0 / 445071` | `1222 / 14` | `2 / 1 / 1 / LEVEL_0 (0)` | `16961 / 152644` (`10.000%`) | `1254 / 0 / 0` | `858937` / `859610` | **`PASSED`** | [报告](./v0.4.0-async-stats.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52928451809) |
+
+### E. Zipf 偏斜负载（`zipf`，Zipf $s=1.2$，`default`，HeavyKeeper 探测精度与四态滞回晋升）
+
+| 版本 / 档位 | QPS (req/s) | Avg / P50 / P90 / P99 | HTTP 302 | 异常错误数 | L1 Hit Rate | MySQL QPS (`SELECT/s` / `INSERT/s`) | Redis OPS | Hotkey Samples（0 丢样） / Decays | Transitions (`C->H / H->Cool / Cool->H / Cool->C`) | Top-3 相对比值（理论 `1 : 0.435 : 0.268`） | 报告 / Run 链接 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| `v0.5.0` / `-c 100 -d 30s` | 10064.91 | `13.38ms / 9.12ms / 24.49ms / 98.84ms` | 302206 | 0 | `100.00%` | `29.13` (`15.83` / `5.13`) | 119.60 | `302298 / 0` / `4` | `25 / 4 / 2 / 0` | `1 : 0.431 : 0.269` | [报告](./v0.5.0-hotkey-risk.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52949479649) |
+| `v0.5.0` / `-c 300 -d 60s` | 17515.21 | `22.24ms / 15.85ms / 32.26ms / 167.15ms` | 1052669 | 0 | `100.00%` | `42.82` (`20.07` / `8.97`) | 118.05 | `1052951 / 0` / `7` | `13 / 11 / 8 / 2` | **`1 : 0.435 : 0.267`** | [报告](./v0.5.0-hotkey-risk.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52949491036) |
+
+### F. Experiment 5：在线风控紧急封禁与强制清理演练（`ban-purge`，`default`，`-t4 -c100 -d30s`，`fault_delay=10s`）
+
+| 版本 / `cache_profile` | QPS (req/s) | P50 / P99 | Block API（HTTP / Version / Latency） | Post-Ban 探针（`410` / `302` 泄漏） | `wrk` 实时切分（`302` / `410`） | 异常错误数 | Risk Metrics（`block / blocked_410 / stale_rej / active_end`） | Hotkeys（`pre -> post / end`） | Redis OPS / MySQL QPS | 统计精准隔离（`enq / persisted / delta`） | Drill Validation | 报告 / Run 链接 |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| `v0.5.0` / `default` | 17606.85 | `5.14ms` / `51.41ms` | `HTTP 200` / `v1` / `295ms` | **`100/100`** / **`0`** | `186424` / `342053` | 0 | `1 / 342245 / 0 / 1` | **`2 -> 0 (end: 0)`** | `0.63` / `5.57` | `186424 / 186424 / 186424` | **`PASSED`** | [报告](./v0.5.0-hotkey-risk.md) / [Run](https://github.com/alksv1/campaign-link-platform/actions/runs/52949509252) |
