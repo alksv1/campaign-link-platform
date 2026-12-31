@@ -361,10 +361,11 @@ bash scripts/bench/run_bench.sh \
   --output-dir bench-results
 
 # 3b. 可选：在 v0.3.0 镜像上执行 Experiment 4 Redis 故障演练（需使用 fault-drill 环境变量启动栈）
-# CACHE_L1_TTL_SECONDS=5 CACHE_L1_LOGICAL_TTL_JITTER_SECONDS=0 CACHE_L1_STALE_TTL_SECONDS=300 \
-# CACHE_REDIS_CB_OPEN_DURATION=5s CACHE_DB_BACKSOURCE_LIMITER_MAX_CONCURRENT=10 \
-# CACHE_DB_BACKSOURCE_LIMITER_ACQUIRE_TIMEOUT=20ms \
-#   docker compose -f scripts/bench/docker-compose.bench.yaml up -d
+APP_IMAGE=ghcr.io/alksv1/campaign-link-platform:0.3.0 \
+CACHE_L1_TTL_SECONDS=5 CACHE_L1_LOGICAL_TTL_JITTER_SECONDS=0 CACHE_L1_STALE_TTL_SECONDS=300 \
+CACHE_REDIS_CB_OPEN_DURATION=5s CACHE_DB_BACKSOURCE_LIMITER_MAX_CONCURRENT=10 \
+CACHE_DB_BACKSOURCE_LIMITER_ACQUIRE_TIMEOUT=20ms \
+  docker compose -f scripts/bench/docker-compose.bench.yaml up -d --wait
 bash scripts/bench/run_bench.sh \
   --base-url http://127.0.0.1:8080 \
   --codes-file bench-results/short_codes.txt \
@@ -377,7 +378,7 @@ bash scripts/bench/run_bench.sh \
   --fault-delay 5 \
   --fault-duration 15 \
   --compose-file scripts/bench/docker-compose.bench.yaml \
-  --image-tag local \
+  --image-tag 0.3.0 \
   --output-dir bench-results-outage
 
 # 4. 清理容器与数据卷

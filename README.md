@@ -17,7 +17,7 @@
   - 404 / 410 / 503 拒绝跳转场景以及 `HEAD` 探测请求不会写入点击记录；
   - 默认以 O(1) 非阻塞异步入队方式记录点击（与 MySQL 写入彻底解耦）；点击队列满载、降级熔断或同步回退模式落库异常时均不会阻塞 302 跳转主链路返回。
 - **多级路由缓存、防击穿与韧性容错保护**：
-  - **L1 本地缓存与逻辑过期（`LocalRouteCache`）**：Caffeine 承载热路径无锁读（默认 `max-size=10000`），常规短码采用逻辑过期 TTL（默认 `30s` + `0–5s` 随机抖动）与物理兜底 TTL（`stale-ttl=300s`），已晋升为 `HOT_L1` 的热点短码自动延长逻辑 TTL 至 `120s`（`HOTKEY_HOT_L1_LOGICAL_TTL_SECONDS`）。逻辑过期后立即以 `STALE_HIT` 零阻塞返回，并按短码去重提交有界后台线程池（默认 `4` 线程、`256` 队列）异步刷新；单调递增失效代次（`invalidationGeneration`）保证写失效发生后后台刷新绝不回填旧快照；
+  - **L1 本地缓存与逻辑过期（`LocalRouteCache`）**：Caffeine 承载热路径无锁读（默认 `max-size=10000`），常规短码采用逻辑过期 TTL（默认 `30s` + `0–5s` 随机抖动）与物理过期 TTL（默认 `330s`，即 `30s` 基础逻辑 TTL 加 `300s` 过期宽限期），已晋升为 `HOT_L1` 的热点短码自动延长逻辑 TTL 至 `120s`（`HOTKEY_HOT_L1_LOGICAL_TTL_SECONDS`）。逻辑过期后立即以 `STALE_HIT` 零阻塞返回，并按短码去重提交有界后台线程池（默认 `4` 线程、`256` 队列）异步刷新；单调递增失效代次（`invalidationGeneration`）保证写失效发生后后台刷新绝不回填旧快照；
   - **Redis BitMap 布隆过滤器（`RouteBloomFilter`）**：L1 未命中后前置校验共享 Redis BitMap（默认 `cl:bloom:route`、`expected-insertions=1000000`、`fpp=0.01`），启动期分批预热（默认 `1000` 条/批）并由 Lua 脚本原子校验就绪哨兵，100% 拦截随机不存在短码穿透；未就绪、Redis 熔断打开或异常时自动 fail-open 放行，保障合法短码零误杀；
   - **L2 分布式缓存（`RedisRouteCache`）**：缓存 `cl:route:{shortCode}` 路由快照 JSON（携带 `banVersion`），默认 TTL `300s` 并叠加 `0–60s` 随机抖动；数据库回源采用单条 `INNER JOIN` SQL 原子加载短链与活动快照；Redis 异常时自动 fail-open 回源 MySQL；
   - **写后主动失效与风控强制清理（`AFTER_COMMIT`）**：活动更新与短链状态变更在数据库事务提交后通过 `RouteCacheInvalidationListener` 严格按「先删 L2 Redis（按 500 条/批批量 `DEL`），再硬删 L1 Caffeine（推进失效代次）」顺序失效缓存；风控封禁事件提交后同步写入双层封禁闸门（本机 0ms 立即生效 + Redis Lua 单调 `banVersion` 原子写入）、登记短码封禁索引、按先 L2 后 L1 强删全部关联短码缓存并从 `HotkeyPromotionManager` 强制驱逐与抑制热点晋升态，确保已封禁的 `HOT_L1` 爆款短码无需等待 TTL 到期即刻零泄漏失效；
@@ -125,7 +125,7 @@ flowchart LR
 
 | Method | Path | 说明 |
 | --- | --- | --- |
-| `GET` | `/actuator/health` | 返回服务健康状态及 `db`、`redis` 组件状态（默认暴露） |
+| `GET` | `/actuator/health` | 默认仅返回服务健康状态，设置 `MANAGEMENT_HEALTH_SHOW_DETAILS=always` 后还会返回 `db`、`redis` 等组件详情 |
 | `GET` | `/actuator/metrics/{name}` | 当配置 `MANAGEMENT_ENDPOINTS_INCLUDE=health,metrics` 时暴露 Micrometer 指标（含 `campaignlink.cache.l1.*`、`campaignlink.cache.l1.refresh.requests`、`campaignlink.cache.bloom.requests`、`campaignlink.cache.l2.*`、`campaignlink.cache.singleflight.*`、`campaignlink.cache.lock.*`、`campaignlink.cache.redis.circuit_breaker.*`、`campaignlink.cache.db_backsource.requests`、`campaignlink.stats.async.*`、`campaignlink.stats.degradation.*`、`campaignlink.stats.mq.*`、`campaignlink.stats.batch.*`、`campaignlink.click.record.failed`、`campaignlink.hotkey.samples`、`campaignlink.hotkey.decays`、`campaignlink.hotkey.queue.size`、`campaignlink.hotkey.tracked.count`、`campaignlink.hotkey.top1.count`、`campaignlink.hotkey.active.count`、`campaignlink.hotkey.cooling.count`、`campaignlink.hotkey.transitions`、`campaignlink.hotkey.l1.promotions`、`campaignlink.risk.ban.operations`、`campaignlink.risk.ban.stale_version_rejected`、`campaignlink.risk.redirect.blocked`、`campaignlink.risk.ban.active.count` 等） |
 
 ### 活动管理与风控封禁（Campaign & Risk Control）
@@ -177,7 +177,7 @@ flowchart LR
 | --- | --- | --- |
 | `CACHE_BLOOM_ENABLED` / `CACHE_BLOOM_EXPECTED_INSERTIONS` / `CACHE_BLOOM_FPP` | `true` / `1000000` / `0.01` | Redis BitMap 布隆过滤器开关、预期容量与误判率上限 |
 | `CACHE_L1_ENABLED` / `CACHE_L1_MAX_SIZE` / `CACHE_L1_TTL_SECONDS` | `true` / `10000` / `30` | L1 Caffeine 本地路由缓存开关、最大条目数与逻辑/基础过期时间（秒） |
-| `CACHE_L1_LOGICAL_EXPIRE_ENABLED` / `CACHE_L1_STALE_TTL_SECONDS` / `CACHE_L1_LOGICAL_TTL_JITTER_SECONDS` | `true` / `300` / `5` | L1 逻辑过期开关、物理兜底 TTL（秒）与逻辑过期随机抖动上限（秒） |
+| `CACHE_L1_LOGICAL_EXPIRE_ENABLED` / `CACHE_L1_STALE_TTL_SECONDS` / `CACHE_L1_LOGICAL_TTL_JITTER_SECONDS` | `true` / `300` / `5` | L1 逻辑过期开关、过期宽限期（秒）与逻辑过期随机抖动上限（秒） |
 | `CACHE_L1_REFRESH_THREADS` / `CACHE_L1_REFRESH_QUEUE_CAPACITY` | `4` / `256` | L1 后台异步刷新线程池大小与有界队列容量 |
 | `CACHE_L2_ENABLED` / `CACHE_L2_TTL_SECONDS` / `CACHE_L2_JITTER_SECONDS` | `true` / `300` / `60` | L2 Redis 路由缓存开关、基础 TTL（秒）与随机抖动上限（秒） |
 | `SINGLEFLIGHT_ENABLED` | `true` | 单机 Singleflight 并发回源合并开关 |
@@ -200,6 +200,7 @@ flowchart LR
 | `HOTKEY_MIN_HOLD_DURATION` / `HOTKEY_COOLING_DURATION` / `HOTKEY_HOT_L1_LOGICAL_TTL_SECONDS` | `15s` / `10s` / `120` | 热点最小保持窗口、冷却观察窗口与晋升后 `HOT_L1` 延长逻辑过期秒数 |
 | `RISK_BAN_SYNC_ON_STARTUP` / `RISK_BAN_REDIS_KEY_PREFIX` | `true` / `cl:ban:campaign:` | 启动期从 MySQL 全量同步活跃封禁活动开关与 Redis 版本化封禁键前缀 |
 | `MANAGEMENT_ENDPOINTS_INCLUDE` | `health` | Actuator 暴露端点列表（如按需开启 `health,metrics`） |
+| `MANAGEMENT_HEALTH_SHOW_DETAILS` | `never`（本地和压测 Compose 默认 `always`） | 控制 `/actuator/health` 是否显示组件详情，生产环境建议设为 `never` |
 | `HIKARI_MAX_POOL_SIZE` / `HIKARI_MIN_IDLE` | `20` / `10` | HikariCP 数据库连接池最大连接数与最小空闲连接数 |
 | `SPRINGDOC_ENABLED` / `SCALAR_ENABLED` | `true` / `true` | OpenAPI JSON 与 Scalar 交互式文档开关 |
 | `FORWARD_HEADERS_STRATEGY` | `none` | 反向代理转发头解析策略（仅在可信代理后按需开启，如 `framework` / `native`） |
@@ -372,7 +373,7 @@ curl -sS http://localhost:8080/api/campaigns/1/stats
 
 当前仓库内置的默认 Compose 凭据、免鉴权管理接口与默认开放的 Scalar 文档仅用于本地开发和基准压测演练。生产环境部署时请注意以下架构一致性、容量与安全边界：
 
-- **异步点击统计最终一致性与降级弃数边界**：默认 `STATS_ASYNC_ENABLED=true` 下，点击统计为秒级最终一致（受 `STATS_ASYNC_FLUSH_INTERVAL` 与 RocketMQ 消费延迟影响）；进程收到正常停机信号（`SIGTERM`）时会通过 `SmartLifecycle` 按序排空在途队列，但遇宿主机断电或 `SIGKILL` 强杀时，内存中尚未刷盘的窗口事件可能丢失。触发 `LEVEL_1` 轻量化降级时，总 PV 保持 100% 精确，未采样渠道归入 `UNSAMPLED` 且设备/浏览器记为 `UNKNOWN`；触发 `LEVEL_2` 熔断或队列满载时，系统主动弃数以保障 302 跳转延迟与 JVM 内存安全。
+- **异步点击统计最终一致性与降级弃数边界**：默认 `STATS_ASYNC_ENABLED=true` 下，点击统计为秒级最终一致（受 `STATS_ASYNC_FLUSH_INTERVAL` 与 RocketMQ 消费延迟影响）；进程收到正常停机信号（`SIGTERM`）时会通过 `SmartLifecycle` 按序排空在途队列，但遇宿主机断电或 `SIGKILL` 强杀时，内存中尚未刷盘的窗口事件可能丢失。`async-direct` 模式（`STATS_ROCKETMQ_ENABLED=false`）遇到瞬时数据库写入失败时会丢弃当前批次以保持单个聚合线程持续运行，Compose 默认的 RocketMQ 模式则由消费者返回 `RECONSUME_LATER` 触发重试。触发 `LEVEL_1` 轻量化降级时，总 PV 保持 100% 精确，未采样渠道归入 `UNSAMPLED` 且设备/浏览器记为 `UNKNOWN`；触发 `LEVEL_2` 熔断或队列满载时，系统主动弃数以保障 302 跳转延迟与 JVM 内存安全。
 - **单实例 vs 多实例缓存、热点探测与风控封禁一致性边界**：
   - **L1 失效、DB 回源限流与 HeavyKeeper 热点探测均为单 JVM 作用域**：当前 L1 Caffeine 写后硬删除（`AFTER_COMMIT` 本地失效）、进程内 MySQL 回源并发限流器（`RouteDbBacksourceLimiter`）以及 HeavyKeeper 热点探测与 `HOT_L1` 自动晋升（`120s` 延长逻辑 TTL）均在单节点 JVM 内独立维护；多实例部署时，各节点的 DB 回源上限与热点晋升状态按实例独立生效，常规写后失效在其他节点的 L1 条目按 L1 逻辑/物理 TTL 自然收敛。
   - **双层风控封禁闸门收敛模型**：在接收 `POST /api/campaigns/{id}/block` 的实例上，事务提交后 0ms 立即生效于本机封禁闸门、L1/L2 清理与热点抑制（零泄漏）；同时通过 Redis Lua 单调 `banVersion` 守卫同步持久化至共享键 `cl:ban:campaign:{campaignId}`，新启动节点经 `CampaignBanSyncRunner`（`RISK_BAN_SYNC_ON_STARTUP=true`）启动全量加载，其余存量实例在 L2 回源/刷新或 L1 TTL 到期时自动同步最新 `banVersion` 并清理本地缓存（未内置跨实例实时推送广播通道，多节点场景需结合业务 SLO 权衡 L1 逻辑/物理 TTL 配置或在接入层配合网关拦截）。
