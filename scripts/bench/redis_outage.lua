@@ -9,6 +9,12 @@
 local counter = 1
 local threads = {}
 
+-- Run with -t equal to -c (enforced by run_bench.sh). wrk exposes no connection
+-- ID to response(), and Location identifies the destination, not the request.
+-- One non-pipelined connection per Lua state has only one outstanding request.
+-- Each new request overwrites wrk's unsent verification call or a failed send.
+local request_missing
+
 local codes = {}
 local code_count = 0
 local hot_count = 50
@@ -125,14 +131,8 @@ function init(args)
   status_other = 0
   total_responses = 0
 
-  req_queue = {}
-  req_head = 1
-  req_tail = 0
-  valid_sent = 0
-  missing_sent = 0
-  saw_body_class = 0
-  fifo_valid_302 = 0
-  fifo_missing_302 = 0
+  valid_302 = 0
+  missing_302 = 0
   valid_404 = 0
   valid_503 = 0
   missing_404 = 0
@@ -142,29 +142,18 @@ end
 function request()
   local roll = math.random(1, 100)
   local code
-  local req_class
+  request_missing = roll > cold_valid_cutoff
   if roll <= hot_ratio then
     code = codes[math.random(1, hot_count)]
-    req_class = "valid"
-  elseif roll <= cold_valid_cutoff then
+  elseif not request_missing then
     if code_count > hot_count then
       code = codes[math.random(hot_count + 1, code_count)]
     else
       code = codes[math.random(1, code_count)]
     end
-    req_class = "valid"
   else
     code = generate_miss_code()
-    req_class = "missing"
   end
-
-  if req_class == "missing" then
-    missing_sent = missing_sent + 1
-  else
-    valid_sent = valid_sent + 1
-  end
-  req_tail = req_tail + 1
-  req_queue[req_tail] = req_class
 
   return wrk.format("GET", "/r/" .. code)
 end
@@ -172,38 +161,16 @@ end
 function response(status, headers, body)
   total_responses = total_responses + 1
 
-  local fifo_class = nil
-  if req_head <= req_tail then
-    fifo_class = req_queue[req_head]
-    req_queue[req_head] = nil
-    req_head = req_head + 1
-  end
-
-  local body_class = nil
-  if type(body) == "string" and #body > 0 then
-    if body:find("/r/zzMiss", 1, true) or body:find("zzMiss", 1, true) then
-      body_class = "missing"
-    elseif body:find("/r/", 1, true) or body:find("TRACKING_LINK_NOT_FOUND", 1, true) then
-      body_class = "valid"
-    end
-  end
-
-  if body_class ~= nil then
-    saw_body_class = 1
-  end
-
-  local effective_class = body_class or fifo_class or "valid"
-
   if status == 302 then
     status_302 = status_302 + 1
-    if (fifo_class or "valid") == "missing" then
-      fifo_missing_302 = fifo_missing_302 + 1
+    if request_missing then
+      missing_302 = missing_302 + 1
     else
-      fifo_valid_302 = fifo_valid_302 + 1
+      valid_302 = valid_302 + 1
     end
   elseif status == 404 then
     status_404 = status_404 + 1
-    if effective_class == "missing" then
+    if request_missing then
       missing_404 = missing_404 + 1
     else
       valid_404 = valid_404 + 1
@@ -212,7 +179,7 @@ function response(status, headers, body)
     status_410 = status_410 + 1
   elseif status == 503 then
     status_503 = status_503 + 1
-    if effective_class == "missing" then
+    if request_missing then
       missing_503 = missing_503 + 1
     else
       valid_503 = valid_503 + 1
@@ -240,45 +207,19 @@ function done(summary, latency, requests)
   local sum_missing_503 = 0
 
   for _, thread in ipairs(threads) do
-    local t_302 = thread:get("status_302") or 0
-    local t_valid_404 = thread:get("valid_404") or 0
-    local t_valid_503 = thread:get("valid_503") or 0
-    local t_missing_404 = thread:get("missing_404") or 0
-    local t_missing_503 = thread:get("missing_503") or 0
-    local t_valid_302
-    local t_missing_302
-
-    if (thread:get("saw_body_class") or 0) == 1 then
-      local t_valid_sent = thread:get("valid_sent") or 0
-      local max_valid_302 = t_valid_sent - t_valid_404 - t_valid_503
-      if max_valid_302 < 0 then
-        max_valid_302 = 0
-      end
-      if t_302 > max_valid_302 then
-        t_valid_302 = max_valid_302
-        t_missing_302 = t_302 - max_valid_302
-      else
-        t_valid_302 = t_302
-        t_missing_302 = 0
-      end
-    else
-      t_valid_302 = thread:get("fifo_valid_302") or 0
-      t_missing_302 = thread:get("fifo_missing_302") or 0
-    end
-
-    sum_302 = sum_302 + t_302
+    sum_302 = sum_302 + (thread:get("status_302") or 0)
     sum_404 = sum_404 + (thread:get("status_404") or 0)
     sum_410 = sum_410 + (thread:get("status_410") or 0)
     sum_503 = sum_503 + (thread:get("status_503") or 0)
     sum_5xx = sum_5xx + (thread:get("status_5xx") or 0)
     sum_other = sum_other + (thread:get("status_other") or 0)
     sum_total = sum_total + (thread:get("total_responses") or 0)
-    sum_valid_302 = sum_valid_302 + t_valid_302
-    sum_valid_404 = sum_valid_404 + t_valid_404
-    sum_valid_503 = sum_valid_503 + t_valid_503
-    sum_missing_404 = sum_missing_404 + t_missing_404
-    sum_missing_302 = sum_missing_302 + t_missing_302
-    sum_missing_503 = sum_missing_503 + t_missing_503
+    sum_valid_302 = sum_valid_302 + (thread:get("valid_302") or 0)
+    sum_valid_404 = sum_valid_404 + (thread:get("valid_404") or 0)
+    sum_valid_503 = sum_valid_503 + (thread:get("valid_503") or 0)
+    sum_missing_404 = sum_missing_404 + (thread:get("missing_404") or 0)
+    sum_missing_302 = sum_missing_302 + (thread:get("missing_302") or 0)
+    sum_missing_503 = sum_missing_503 + (thread:get("missing_503") or 0)
   end
 
   local sock_errors = 0

@@ -8,6 +8,9 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -18,6 +21,7 @@ import java.time.LocalDateTime;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -128,5 +132,74 @@ class DatabaseClickEventRecorderTest {
         assertThatCode(() -> recorder.record(null)).doesNotThrowAnyException();
         verifyNoInteractions(clickEventMapper);
         assertThat(meterRegistry.get("campaignlink.click.record.failed").counter().count()).isZero();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {" wechat", "wechat ", "  wechat  ", "\t wechat \r\n"})
+    void trimsLeadingAndTrailingWhitespaceFromChannel(String rawChannel) {
+        ClickEventRecordCommand command = new ClickEventRecordCommand(
+                10L,
+                20L,
+                "Trim0001",
+                rawChannel,
+                null,
+                null,
+                null
+        );
+
+        recorder.record(command);
+
+        ArgumentCaptor<ClickEvent> captor = ArgumentCaptor.forClass(ClickEvent.class);
+        verify(clickEventMapper).insert(captor.capture());
+        assertThat(captor.getValue().getChannel()).isEqualTo("wechat");
+        assertThat(meterRegistry.get("campaignlink.click.record.failed").counter().count()).isZero();
+    }
+
+    @ParameterizedTest
+    @NullAndEmptySource
+    @ValueSource(strings = {"   ", "\t\n  "})
+    void normalizesNullAndBlankChannelToEmptyString(String rawChannel) {
+        ClickEventRecordCommand command = new ClickEventRecordCommand(
+                10L,
+                20L,
+                "Blank001",
+                rawChannel,
+                null,
+                null,
+                null
+        );
+
+        recorder.record(command);
+
+        ArgumentCaptor<ClickEvent> captor = ArgumentCaptor.forClass(ClickEvent.class);
+        verify(clickEventMapper).insert(captor.capture());
+        assertThat(captor.getValue().getChannel()).isEqualTo("");
+        assertThat(meterRegistry.get("campaignlink.click.record.failed").counter().count()).isZero();
+    }
+
+    @Test
+    void trimsBeforeTruncatingOverlengthChannelSafely() {
+        String paddedExactMax = "   " + "a".repeat(DatabaseClickEventRecorder.MAX_CHANNEL_LENGTH) + "   ";
+        String overlengthWithSurrogate = "  " + "c".repeat(DatabaseClickEventRecorder.MAX_CHANNEL_LENGTH - 1)
+                + "\uD83D\uDE00tail  ";
+        String overlengthWithSpaceAtBoundary = "  " + "b".repeat(DatabaseClickEventRecorder.MAX_CHANNEL_LENGTH - 1)
+                + " tail";
+
+        recorder.record(new ClickEventRecordCommand(1L, 2L, "ChanMax1", paddedExactMax, null, null, null));
+        recorder.record(new ClickEventRecordCommand(1L, 2L, "ChanMax2", overlengthWithSurrogate, null, null, null));
+        recorder.record(new ClickEventRecordCommand(1L, 2L, "ChanMax3", overlengthWithSpaceAtBoundary, null, null, null));
+
+        ArgumentCaptor<ClickEvent> captor = ArgumentCaptor.forClass(ClickEvent.class);
+        verify(clickEventMapper, times(3)).insert(captor.capture());
+
+        assertThat(captor.getAllValues().get(0).getChannel())
+                .hasSize(DatabaseClickEventRecorder.MAX_CHANNEL_LENGTH)
+                .isEqualTo("a".repeat(DatabaseClickEventRecorder.MAX_CHANNEL_LENGTH));
+        assertThat(captor.getAllValues().get(1).getChannel())
+                .hasSize(DatabaseClickEventRecorder.MAX_CHANNEL_LENGTH - 1)
+                .isEqualTo("c".repeat(DatabaseClickEventRecorder.MAX_CHANNEL_LENGTH - 1));
+        assertThat(captor.getAllValues().get(2).getChannel())
+                .hasSize(DatabaseClickEventRecorder.MAX_CHANNEL_LENGTH - 1)
+                .isEqualTo("b".repeat(DatabaseClickEventRecorder.MAX_CHANNEL_LENGTH - 1));
     }
 }
