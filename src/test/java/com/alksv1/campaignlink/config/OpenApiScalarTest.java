@@ -37,7 +37,7 @@ class OpenApiScalarTest {
                 .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
                 .andExpect(jsonPath("$.openapi").value(startsWith("3.")))
                 .andExpect(jsonPath("$.info.title").value("CampaignLink Platform API"))
-                .andExpect(jsonPath("$.info.version").value("v0.4.0"))
+                .andExpect(jsonPath("$.info.version").value("v0.5.0"))
                 .andExpect(jsonPath("$.paths['/api/campaigns'].post").exists())
                 .andExpect(jsonPath("$.paths['/api/campaigns'].get").exists())
                 .andExpect(jsonPath("$.paths['/api/campaigns/{id}'].get").exists())
