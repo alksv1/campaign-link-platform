@@ -48,7 +48,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "campaign-link.cache.bloom.enabled=false",
         "campaign-link.cache.l1.enabled=false",
         "campaign-link.cache.l2.enabled=false",
-        "campaign-link.cache.lock.enabled=false"
+        "campaign-link.cache.lock.enabled=false",
+        "campaign-link.stats.async.enabled=false"
 })
 @AutoConfigureMockMvc
 @Transactional

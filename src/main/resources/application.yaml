@@ -103,3 +103,11 @@ campaign-link:
       max-concurrent: ${CACHE_DB_BACKSOURCE_LIMITER_MAX_CONCURRENT:20}
       acquire-timeout: ${CACHE_DB_BACKSOURCE_LIMITER_ACQUIRE_TIMEOUT:20ms}
       retry-after-seconds: ${CACHE_DB_BACKSOURCE_LIMITER_RETRY_AFTER_SECONDS:1}
+  stats:
+    async:
+      enabled: ${STATS_ASYNC_ENABLED:true}
+      queue-capacity: ${STATS_ASYNC_QUEUE_CAPACITY:65536}
+      flush-interval: ${STATS_ASYNC_FLUSH_INTERVAL:1000ms}
+      max-batch-events: ${STATS_ASYNC_MAX_BATCH_EVENTS:10000}
+      max-batch-buckets: ${STATS_ASYNC_MAX_BATCH_BUCKETS:500}
+      shutdown-timeout: ${STATS_ASYNC_SHUTDOWN_TIMEOUT:5s}

@@ -8,9 +8,11 @@ import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Service;
 
 @Service
+@ConditionalOnProperty(prefix = "campaign-link.stats.async", name = "enabled", havingValue = "false")
 public class DatabaseClickEventRecorder implements ClickEventRecorder {
 
     public static final int MAX_REFERER_LENGTH = 512;

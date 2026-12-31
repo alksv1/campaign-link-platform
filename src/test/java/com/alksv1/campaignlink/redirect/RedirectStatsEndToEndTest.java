@@ -1,9 +1,12 @@
 package com.alksv1.campaignlink.redirect;
 
 import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
+import com.alksv1.campaignlink.stats.entity.ClickEvent;
+import com.alksv1.campaignlink.stats.mapper.ClickEventMapper;
 import com.alksv1.campaignlink.stats.model.ClickStatsBatch;
 import com.alksv1.campaignlink.stats.model.ClickStatsBucket;
 import com.alksv1.campaignlink.stats.service.ClickStatsBatchService;
+import com.alksv1.campaignlink.stats.service.impl.AsyncAggregatingClickEventRecorder;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -41,7 +44,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "spring.datasource.password=",
         "campaign-link.cache.bloom.enabled=false",
         "campaign-link.cache.l2.enabled=false",
-        "campaign-link.cache.lock.enabled=false"
+        "campaign-link.cache.lock.enabled=false",
+        "campaign-link.stats.async.flush-interval=60s"
 })
 @AutoConfigureMockMvc
 class RedirectStatsEndToEndTest {
@@ -70,8 +74,15 @@ class RedirectStatsEndToEndTest {
     @Autowired
     private ClickStatsBatchService clickStatsBatchService;
 
+    @Autowired
+    private AsyncAggregatingClickEventRecorder asyncClickEventRecorder;
+
+    @Autowired
+    private ClickEventMapper clickEventMapper;
+
     @AfterEach
     void tearDown() {
+        asyncClickEventRecorder.flushNow();
         List<String> shortCodes = jdbcTemplate.queryForList("SELECT short_code FROM tracking_link", String.class);
         localRouteCache.evictAll(shortCodes);
         jdbcTemplate.update("DELETE FROM click_stats_minute");
@@ -176,7 +187,7 @@ class RedirectStatsEndToEndTest {
         // 6. 正常 302 跳转（douyin 2 次，wechat 1 次）
         mvc.perform(get("/r/{shortCode}", douyinCode)
                         .header(HttpHeaders.REFERER, "https://www.douyin.com/video/1001")
-                        .header(HttpHeaders.USER_AGENT, "DouyinApp/29.0")
+                        .header(HttpHeaders.USER_AGENT, "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) Mobile/15E148 Safari/604.1")
                         .header("X-Forwarded-For", "203.0.113.99, 10.0.0.1")
                         .with(request -> {
                             request.setRemoteAddr("198.51.100.1");
@@ -188,7 +199,7 @@ class RedirectStatsEndToEndTest {
 
         mvc.perform(get("/r/{shortCode}", douyinCode)
                         .header(HttpHeaders.REFERER, "https://www.douyin.com/feed")
-                        .header(HttpHeaders.USER_AGENT, "DouyinApp/29.1")
+                        .header(HttpHeaders.USER_AGENT, "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) Mobile/15E148 Safari/604.1")
                         .with(request -> {
                             request.setRemoteAddr("198.51.100.25");
                             return request;
@@ -199,7 +210,7 @@ class RedirectStatsEndToEndTest {
 
         mvc.perform(get("/r/{shortCode}", wechatCode)
                         .header(HttpHeaders.REFERER, "https://mp.weixin.qq.com/s/promo")
-                        .header(HttpHeaders.USER_AGENT, "MicroMessenger/8.0")
+                        .header(HttpHeaders.USER_AGENT, "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) Mobile/15E148 MicroMessenger/8.0")
                         .header("X-Forwarded-For", "203.0.113.99"))
                 .andExpect(status().isFound())
                 .andExpect(header().string(HttpHeaders.LOCATION, "https://example.com/618?utm_source=wechat"))
@@ -224,7 +235,21 @@ class RedirectStatsEndToEndTest {
                 .andExpect(header().doesNotExist(HttpHeaders.LOCATION))
                 .andExpect(jsonPath("$.code").value("TRACKING_LINK_PAUSED"));
 
-        // 8. 校验统计结果
+        // 8. 验证 302 热路径未执行同步写库（flushNow 前 click_event 与 click_stats_minute 均为 0）
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM click_event WHERE campaign_id = ?",
+                Integer.class,
+                campaignId
+        )).isZero();
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM click_stats_minute WHERE campaign_id = ?",
+                Integer.class,
+                campaignId
+        )).isZero();
+
+        // 9. 触发异步聚合批次落库并校验统计接口与分钟预聚合表
+        asyncClickEventRecorder.flushNow();
+
         mvc.perform(get("/api/campaigns/{campaignId}/stats", campaignId))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.campaignId").value(campaignId))
@@ -235,30 +260,28 @@ class RedirectStatsEndToEndTest {
                 .andExpect(jsonPath("$.channelStats[1].channel").value("wechat"))
                 .andExpect(jsonPath("$.channelStats[1].clicks").value(1));
 
-        // 9. 校验落库明细字段（Referer / User-Agent / Client IP）
-        List<Map<String, Object>> events = jdbcTemplate.queryForList(
-                "SELECT tracking_link_id, short_code, channel, referer, user_agent, client_ip FROM click_event WHERE campaign_id = ? ORDER BY id ASC",
+        List<Map<String, Object>> buckets = jdbcTemplate.queryForList(
+                "SELECT tracking_link_id, channel, device_type, browser_type, click_count FROM click_stats_minute WHERE campaign_id = ? ORDER BY channel ASC",
                 campaignId
         );
-        assertThat(events).hasSize(3);
-        assertThat(events.get(0)).containsEntry("TRACKING_LINK_ID", douyinLinkId)
-                .containsEntry("SHORT_CODE", douyinCode)
+        assertThat(buckets).hasSize(2);
+        assertThat(buckets.get(0))
+                .containsEntry("TRACKING_LINK_ID", douyinLinkId)
                 .containsEntry("CHANNEL", "douyin")
-                .containsEntry("REFERER", "https://www.douyin.com/video/1001")
-                .containsEntry("USER_AGENT", "DouyinApp/29.0")
-                .containsEntry("CLIENT_IP", "198.51.100.1");
-        assertThat(events.get(1)).containsEntry("TRACKING_LINK_ID", douyinLinkId)
-                .containsEntry("SHORT_CODE", douyinCode)
-                .containsEntry("CHANNEL", "douyin")
-                .containsEntry("REFERER", "https://www.douyin.com/feed")
-                .containsEntry("USER_AGENT", "DouyinApp/29.1")
-                .containsEntry("CLIENT_IP", "198.51.100.25");
-        assertThat(events.get(2)).containsEntry("TRACKING_LINK_ID", wechatLinkId)
-                .containsEntry("SHORT_CODE", wechatCode)
+                .containsEntry("DEVICE_TYPE", "MOBILE")
+                .containsEntry("BROWSER_TYPE", "SAFARI")
+                .containsEntry("CLICK_COUNT", 2L);
+        assertThat(buckets.get(1))
+                .containsEntry("TRACKING_LINK_ID", wechatLinkId)
                 .containsEntry("CHANNEL", "wechat")
-                .containsEntry("REFERER", "https://mp.weixin.qq.com/s/promo")
-                .containsEntry("USER_AGENT", "MicroMessenger/8.0")
-                .containsEntry("CLIENT_IP", "127.0.0.1");
+                .containsEntry("DEVICE_TYPE", "MOBILE")
+                .containsEntry("BROWSER_TYPE", "WECHAT")
+                .containsEntry("CLICK_COUNT", 1L);
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM click_event WHERE campaign_id = ?",
+                Integer.class,
+                campaignId
+        )).isZero();
     }
 
     @Test
@@ -355,6 +378,8 @@ class RedirectStatsEndToEndTest {
                 .andExpect(header().string(HttpHeaders.LOCATION, "https://example.com/head-check"))
                 .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"));
 
+        asyncClickEventRecorder.flushNow();
+
         mvc.perform(get("/api/campaigns/{campaignId}/stats", campaignId))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.totalClicks").value(1))
@@ -362,12 +387,18 @@ class RedirectStatsEndToEndTest {
                 .andExpect(jsonPath("$.channelStats[0].channel").value("wechat"))
                 .andExpect(jsonPath("$.channelStats[0].clicks").value(1));
 
-        Integer recordedCount = jdbcTemplate.queryForObject(
+        Long aggregatedClicks = jdbcTemplate.queryForObject(
+                "SELECT COALESCE(SUM(click_count), 0) FROM click_stats_minute WHERE campaign_id = ?",
+                Long.class,
+                campaignId
+        );
+        assertThat(aggregatedClicks).isEqualTo(1L);
+        Integer legacyCount = jdbcTemplate.queryForObject(
                 "SELECT COUNT(*) FROM click_event WHERE campaign_id = ?",
                 Integer.class,
                 campaignId
         );
-        assertThat(recordedCount).isEqualTo(1);
+        assertThat(legacyCount).isZero();
     }
 
     @Test
@@ -414,15 +445,25 @@ class RedirectStatsEndToEndTest {
                 .andReturn();
         long douyinLinkId = extractLongField(douyinLinkResult.getResponse().getContentAsString(), "id");
 
-        // 真实跳转写入 click_event（wechat: 2）
-        mvc.perform(get("/r/{shortCode}", wechatCode))
-                .andExpect(status().isFound());
-        mvc.perform(get("/r/{shortCode}", wechatCode))
-                .andExpect(status().isFound());
+        // 历史明细表 click_event（wechat: 1）
+        ClickEvent legacyEvent = new ClickEvent();
+        legacyEvent.setCampaignId(campaignId);
+        legacyEvent.setTrackingLinkId(wechatLinkId);
+        legacyEvent.setShortCode(wechatCode);
+        legacyEvent.setChannel("wechat");
+        legacyEvent.setClickedAt(FIXED_NOW);
+        clickEventMapper.insert(legacyEvent);
 
-        // 分钟聚合批次写入 click_stats_minute（wechat: +3, douyin: +5）
+        // 真实跳转经异步聚合写入 click_stats_minute（wechat: +2）
+        mvc.perform(get("/r/{shortCode}", wechatCode))
+                .andExpect(status().isFound());
+        mvc.perform(get("/r/{shortCode}", wechatCode))
+                .andExpect(status().isFound());
+        asyncClickEventRecorder.flushNow();
+
+        // 外部分钟聚合批次写入 click_stats_minute（wechat: +2, douyin: +5）
         clickStatsBatchService.persistBatch(new ClickStatsBatch("e2e-dual-source-001", List.of(
-                new ClickStatsBucket(campaignId, wechatLinkId, "wechat", FIXED_NOW, "MOBILE", "WECHAT", 3L),
+                new ClickStatsBucket(campaignId, wechatLinkId, "wechat", FIXED_NOW, "MOBILE", "WECHAT", 2L),
                 new ClickStatsBucket(campaignId, douyinLinkId, "douyin", FIXED_NOW, "MOBILE", "DOUYIN", 5L)
         )));
 

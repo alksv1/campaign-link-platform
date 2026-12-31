@@ -6,8 +6,8 @@ import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RouteBloomFilter;
 import com.alksv1.campaignlink.redirect.cache.RouteDbBacksourceLimiter;
 import com.alksv1.campaignlink.redirect.service.impl.RedirectServiceImpl;
+import com.alksv1.campaignlink.stats.service.impl.AsyncAggregatingClickEventRecorder;
 import com.alksv1.campaignlink.stats.service.impl.ClickStatsBatchServiceImpl;
-import com.alksv1.campaignlink.stats.service.impl.DatabaseClickEventRecorder;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -89,7 +89,9 @@ class ActuatorMetricsExposureTest {
                             RedisCircuitBreaker.TRANSITIONS_METRIC,
                             RouteDbBacksourceLimiter.IN_FLIGHT_METRIC,
                             RouteDbBacksourceLimiter.REQUESTS_METRIC,
-                            DatabaseClickEventRecorder.CLICK_RECORD_FAILED_METRIC,
+                            AsyncAggregatingClickEventRecorder.EVENTS_METRIC,
+                            AsyncAggregatingClickEventRecorder.FLUSHES_METRIC,
+                            AsyncAggregatingClickEventRecorder.QUEUE_SIZE_METRIC,
                             ClickStatsBatchServiceImpl.BATCH_PERSIST_METRIC,
                             ClickStatsBatchServiceImpl.BATCH_CLICKS_PERSISTED_METRIC
                     )));
@@ -122,9 +124,21 @@ class ActuatorMetricsExposureTest {
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$.name").value(RouteDbBacksourceLimiter.REQUESTS_METRIC));
 
-            mvc.perform(get("/actuator/metrics/{metric}", DatabaseClickEventRecorder.CLICK_RECORD_FAILED_METRIC))
+            mvc.perform(get("/actuator/metrics/{metric}", AsyncAggregatingClickEventRecorder.EVENTS_METRIC))
                     .andExpect(status().isOk())
-                    .andExpect(jsonPath("$.name").value(DatabaseClickEventRecorder.CLICK_RECORD_FAILED_METRIC));
+                    .andExpect(jsonPath("$.name").value(AsyncAggregatingClickEventRecorder.EVENTS_METRIC))
+                    .andExpect(jsonPath("$.availableTags[?(@.tag=='result')].values[*]",
+                            hasItems("enqueued", "dropped_queue_full", "dropped_shutdown")));
+
+            mvc.perform(get("/actuator/metrics/{metric}", AsyncAggregatingClickEventRecorder.FLUSHES_METRIC))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value(AsyncAggregatingClickEventRecorder.FLUSHES_METRIC))
+                    .andExpect(jsonPath("$.availableTags[?(@.tag=='result')].values[*]",
+                            hasItems("success", "failed")));
+
+            mvc.perform(get("/actuator/metrics/{metric}", AsyncAggregatingClickEventRecorder.QUEUE_SIZE_METRIC))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value(AsyncAggregatingClickEventRecorder.QUEUE_SIZE_METRIC));
 
             mvc.perform(get("/actuator/metrics/{metric}", ClickStatsBatchServiceImpl.BATCH_PERSIST_METRIC))
                     .andExpect(status().isOk())
