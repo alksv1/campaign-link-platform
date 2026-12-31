@@ -375,9 +375,6 @@ public class RedirectServiceImpl implements RedirectService {
      */
     @Override
     public RedirectTarget resolve(String shortCode) {
-        if (hotkeyDetector != null && shortCode != null && !shortCode.isBlank()) {
-            hotkeyDetector.recordAccess(shortCode);
-        }
         LocalRouteCache.LookupResult lookupResult = localRouteCache.lookup(shortCode);
         RouteSnapshot snapshot = switch (lookupResult.status()) {
             case FRESH_HIT -> {
@@ -398,7 +395,11 @@ public class RedirectServiceImpl implements RedirectService {
             }
         };
 
-        return validateAndBuildTarget(snapshot);
+        RedirectTarget target = validateAndBuildTarget(snapshot);
+        if (hotkeyDetector != null && shortCode != null && !shortCode.isBlank()) {
+            hotkeyDetector.recordAccess(shortCode);
+        }
+        return target;
     }
 
     /**
@@ -715,7 +716,7 @@ public class RedirectServiceImpl implements RedirectService {
     private void evictBlockedArtifacts(String shortCode) {
         localRouteCache.evict(shortCode);
         if (hotkeyPromotionManager != null) {
-            hotkeyPromotionManager.evictAll(List.of(shortCode));
+            hotkeyPromotionManager.suppressAll(List.of(shortCode));
         }
     }
 
