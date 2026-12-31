@@ -9,6 +9,7 @@ import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RouteBloomFilter;
 import com.alksv1.campaignlink.redirect.cache.RouteDbBacksourceLimiter;
 import com.alksv1.campaignlink.redirect.service.impl.RedirectServiceImpl;
+import com.alksv1.campaignlink.risk.service.impl.DefaultCampaignBanRegistry;
 import com.alksv1.campaignlink.stats.service.impl.AsyncAggregatingClickEventRecorder;
 import com.alksv1.campaignlink.stats.service.impl.ClickStatsBatchServiceImpl;
 import com.alksv1.campaignlink.stats.service.impl.ClickStatsRocketMqConsumer;
@@ -114,7 +115,11 @@ class ActuatorMetricsExposureTest {
                             DefaultHotkeyPromotionManager.ACTIVE_COUNT_METRIC,
                             DefaultHotkeyPromotionManager.COOLING_COUNT_METRIC,
                             DefaultHotkeyPromotionManager.TRANSITIONS_METRIC,
-                            DefaultHotkeyPromotionManager.L1_PROMOTIONS_METRIC
+                            DefaultHotkeyPromotionManager.L1_PROMOTIONS_METRIC,
+                            DefaultCampaignBanRegistry.BAN_OPERATIONS_METRIC,
+                            DefaultCampaignBanRegistry.STALE_VERSION_REJECTED_METRIC,
+                            DefaultCampaignBanRegistry.REDIRECT_BLOCKED_METRIC,
+                            DefaultCampaignBanRegistry.ACTIVE_BAN_COUNT_METRIC
                     )));
 
             mvc.perform(get("/actuator/metrics/{metric}", LocalRouteCache.REQUESTS_METRIC))
@@ -244,6 +249,27 @@ class ActuatorMetricsExposureTest {
             mvc.perform(get("/actuator/metrics/{metric}", DefaultHotkeyPromotionManager.L1_PROMOTIONS_METRIC))
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$.name").value(DefaultHotkeyPromotionManager.L1_PROMOTIONS_METRIC));
+
+            mvc.perform(get("/actuator/metrics/{metric}", DefaultCampaignBanRegistry.BAN_OPERATIONS_METRIC))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value(DefaultCampaignBanRegistry.BAN_OPERATIONS_METRIC))
+                    .andExpect(jsonPath("$.availableTags[?(@.tag=='action')].values[*]",
+                            hasItems(
+                                    DefaultCampaignBanRegistry.ACTION_BLOCK,
+                                    DefaultCampaignBanRegistry.ACTION_UNBLOCK
+                            )));
+
+            mvc.perform(get("/actuator/metrics/{metric}", DefaultCampaignBanRegistry.STALE_VERSION_REJECTED_METRIC))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value(DefaultCampaignBanRegistry.STALE_VERSION_REJECTED_METRIC));
+
+            mvc.perform(get("/actuator/metrics/{metric}", DefaultCampaignBanRegistry.REDIRECT_BLOCKED_METRIC))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value(DefaultCampaignBanRegistry.REDIRECT_BLOCKED_METRIC));
+
+            mvc.perform(get("/actuator/metrics/{metric}", DefaultCampaignBanRegistry.ACTIVE_BAN_COUNT_METRIC))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value(DefaultCampaignBanRegistry.ACTIVE_BAN_COUNT_METRIC));
         }
     }
 

@@ -4,6 +4,7 @@ import com.alksv1.campaignlink.hotkey.model.HotkeyEntry;
 import com.alksv1.campaignlink.hotkey.model.HotkeyState;
 import com.alksv1.campaignlink.hotkey.model.HotkeyStatus;
 
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 
@@ -55,4 +56,22 @@ public interface HotkeyPromotionManager {
      * 记录一次由 {@link HotkeyState#HOT_L1} 触发的 L1 延长逻辑 TTL 写入/刷新成功事件。
      */
     void recordL1HotPromotion();
+
+    /**
+     * 立即将指定短码集合移出 {@link HotkeyState#HOT_L1} / {@link HotkeyState#COOLING} 追踪态并原子发布新快照。
+     */
+    void evictAll(Collection<String> shortCodes);
+
+    /**
+     * 抑制指定短码集合在封禁期间被后台对账重新晋升至 {@link HotkeyState#HOT_L1}，同时立即将其移出追踪态。
+     */
+    default void suppressAll(Collection<String> shortCodes) {
+        evictAll(shortCodes);
+    }
+
+    /**
+     * 解除指定短码集合的热点晋升抑制（解封后允许重新参与热点晋升）。
+     */
+    default void unsuppressAll(Collection<String> shortCodes) {
+    }
 }

@@ -13,8 +13,23 @@ public record RouteSnapshot(
         String linkStatus,
         String campaignStatus,
         LocalDateTime startAt,
-        LocalDateTime endAt
+        LocalDateTime endAt,
+        long banVersion
 ) {
+    public RouteSnapshot(
+            Long campaignId,
+            Long trackingLinkId,
+            String shortCode,
+            String channel,
+            String targetUrl,
+            String linkStatus,
+            String campaignStatus,
+            LocalDateTime startAt,
+            LocalDateTime endAt
+    ) {
+        this(campaignId, trackingLinkId, shortCode, channel, targetUrl, linkStatus, campaignStatus, startAt, endAt, 0L);
+    }
+
     public RedirectTarget toRedirectTarget() {
         return new RedirectTarget(
                 campaignId,

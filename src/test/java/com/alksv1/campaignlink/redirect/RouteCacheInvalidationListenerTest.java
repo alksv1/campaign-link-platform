@@ -1,9 +1,12 @@
 package com.alksv1.campaignlink.redirect;
 
 import com.alksv1.campaignlink.campaign.event.CampaignUpdatedEvent;
+import com.alksv1.campaignlink.hotkey.service.HotkeyPromotionManager;
 import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RouteCacheInvalidationListener;
+import com.alksv1.campaignlink.risk.event.CampaignRiskControlEvent;
+import com.alksv1.campaignlink.risk.service.CampaignBanRegistry;
 import com.alksv1.campaignlink.trackinglink.event.TrackingLinkStatusUpdatedEvent;
 import com.alksv1.campaignlink.trackinglink.service.TrackingLinkService;
 import org.junit.jupiter.api.BeforeEach;
@@ -13,6 +16,7 @@ import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.time.Instant;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -108,7 +112,46 @@ class RouteCacheInvalidationListenerTest {
     void ignoresNullEvents() {
         listener.onTrackingLinkStatusUpdated(null);
         listener.onCampaignUpdated(null);
+        listener.onCampaignRiskControl(null);
 
         verifyNoInteractions(trackingLinkService, redisRouteCache, localRouteCache);
+    }
+
+    @Test
+    void enforcesOrderedPurgeAndHotkeyDemotionOnCampaignRiskControlBlockAndUnblock() {
+        CampaignBanRegistry banRegistry = org.mockito.Mockito.mock(CampaignBanRegistry.class);
+        HotkeyPromotionManager promotionManager = org.mockito.Mockito.mock(HotkeyPromotionManager.class);
+        RouteCacheInvalidationListener riskListener = new RouteCacheInvalidationListener(
+                trackingLinkService,
+                redisRouteCache,
+                localRouteCache,
+                banRegistry,
+                promotionManager
+        );
+
+        List<String> shortCodes = List.of("Risk0001", "Risk0002");
+        Instant now = Instant.parse("2026-06-15T04:00:00Z");
+        when(trackingLinkService.listShortCodesByCampaignId(55L)).thenReturn(shortCodes);
+
+        riskListener.onCampaignRiskControl(new CampaignRiskControlEvent(55L, true, 1L, "fraud", now));
+
+        InOrder blockOrder = inOrder(banRegistry, trackingLinkService, redisRouteCache, localRouteCache, promotionManager);
+        blockOrder.verify(banRegistry).recordBlock(55L, 1L, "fraud", now);
+        blockOrder.verify(trackingLinkService).listShortCodesByCampaignId(55L);
+        blockOrder.verify(banRegistry).registerBlockedShortCodes(55L, shortCodes);
+        blockOrder.verify(redisRouteCache).evictAll(shortCodes);
+        blockOrder.verify(localRouteCache).evictAll(shortCodes);
+        blockOrder.verify(promotionManager).suppressAll(shortCodes);
+        blockOrder.verify(promotionManager).evictAll(shortCodes);
+
+        riskListener.onCampaignRiskControl(new CampaignRiskControlEvent(55L, false, 2L, null, now.plusSeconds(10)));
+
+        InOrder unblockOrder = inOrder(banRegistry, trackingLinkService, promotionManager, redisRouteCache, localRouteCache);
+        unblockOrder.verify(banRegistry).recordUnblock(55L, 2L, now.plusSeconds(10));
+        unblockOrder.verify(trackingLinkService).listShortCodesByCampaignId(55L);
+        unblockOrder.verify(banRegistry).clearBlockedShortCodes(shortCodes);
+        unblockOrder.verify(promotionManager).unsuppressAll(shortCodes);
+        unblockOrder.verify(redisRouteCache).evictAll(shortCodes);
+        unblockOrder.verify(localRouteCache).evictAll(shortCodes);
     }
 }

@@ -17,6 +17,9 @@ import com.alksv1.campaignlink.redirect.exception.RedirectUnavailableException;
 import com.alksv1.campaignlink.redirect.exception.RouteBacksourceOverloadedException;
 import com.alksv1.campaignlink.redirect.mapper.RouteSnapshotMapper;
 import com.alksv1.campaignlink.redirect.service.RedirectService;
+import com.alksv1.campaignlink.risk.exception.CampaignBlockedException;
+import com.alksv1.campaignlink.risk.model.BanState;
+import com.alksv1.campaignlink.risk.service.CampaignBanRegistry;
 import com.alksv1.campaignlink.trackinglink.exception.TrackingLinkNotFoundException;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -28,6 +31,7 @@ import org.springframework.stereotype.Service;
 
 import java.time.Clock;
 import java.time.LocalDateTime;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -44,6 +48,7 @@ public class RedirectServiceImpl implements RedirectService {
 
     private static final Logger log = LoggerFactory.getLogger(RedirectServiceImpl.class);
     private static final String STATUS_ACTIVE = "ACTIVE";
+    private static final String STATUS_BLOCKED = "BLOCKED";
 
     private final RouteSnapshotMapper routeSnapshotMapper;
     private final LocalRouteCache localRouteCache;
@@ -57,6 +62,7 @@ public class RedirectServiceImpl implements RedirectService {
     private final HotkeyDetector hotkeyDetector;
     private final HotkeyPromotionManager hotkeyPromotionManager;
     private final HotkeyProperties hotkeyProperties;
+    private final CampaignBanRegistry campaignBanRegistry;
     private final Clock clock;
     private final BackoffSleeper backoffSleeper;
 
@@ -83,6 +89,7 @@ public class RedirectServiceImpl implements RedirectService {
             HotkeyDetector hotkeyDetector,
             HotkeyPromotionManager hotkeyPromotionManager,
             HotkeyProperties hotkeyProperties,
+            CampaignBanRegistry campaignBanRegistry,
             MeterRegistry meterRegistry,
             Clock clock
     ) {
@@ -99,9 +106,50 @@ public class RedirectServiceImpl implements RedirectService {
                 hotkeyDetector,
                 hotkeyPromotionManager,
                 hotkeyProperties,
+                campaignBanRegistry,
                 meterRegistry,
                 clock,
-                Thread::sleep
+                Thread::sleep,
+                true,
+                true
+        );
+    }
+
+    public RedirectServiceImpl(
+            RouteSnapshotMapper routeSnapshotMapper,
+            LocalRouteCache localRouteCache,
+            RouteBloomFilter routeBloomFilter,
+            RedisRouteCache redisRouteCache,
+            RouteSingleflight routeSingleflight,
+            RouteDistributedLock routeDistributedLock,
+            RouteDbBacksourceLimiter routeDbBacksourceLimiter,
+            RedisCircuitBreaker redisCircuitBreaker,
+            Executor l1RefreshExecutor,
+            HotkeyDetector hotkeyDetector,
+            HotkeyPromotionManager hotkeyPromotionManager,
+            HotkeyProperties hotkeyProperties,
+            MeterRegistry meterRegistry,
+            Clock clock
+    ) {
+        this(
+                routeSnapshotMapper,
+                localRouteCache,
+                routeBloomFilter,
+                redisRouteCache,
+                routeSingleflight,
+                routeDistributedLock,
+                routeDbBacksourceLimiter,
+                redisCircuitBreaker,
+                l1RefreshExecutor,
+                hotkeyDetector,
+                hotkeyPromotionManager,
+                hotkeyProperties,
+                null,
+                meterRegistry,
+                clock,
+                Thread::sleep,
+                true,
+                false
         );
     }
 
@@ -131,9 +179,11 @@ public class RedirectServiceImpl implements RedirectService {
                 null,
                 null,
                 HotkeyProperties.defaults(),
+                null,
                 meterRegistry,
                 clock,
                 Thread::sleep,
+                false,
                 false
         );
     }
@@ -165,9 +215,11 @@ public class RedirectServiceImpl implements RedirectService {
                 null,
                 null,
                 HotkeyProperties.defaults(),
+                null,
                 meterRegistry,
                 clock,
                 backoffSleeper,
+                false,
                 false
         );
     }
@@ -202,9 +254,51 @@ public class RedirectServiceImpl implements RedirectService {
                 hotkeyDetector,
                 hotkeyPromotionManager,
                 hotkeyProperties,
+                null,
                 meterRegistry,
                 clock,
                 backoffSleeper,
+                true,
+                false
+        );
+    }
+
+    public RedirectServiceImpl(
+            RouteSnapshotMapper routeSnapshotMapper,
+            LocalRouteCache localRouteCache,
+            RouteBloomFilter routeBloomFilter,
+            RedisRouteCache redisRouteCache,
+            RouteSingleflight routeSingleflight,
+            RouteDistributedLock routeDistributedLock,
+            RouteDbBacksourceLimiter routeDbBacksourceLimiter,
+            RedisCircuitBreaker redisCircuitBreaker,
+            Executor l1RefreshExecutor,
+            HotkeyDetector hotkeyDetector,
+            HotkeyPromotionManager hotkeyPromotionManager,
+            HotkeyProperties hotkeyProperties,
+            CampaignBanRegistry campaignBanRegistry,
+            MeterRegistry meterRegistry,
+            Clock clock,
+            BackoffSleeper backoffSleeper
+    ) {
+        this(
+                routeSnapshotMapper,
+                localRouteCache,
+                routeBloomFilter,
+                redisRouteCache,
+                routeSingleflight,
+                routeDistributedLock,
+                routeDbBacksourceLimiter,
+                redisCircuitBreaker,
+                l1RefreshExecutor,
+                hotkeyDetector,
+                hotkeyPromotionManager,
+                hotkeyProperties,
+                campaignBanRegistry,
+                meterRegistry,
+                clock,
+                backoffSleeper,
+                true,
                 true
         );
     }
@@ -222,10 +316,12 @@ public class RedirectServiceImpl implements RedirectService {
             HotkeyDetector hotkeyDetector,
             HotkeyPromotionManager hotkeyPromotionManager,
             HotkeyProperties hotkeyProperties,
+            CampaignBanRegistry campaignBanRegistry,
             MeterRegistry meterRegistry,
             Clock clock,
             BackoffSleeper backoffSleeper,
-            boolean requireHotkeyComponents
+            boolean requireHotkeyComponents,
+            boolean requireBanRegistry
     ) {
         this.routeSnapshotMapper = Objects.requireNonNull(routeSnapshotMapper, "routeSnapshotMapper must not be null");
         this.localRouteCache = Objects.requireNonNull(localRouteCache, "localRouteCache must not be null");
@@ -246,6 +342,9 @@ public class RedirectServiceImpl implements RedirectService {
                 ? Objects.requireNonNull(hotkeyPromotionManager, "hotkeyPromotionManager must not be null")
                 : hotkeyPromotionManager;
         this.hotkeyProperties = Objects.requireNonNull(hotkeyProperties, "hotkeyProperties must not be null");
+        this.campaignBanRegistry = requireBanRegistry
+                ? Objects.requireNonNull(campaignBanRegistry, "campaignBanRegistry must not be null")
+                : campaignBanRegistry;
         Objects.requireNonNull(meterRegistry, "meterRegistry must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
         this.backoffSleeper = Objects.requireNonNull(backoffSleeper, "backoffSleeper must not be null");
@@ -281,12 +380,17 @@ public class RedirectServiceImpl implements RedirectService {
         }
         LocalRouteCache.LookupResult lookupResult = localRouteCache.lookup(shortCode);
         RouteSnapshot snapshot = switch (lookupResult.status()) {
-            case FRESH_HIT -> lookupResult.snapshot();
+            case FRESH_HIT -> {
+                enforceNotBlockedOnL1Hit(lookupResult.snapshot());
+                yield lookupResult.snapshot();
+            }
             case STALE_HIT -> {
+                enforceNotBlockedOnL1Hit(lookupResult.snapshot());
                 triggerAsyncRefresh(shortCode);
                 yield lookupResult.snapshot();
             }
             case MISS, BYPASS -> {
+                enforceNotBlockedOnL1Miss(shortCode);
                 if (!routeBloomFilter.mightContain(shortCode)) {
                     throw new TrackingLinkNotFoundException(shortCode);
                 }
@@ -384,8 +488,10 @@ public class RedirectServiceImpl implements RedirectService {
         long generation = resolveGeneration(fixedGeneration);
         Optional<RouteSnapshot> cached = redisRouteCache.get(shortCode);
         if (cached.isPresent()) {
-            boolean l1Written = writeToLocalRouteCache(cached.get(), generation);
-            return new RouteLoadResult(cached.get(), l1Written);
+            RouteLoadResult l2Result = handleL2CacheHit(cached.get(), generation);
+            if (l2Result != null) {
+                return l2Result;
+            }
         }
         // L2 Redis 缓存已关闭时跳过跨实例分布式锁：持锁回源不会回填共享 L2，
         // 竞争实例退避后 Double-Check L2 也必然继续旁路为空，直接回源可避免白白浪费退避延迟。
@@ -412,8 +518,10 @@ public class RedirectServiceImpl implements RedirectService {
             long lockedGeneration = resolveGeneration(fixedGeneration);
             Optional<RouteSnapshot> doubleChecked = redisRouteCache.get(shortCode);
             if (doubleChecked.isPresent()) {
-                boolean l1Written = writeToLocalRouteCache(doubleChecked.get(), lockedGeneration);
-                return new RouteLoadResult(doubleChecked.get(), l1Written);
+                RouteLoadResult l2Result = handleL2CacheHit(doubleChecked.get(), lockedGeneration);
+                if (l2Result != null) {
+                    return l2Result;
+                }
             }
             return loadFromDatabaseAndPopulateCaches(shortCode, lockedGeneration);
         } finally {
@@ -443,8 +551,10 @@ public class RedirectServiceImpl implements RedirectService {
             long retryGeneration = resolveGeneration(fixedGeneration);
             Optional<RouteSnapshot> doubleChecked = redisRouteCache.get(shortCode);
             if (doubleChecked.isPresent()) {
-                boolean l1Written = writeToLocalRouteCache(doubleChecked.get(), retryGeneration);
-                return new RouteLoadResult(doubleChecked.get(), l1Written);
+                RouteLoadResult l2Result = handleL2CacheHit(doubleChecked.get(), retryGeneration);
+                if (l2Result != null) {
+                    return l2Result;
+                }
             }
 
             RouteDistributedLock.LockAttempt retryAttempt = routeDistributedLock.tryAcquire(shortCode);
@@ -468,6 +578,30 @@ public class RedirectServiceImpl implements RedirectService {
         return loadFromDatabaseAndPopulateCaches(shortCode, fallbackGeneration);
     }
 
+    private RouteLoadResult handleL2CacheHit(RouteSnapshot snapshot, long generation) {
+        if (campaignBanRegistry != null && snapshot.campaignId() != null) {
+            campaignBanRegistry.refreshFromRedis(snapshot.campaignId());
+            campaignBanRegistry.observeSnapshot(
+                    snapshot.campaignId(),
+                    snapshot.campaignStatus(),
+                    snapshot.banVersion()
+            );
+        }
+        if (isBlockedSnapshot(snapshot)) {
+            if (campaignBanRegistry != null && snapshot.campaignId() != null) {
+                campaignBanRegistry.registerBlockedShortCodes(snapshot.campaignId(), List.of(snapshot.shortCode()));
+            }
+            evictBlockedArtifacts(snapshot.shortCode());
+            return new RouteLoadResult(snapshot, false);
+        }
+        if (isStaleBanVersionSnapshot(snapshot)) {
+            redisRouteCache.evict(snapshot.shortCode());
+            return null;
+        }
+        boolean l1Written = writeToLocalRouteCache(snapshot, generation);
+        return new RouteLoadResult(snapshot, l1Written);
+    }
+
     private RouteLoadResult loadFromDatabaseAndPopulateCaches(String shortCode, long generation) {
         // 仅对真正的 MySQL 路由查询施加并发限流，查询返回后立即在 finally 释放许可，
         // 避免后续回填 L2 Redis 或释放分布式锁的网络延迟长期占住数据库回源名额。
@@ -479,6 +613,25 @@ public class RedirectServiceImpl implements RedirectService {
             throw new TrackingLinkNotFoundException(shortCode);
         }
 
+        if (campaignBanRegistry != null && snapshot.campaignId() != null) {
+            campaignBanRegistry.observeSnapshot(
+                    snapshot.campaignId(),
+                    snapshot.campaignStatus(),
+                    snapshot.banVersion()
+            );
+        }
+        if (isBlockedSnapshot(snapshot)) {
+            if (campaignBanRegistry != null && snapshot.campaignId() != null) {
+                campaignBanRegistry.registerBlockedShortCodes(snapshot.campaignId(), List.of(shortCode));
+            }
+            evictBlockedArtifacts(shortCode);
+            return new RouteLoadResult(snapshot, false);
+        }
+        if (isStaleBanVersionSnapshot(snapshot)) {
+            // 在途回源或后台异步刷新携带落后于当前 banVersion 的预封禁旧快照，拒绝回填 L2/L1，杜绝复活旧路由
+            return new RouteLoadResult(snapshot, false);
+        }
+
         // 先回填共享 L2 Redis，再按失效代次条件回填本机 L1 Caffeine，与写失效“先删 L2 再删 L1”的层级顺序保持一致
         redisRouteCache.put(snapshot);
         boolean l1Written = writeToLocalRouteCache(snapshot, generation);
@@ -486,6 +639,13 @@ public class RedirectServiceImpl implements RedirectService {
     }
 
     private boolean writeToLocalRouteCache(RouteSnapshot snapshot, long expectedGeneration) {
+        if (isBlockedSnapshot(snapshot)) {
+            evictBlockedArtifacts(snapshot.shortCode());
+            return false;
+        }
+        if (isStaleBanVersionSnapshot(snapshot)) {
+            return false;
+        }
         if (hotkeyPromotionManager != null && hotkeyPromotionManager.isHot(snapshot.shortCode())) {
             boolean written = localRouteCache.putIfUnchanged(
                     snapshot,
@@ -504,7 +664,81 @@ public class RedirectServiceImpl implements RedirectService {
         return fixedGeneration != null ? fixedGeneration : localRouteCache.currentInvalidationGeneration();
     }
 
+    private void enforceNotBlockedOnL1Hit(RouteSnapshot snapshot) {
+        if (isBlockedSnapshot(snapshot)) {
+            if (campaignBanRegistry != null && snapshot.campaignId() != null) {
+                campaignBanRegistry.observeSnapshot(
+                        snapshot.campaignId(),
+                        snapshot.campaignStatus(),
+                        snapshot.banVersion()
+                );
+                campaignBanRegistry.registerBlockedShortCodes(snapshot.campaignId(), List.of(snapshot.shortCode()));
+            }
+            evictBlockedArtifacts(snapshot.shortCode());
+            throw buildCampaignBlockedException(snapshot);
+        }
+    }
+
+    private void enforceNotBlockedOnL1Miss(String shortCode) {
+        if (campaignBanRegistry == null || shortCode == null || shortCode.isBlank()) {
+            return;
+        }
+        Optional<BanState> blockedState = campaignBanRegistry.findBlockedStateByShortCode(shortCode);
+        if (blockedState.isPresent()) {
+            BanState state = blockedState.get();
+            campaignBanRegistry.recordRedirectBlocked();
+            throw CampaignBlockedException.forCampaign(state.campaignId(), state.banVersion(), state.reason());
+        }
+    }
+
+    private boolean isBlockedSnapshot(RouteSnapshot snapshot) {
+        if (snapshot == null) {
+            return false;
+        }
+        if (campaignBanRegistry != null && snapshot.campaignId() != null) {
+            return campaignBanRegistry.isBlocked(
+                    snapshot.campaignId(),
+                    snapshot.campaignStatus(),
+                    snapshot.banVersion()
+            );
+        }
+        return STATUS_BLOCKED.equals(snapshot.campaignStatus());
+    }
+
+    private boolean isStaleBanVersionSnapshot(RouteSnapshot snapshot) {
+        return campaignBanRegistry != null
+                && snapshot != null
+                && snapshot.campaignId() != null
+                && snapshot.banVersion() < campaignBanRegistry.currentBanVersion(snapshot.campaignId());
+    }
+
+    private void evictBlockedArtifacts(String shortCode) {
+        localRouteCache.evict(shortCode);
+        if (hotkeyPromotionManager != null) {
+            hotkeyPromotionManager.evictAll(List.of(shortCode));
+        }
+    }
+
+    private CampaignBlockedException buildCampaignBlockedException(RouteSnapshot snapshot) {
+        long campaignId = snapshot.campaignId() != null ? snapshot.campaignId() : 0L;
+        long banVersion = snapshot.banVersion();
+        String reason = null;
+        if (campaignBanRegistry != null) {
+            campaignBanRegistry.recordRedirectBlocked();
+            Optional<BanState> localState = campaignBanRegistry.localState(campaignId);
+            if (localState.isPresent()) {
+                banVersion = Math.max(banVersion, localState.get().banVersion());
+                reason = localState.get().reason();
+            }
+        }
+        return CampaignBlockedException.forCampaign(campaignId, banVersion, reason);
+    }
+
     private RedirectTarget validateAndBuildTarget(RouteSnapshot snapshot) {
+        if (isBlockedSnapshot(snapshot)) {
+            throw buildCampaignBlockedException(snapshot);
+        }
+
         if (!STATUS_ACTIVE.equals(snapshot.linkStatus())) {
             throw RedirectUnavailableException.trackingLinkNotActive(snapshot.linkStatus());
         }

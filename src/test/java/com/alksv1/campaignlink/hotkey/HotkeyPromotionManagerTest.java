@@ -253,6 +253,48 @@ class HotkeyPromotionManagerTest {
                 .isInstanceOf(NullPointerException.class);
     }
 
+    @Test
+    void evictsAndSuppressesBlockedShortCodesImmediatelyUntilUnsuppressed() {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        MutableClock clock = new MutableClock(T0);
+        DefaultHotkeyPromotionManager manager = new DefaultHotkeyPromotionManager(
+                HotkeyProperties.defaults(), registry, clock
+        );
+
+        manager.reconcile(List.of(
+                new HotkeyEntry("HotBan01", 400L),
+                new HotkeyEntry("HotKeep1", 350L)
+        ));
+        assertThat(manager.isHot("HotBan01")).isTrue();
+        assertThat(manager.isHot("HotKeep1")).isTrue();
+        assertThat(manager.activeHotCount()).isEqualTo(2);
+
+        // evictAll drops target immediately without affecting other hot keys
+        manager.evictAll(List.of("HotBan01"));
+        assertThat(manager.isHot("HotBan01")).isFalse();
+        assertThat(manager.stateOf("HotBan01")).isEqualTo(HotkeyState.COLD);
+        assertThat(manager.isHot("HotKeep1")).isTrue();
+        assertThat(manager.activeHotCount()).isEqualTo(1);
+
+        // suppressAll prevents re-promotion during ongoing reconcile while blocked
+        manager.suppressAll(List.of("HotBan01"));
+        manager.reconcile(List.of(
+                new HotkeyEntry("HotBan01", 9999L),
+                new HotkeyEntry("HotKeep1", 350L)
+        ));
+        assertThat(manager.isHot("HotBan01")).isFalse();
+        assertThat(manager.activeHotCount()).isEqualTo(1);
+
+        // unsuppressAll allows future promotion after unblock
+        manager.unsuppressAll(List.of("HotBan01"));
+        manager.reconcile(List.of(
+                new HotkeyEntry("HotBan01", 500L),
+                new HotkeyEntry("HotKeep1", 350L)
+        ));
+        assertThat(manager.isHot("HotBan01")).isTrue();
+        assertThat(manager.activeHotCount()).isEqualTo(2);
+    }
+
     private static double transitionCount(SimpleMeterRegistry registry, HotkeyState from, HotkeyState to) {
         return registry.get(DefaultHotkeyPromotionManager.TRANSITIONS_METRIC)
                 .tag(DefaultHotkeyPromotionManager.FROM_TAG, from.tagValue())

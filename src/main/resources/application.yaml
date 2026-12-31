@@ -153,3 +153,6 @@ campaign-link:
     min-hold-duration: ${HOTKEY_MIN_HOLD_DURATION:15s}
     cooling-duration: ${HOTKEY_COOLING_DURATION:10s}
     hot-l1-logical-ttl-seconds: ${HOTKEY_HOT_L1_LOGICAL_TTL_SECONDS:120}
+  risk:
+    ban-sync-on-startup: ${RISK_BAN_SYNC_ON_STARTUP:true}
+    redis-key-prefix: ${RISK_BAN_REDIS_KEY_PREFIX:cl:ban:campaign:}

@@ -23,6 +23,7 @@ on:
           - all
           - redis-outage
           - mq-outage
+          - ban-purge
       cache_profile:
         description: 'Cache, protection and stats pipeline preset (v0.2.0+/v0.3.0+/v0.4.0+; unknown vars ignored by older images)'
         required: false
@@ -66,7 +67,7 @@ on:
         default: '1000'
         type: string
       fault_delay_seconds:
-        description: 'Seconds into outage measurement before pausing target container (redis-outage / mq-outage only)'
+        description: 'Seconds into measurement before injecting fault/block (redis-outage / mq-outage / ban-purge only)'
         required: false
         default: '5'
         type: string
@@ -135,7 +136,7 @@ jobs:
             all)
               SCENARIOS="uniform,hotkey,penetration,breakdown"
               ;;
-            uniform|hotkey|zipf|penetration|breakdown|redis-outage|mq-outage)
+            uniform|hotkey|zipf|penetration|breakdown|redis-outage|mq-outage|ban-purge)
               SCENARIOS="${SCENARIO_PRESET}"
               ;;
             *)
