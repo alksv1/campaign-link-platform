@@ -280,7 +280,7 @@ class RedirectServiceTest {
     }
 
     @Test
-    void recordsHotkeyAccessBeforeL1LookupEvenOnFreshHitAndSkipsBlankShortCode() {
+    void recordsHotkeyAccessAfterValidationOnValidFreshHitAndSkipsBlankShortCode() {
         LocalRouteCache mockedL1 = mock(LocalRouteCache.class);
         HotkeyDetector mockedDetector = mock(HotkeyDetector.class);
         HotkeyPromotionManager mockedPromotion = mock(HotkeyPromotionManager.class);
@@ -309,9 +309,9 @@ class RedirectServiceTest {
         );
 
         assertThat(service.resolve("L1Hot001").targetUrl()).isEqualTo("https://example.com/hot-l1");
-        InOrder order = inOrder(mockedDetector, mockedL1);
-        order.verify(mockedDetector).recordAccess("L1Hot001");
+        InOrder order = inOrder(mockedL1, mockedDetector);
         order.verify(mockedL1).lookup("L1Hot001");
+        order.verify(mockedDetector).recordAccess("L1Hot001");
 
         assertThatThrownBy(() -> service.resolve("   "))
                 .isInstanceOf(TrackingLinkNotFoundException.class);
