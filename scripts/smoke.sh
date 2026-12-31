@@ -84,6 +84,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
+export MANAGEMENT_HEALTH_SHOW_DETAILS="${MANAGEMENT_HEALTH_SHOW_DETAILS:-always}"
 if [ "${STATS_ROCKETMQ_ENABLED:-false}" = "true" ] && [ -z "${MANAGEMENT_ENDPOINTS_INCLUDE:-}" ]; then
   export MANAGEMENT_ENDPOINTS_INCLUDE="health,metrics"
 fi

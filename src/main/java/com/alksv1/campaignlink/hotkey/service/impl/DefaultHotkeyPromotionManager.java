@@ -22,6 +22,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -49,6 +50,7 @@ public class DefaultHotkeyPromotionManager implements HotkeyPromotionManager {
     public static final String L1_PROMOTIONS_METRIC = "campaignlink.hotkey.l1.promotions";
     public static final String FROM_TAG = "from";
     public static final String TO_TAG = "to";
+    public static final int MAX_VERSIONS_PER_STATE = 100_000;
 
     private static final Logger log = LoggerFactory.getLogger(DefaultHotkeyPromotionManager.class);
     private static final Comparator<HotkeyStatus> STATUS_COMPARATOR =
@@ -66,7 +68,9 @@ public class DefaultHotkeyPromotionManager implements HotkeyPromotionManager {
 
     private final Object reconcileLock = new Object();
     private final Map<String, HotkeyStatus> tracked = new HashMap<>();
-    private final Set<String> suppressed = new HashSet<>();
+    // 同一短码只在一张表中。按最近更新顺序分别限容，避免解封标记挤掉仍在生效的抑制。
+    private final LinkedHashMap<String, Long> suppressedVersions = new LinkedHashMap<>();
+    private final LinkedHashMap<String, Long> unblockedVersions = new LinkedHashMap<>();
     private volatile PromotionSnapshot snapshot = PromotionSnapshot.EMPTY;
 
     @Autowired
@@ -125,7 +129,7 @@ public class DefaultHotkeyPromotionManager implements HotkeyPromotionManager {
             while (iterator.hasNext()) {
                 Map.Entry<String, HotkeyStatus> mapEntry = iterator.next();
                 String shortCode = mapEntry.getKey();
-                if (suppressed.contains(shortCode)) {
+                if (suppressedVersions.containsKey(shortCode)) {
                     iterator.remove();
                     continue;
                 }
@@ -208,7 +212,7 @@ public class DefaultHotkeyPromotionManager implements HotkeyPromotionManager {
                     continue;
                 }
                 String shortCode = entry.key();
-                if (!suppressed.contains(shortCode)
+                if (!suppressedVersions.containsKey(shortCode)
                         && !tracked.containsKey(shortCode)
                         && entry.estimatedCount() >= promoteThreshold) {
                     HotkeyStatus promoted = new HotkeyStatus(
@@ -302,35 +306,51 @@ public class DefaultHotkeyPromotionManager implements HotkeyPromotionManager {
 
     @Override
     public void suppressAll(Collection<String> shortCodes) {
-        if (shortCodes == null || shortCodes.isEmpty()) {
-            return;
-        }
-        synchronized (reconcileLock) {
-            boolean changed = false;
-            for (String shortCode : shortCodes) {
-                if (shortCode != null && !shortCode.isBlank()) {
-                    suppressed.add(shortCode);
-                    if (tracked.remove(shortCode) != null) {
-                        changed = true;
-                    }
-                }
-            }
-            if (changed) {
-                snapshot = PromotionSnapshot.from(tracked);
-            }
-        }
+        suppressAll(shortCodes, 0L);
+    }
+
+    @Override
+    public void suppressAll(Collection<String> shortCodes, long banVersion) {
+        updateSuppression(shortCodes, banVersion, true);
     }
 
     @Override
     public void unsuppressAll(Collection<String> shortCodes) {
+        unsuppressAll(shortCodes, 0L);
+    }
+
+    @Override
+    public void unsuppressAll(Collection<String> shortCodes, long banVersion) {
+        updateSuppression(shortCodes, banVersion, false);
+    }
+
+    private void updateSuppression(Collection<String> shortCodes, long banVersion, boolean suppress) {
         if (shortCodes == null || shortCodes.isEmpty()) {
             return;
         }
         synchronized (reconcileLock) {
+            LinkedHashMap<String, Long> target = suppress ? suppressedVersions : unblockedVersions;
+            LinkedHashMap<String, Long> opposite = suppress ? unblockedVersions : suppressedVersions;
+            boolean changed = false;
             for (String shortCode : shortCodes) {
-                if (shortCode != null && !shortCode.isBlank()) {
-                    suppressed.remove(shortCode);
+                if (shortCode == null || shortCode.isBlank()) {
+                    continue;
                 }
+                Long currentVersion = target.getOrDefault(shortCode, opposite.get(shortCode));
+                if (currentVersion != null && banVersion < currentVersion) {
+                    continue;
+                }
+                opposite.remove(shortCode);
+                target.putLast(shortCode, banVersion);
+                if (target.size() > MAX_VERSIONS_PER_STATE) {
+                    target.pollFirstEntry();
+                }
+                if (suppress && tracked.remove(shortCode) != null) {
+                    changed = true;
+                }
+            }
+            if (changed) {
+                snapshot = PromotionSnapshot.from(tracked);
             }
         }
     }

@@ -56,6 +56,13 @@ class DatasourcePoolConfigTest {
     }
 
     @Test
+    void bindsMySqlSessionTimeZoneWhenJdbcUrlIsOverridden() {
+        Properties properties = ((HikariDataSource) dataSource).getDataSourceProperties();
+        assertThat(properties.getProperty("connectionTimeZone")).isEqualTo("+08:00");
+        assertThat(properties.getProperty("forceConnectionTimeZoneToSession")).isEqualTo("true");
+    }
+
+    @Test
     void bindsDefaultTransactionAndTomcatConnectionTimeouts() {
         assertThat(transactionManager).isInstanceOf(AbstractPlatformTransactionManager.class);
         AbstractPlatformTransactionManager abstractTxManager = (AbstractPlatformTransactionManager) transactionManager;
