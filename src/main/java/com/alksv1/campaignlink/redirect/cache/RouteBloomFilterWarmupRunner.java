@@ -49,7 +49,7 @@ public class RouteBloomFilterWarmupRunner implements ApplicationRunner {
     @Override
     public void run(ApplicationArguments args) {
         if (properties.enabled() && properties.warmupOnStartup()) {
-            warmup();
+            warmup("启动");
         }
     }
 
@@ -70,10 +70,10 @@ public class RouteBloomFilterWarmupRunner implements ApplicationRunner {
         if (!properties.enabled() || (routeBloomFilter.isReady() && !routeBloomFilter.isDirty())) {
             return;
         }
-        warmup();
+        warmup("恢复");
     }
 
-    private void warmup() {
+    private void warmup(String trigger) {
         int batchSize = properties.warmupBatchSize();
         long afterId = 0L;
         long loadedCount = 0L;
@@ -130,7 +130,8 @@ public class RouteBloomFilterWarmupRunner implements ApplicationRunner {
                 return;
             }
             log.info(
-                    "预热 Redis 布隆过滤器完成: key={}, loadedCount={}, batches={}, bitSize={}, hashFunctions={}",
+                    "{}预热 Redis 布隆过滤器完成: key={}, loadedCount={}, batches={}, bitSize={}, hashFunctions={}",
+                    trigger,
                     properties.key(),
                     loadedCount,
                     batchCount,
