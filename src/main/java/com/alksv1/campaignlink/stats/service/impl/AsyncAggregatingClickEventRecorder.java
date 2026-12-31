@@ -4,8 +4,10 @@ import com.alksv1.campaignlink.stats.config.AsyncStatsProperties;
 import com.alksv1.campaignlink.stats.dto.ClickEventRecordCommand;
 import com.alksv1.campaignlink.stats.model.ClickStatsBatch;
 import com.alksv1.campaignlink.stats.model.ClickStatsBucket;
+import com.alksv1.campaignlink.stats.model.StatsDegradationLevel;
 import com.alksv1.campaignlink.stats.service.ClickBatchDispatcher;
 import com.alksv1.campaignlink.stats.service.ClickEventRecorder;
+import com.alksv1.campaignlink.stats.support.StatsDegradationController;
 import com.alksv1.campaignlink.stats.support.UserAgentParser;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
@@ -43,12 +45,15 @@ import java.util.concurrent.locks.ReentrantLock;
  *
  * <p>核心设计：
  * <ol>
- *   <li>HTTP 302 热路径仅执行 O(1) 非阻塞 {@link ArrayBlockingQueue#offer(Object)}，绝不解析 User-Agent 或访问 MySQL；
- *       队列满时直接丢弃并记录限频告警与指标，保障跳转延迟不受下游写入抖动影响；</li>
- *   <li>单一后台守护线程 {@value #WORKER_THREAD_NAME} 独占普通 {@link HashMap} 完成低基数 UA 解析、
- *       UTC 分钟截断与点击累加，零并发 Map 竞争，按事件数 / 桶数 / 时间窗 / 显式刷盘四类条件触发批次分发；</li>
+ *   <li>HTTP 302 热路径先经 {@link StatsDegradationController} 无锁评估三级降级水位：
+ *       {@link StatsDegradationLevel#LEVEL_2} 下直接短路丢弃不分配事件对象；
+ *       {@link StatsDegradationLevel#LEVEL_1} 下不保留原始 {@code User-Agent} 字符串；
+ *       正常态仅执行 O(1) 非阻塞 {@link ArrayBlockingQueue#offer(Object)}，队列满时限频告警并丢弃；</li>
+ *   <li>单一后台守护线程 {@value #WORKER_THREAD_NAME} 独占普通 {@link HashMap} 完成分钟截断与点击累加，
+ *       零并发 Map 竞争；在 {@link StatsDegradationLevel#LEVEL_1} 轻量化模式下跳过 UA 解析，保留 100% 精确 PV
+ *       并按确定性步长对渠道归因采样（未采样部分归入 {@value StatsDegradationLevel#LEVEL_1_UNSAMPLED_CHANNEL}）；</li>
  *   <li>实现 {@link SmartLifecycle}（phase {@code 0}），在 Spring 关闭 Web 容器之后、关闭 HikariCP 数据源之前
- *       自动排空队列并将尾批落库，单次分发异常被隔离而不终止后台线程。</li>
+ *       自动排空队列并将尾批落库，单次分发异常被隔离而不终止后台线程，并向降级控制器上报分发成功/失败以驱动自保护与恢复。</li>
  * </ol></p>
  */
 @Service
@@ -67,24 +72,28 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
     public static final String WORKER_THREAD_NAME = "click-stats-aggregator";
 
     private static final Logger log = LoggerFactory.getLogger(AsyncAggregatingClickEventRecorder.class);
-    private static final long QUEUE_FULL_LOG_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(5);
+    private static final long LOG_THROTTLE_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(5);
     private static final int MAX_DRAIN_CHUNK_SIZE = 1024;
 
     private final AsyncStatsProperties properties;
     private final ClickBatchDispatcher clickBatchDispatcher;
+    private final StatsDegradationController degradationController;
     private final Clock clock;
     private final ArrayBlockingQueue<QueuedClickEvent> queue;
 
     private final Counter enqueuedCounter;
     private final Counter droppedQueueFullCounter;
     private final Counter droppedShutdownCounter;
+    private final Counter droppedDegradedCounter;
     private final Counter flushSuccessCounter;
     private final Counter flushFailedCounter;
 
     private final AtomicBoolean accepting = new AtomicBoolean(true);
     private final AtomicBoolean running = new AtomicBoolean(false);
-    private final AtomicLong lastQueueFullLogNanos = new AtomicLong(System.nanoTime() - QUEUE_FULL_LOG_INTERVAL_NANOS);
+    private final AtomicLong lastQueueFullLogNanos = new AtomicLong(System.nanoTime() - LOG_THROTTLE_INTERVAL_NANOS);
     private final AtomicLong suppressedQueueFullLogs = new AtomicLong(0L);
+    private final AtomicLong lastDegradedLogNanos = new AtomicLong(System.nanoTime() - LOG_THROTTLE_INTERVAL_NANOS);
+    private final AtomicLong suppressedDegradedLogs = new AtomicLong(0L);
 
     private final Object lifecycleLock = new Object();
     private final ReentrantLock interruptLock = new ReentrantLock();
@@ -97,11 +106,13 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
     public AsyncAggregatingClickEventRecorder(
             AsyncStatsProperties properties,
             ClickBatchDispatcher clickBatchDispatcher,
+            StatsDegradationController degradationController,
             MeterRegistry meterRegistry,
             Clock clock
     ) {
         this.properties = Objects.requireNonNull(properties, "properties must not be null");
         this.clickBatchDispatcher = Objects.requireNonNull(clickBatchDispatcher, "clickBatchDispatcher must not be null");
+        this.degradationController = Objects.requireNonNull(degradationController, "degradationController must not be null");
         Objects.requireNonNull(meterRegistry, "meterRegistry must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
         this.queue = new ArrayBlockingQueue<>(properties.queueCapacity());
@@ -110,6 +121,7 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
         this.enqueuedCounter = registerEventsCounter(meterRegistry, "enqueued");
         this.droppedQueueFullCounter = registerEventsCounter(meterRegistry, "dropped_queue_full");
         this.droppedShutdownCounter = registerEventsCounter(meterRegistry, "dropped_shutdown");
+        this.droppedDegradedCounter = registerEventsCounter(meterRegistry, "dropped_degraded");
         this.flushSuccessCounter = registerFlushesCounter(meterRegistry, "success");
         this.flushFailedCounter = registerFlushesCounter(meterRegistry, "failed");
         Gauge.builder(QUEUE_SIZE_METRIC, this.queue, ArrayBlockingQueue::size)
@@ -139,15 +151,24 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
             return;
         }
 
+        StatsDegradationLevel level = degradationController.evaluate(queue.size(), properties.queueCapacity());
+        if (level == StatsDegradationLevel.LEVEL_2) {
+            droppedDegradedCounter.increment();
+            logDegradedShedThrottled(command);
+            return;
+        }
+
         LocalDateTime explicitClickedAt = command.clickedAt();
         Instant fallbackClickedInstant = explicitClickedAt == null ? clock.instant() : null;
+        boolean degradedLevel1 = (level == StatsDegradationLevel.LEVEL_1);
         QueuedClickEvent event = new QueuedClickEvent(
                 command.campaignId(),
                 command.trackingLinkId(),
                 command.channel(),
-                command.userAgent(),
+                degradedLevel1 ? null : command.userAgent(),
                 explicitClickedAt,
-                fallbackClickedInstant
+                fallbackClickedInstant,
+                degradedLevel1
         );
 
         if (!queue.offer(event)) {
@@ -296,6 +317,7 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
 
         Map<BucketKey, Long> pendingMap = new HashMap<>();
         List<QueuedClickEvent> drainBuffer = new ArrayList<>(drainChunkSize);
+        Level1ChannelSampler channelSampler = new Level1ChannelSampler(degradationController.level1ChannelSampleRate());
         int bufferedEvents = 0;
         long windowStartNanos = 0L;
 
@@ -317,7 +339,7 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
                             if (pendingMap.isEmpty()) {
                                 windowStartNanos = System.nanoTime();
                             }
-                            aggregateEvent(drainBuffer.get(i), pendingMap);
+                            aggregateEvent(drainBuffer.get(i), pendingMap, channelSampler);
                             bufferedEvents++;
                             if (bufferedEvents >= maxBatchEvents || pendingMap.size() >= maxBatchBuckets) {
                                 flushPending(pendingMap);
@@ -329,6 +351,7 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
                         flushPending(pendingMap);
                         bufferedEvents = 0;
                     }
+                    degradationController.evaluate(queue.size(), properties.queueCapacity());
                     completeWaiters(flushWaiters);
                     continue;
                 }
@@ -341,7 +364,7 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
                             if (pendingMap.isEmpty()) {
                                 windowStartNanos = System.nanoTime();
                             }
-                            aggregateEvent(drainBuffer.get(i), pendingMap);
+                            aggregateEvent(drainBuffer.get(i), pendingMap, channelSampler);
                             bufferedEvents++;
                             if (bufferedEvents >= maxBatchEvents || pendingMap.size() >= maxBatchBuckets) {
                                 flushPending(pendingMap);
@@ -375,7 +398,7 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
                     if (pendingMap.isEmpty()) {
                         windowStartNanos = System.nanoTime();
                     }
-                    aggregateEvent(first, pendingMap);
+                    aggregateEvent(first, pendingMap, channelSampler);
                     bufferedEvents++;
                     if (bufferedEvents >= maxBatchEvents || pendingMap.size() >= maxBatchBuckets) {
                         flushPending(pendingMap);
@@ -388,7 +411,7 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
                         if (pendingMap.isEmpty()) {
                             windowStartNanos = System.nanoTime();
                         }
-                        aggregateEvent(drainBuffer.get(i), pendingMap);
+                        aggregateEvent(drainBuffer.get(i), pendingMap, channelSampler);
                         bufferedEvents++;
                         if (bufferedEvents >= maxBatchEvents || pendingMap.size() >= maxBatchBuckets) {
                             flushPending(pendingMap);
@@ -401,6 +424,8 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
                     flushPending(pendingMap);
                     bufferedEvents = 0;
                 }
+
+                degradationController.evaluate(queue.size(), properties.queueCapacity());
             }
         } finally {
             workerExited = true;
@@ -465,13 +490,32 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
         }
     }
 
-    private static void aggregateEvent(QueuedClickEvent event, Map<BucketKey, Long> pendingMap) {
+    private void aggregateEvent(
+            QueuedClickEvent event,
+            Map<BucketKey, Long> pendingMap,
+            Level1ChannelSampler channelSampler
+    ) {
         LocalDateTime statMinute = event.explicitClickedAt() != null
                 ? event.explicitClickedAt().truncatedTo(ChronoUnit.MINUTES)
                 : LocalDateTime.ofInstant(event.fallbackClickedInstant(), ZoneOffset.UTC)
                         .truncatedTo(ChronoUnit.MINUTES);
-        UserAgentParser.ParsedUserAgent parsedUa = UserAgentParser.parse(event.userAgent());
-        String channel = normalizeChannel(event.channel());
+        boolean lightweight = event.degradedLevel1()
+                || degradationController.currentLevel() != StatsDegradationLevel.LEVEL_0;
+
+        UserAgentParser.ParsedUserAgent parsedUa;
+        String channel;
+        if (lightweight) {
+            parsedUa = UserAgentParser.UNKNOWN;
+            boolean sampled = channelSampler.nextSampled();
+            degradationController.recordLevel1Event(sampled);
+            channel = sampled
+                    ? normalizeChannel(event.channel())
+                    : StatsDegradationLevel.LEVEL_1_UNSAMPLED_CHANNEL;
+        } else {
+            parsedUa = UserAgentParser.parse(event.userAgent());
+            channel = normalizeChannel(event.channel());
+        }
+
         BucketKey key = new BucketKey(
                 event.campaignId(),
                 event.trackingLinkId(),
@@ -501,8 +545,10 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
         try {
             clickBatchDispatcher.dispatch(batch);
             flushSuccessCounter.increment();
+            degradationController.recordDispatchSuccess(queue.size(), properties.queueCapacity());
         } catch (RuntimeException exception) {
             flushFailedCounter.increment();
+            degradationController.recordDispatchFailure(queue.size(), properties.queueCapacity());
             log.warn(
                     "异步点击聚合批次落库失败，已隔离异常以维持后台线程运行: batchId={}, bucketCount={}, totalClicks={}",
                     batchId,
@@ -516,7 +562,7 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
     private void logQueueFullThrottled(ClickEventRecordCommand command) {
         long now = System.nanoTime();
         long previous = lastQueueFullLogNanos.get();
-        if (now - previous >= QUEUE_FULL_LOG_INTERVAL_NANOS
+        if (now - previous >= LOG_THROTTLE_INTERVAL_NANOS
                 && lastQueueFullLogNanos.compareAndSet(previous, now)) {
             long suppressed = suppressedQueueFullLogs.getAndSet(0L);
             log.warn(
@@ -528,6 +574,25 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
             );
         } else {
             suppressedQueueFullLogs.incrementAndGet();
+        }
+    }
+
+    private void logDegradedShedThrottled(ClickEventRecordCommand command) {
+        long now = System.nanoTime();
+        long previous = lastDegradedLogNanos.get();
+        if (now - previous >= LOG_THROTTLE_INTERVAL_NANOS
+                && lastDegradedLogNanos.compareAndSet(previous, now)) {
+            long suppressed = suppressedDegradedLogs.getAndSet(0L);
+            log.warn(
+                    "统计链路处于 Level 2 降级熔断态，已丢弃当前点击事件以保护 302 跳转延迟: queueSize={}, queueCapacity={}, suppressedSinceLastLog={}, campaignId={}, trackingLinkId={}",
+                    queue.size(),
+                    properties.queueCapacity(),
+                    suppressed,
+                    command.campaignId(),
+                    command.trackingLinkId()
+            );
+        } else {
+            suppressedDegradedLogs.incrementAndGet();
         }
     }
 
@@ -557,13 +622,39 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
                 .register(meterRegistry);
     }
 
+    /**
+     * 后台聚合线程独占的定点步长采样器（零锁、无溢出、跨任意批次规模严格满足采样率）。
+     */
+    private static final class Level1ChannelSampler {
+
+        private static final int SCALE_BPS = 10_000;
+
+        private final int thresholdBps;
+        private int accumulator;
+
+        private Level1ChannelSampler(double sampleRate) {
+            this.thresholdBps = Math.min(SCALE_BPS, Math.max(1, (int) Math.round(sampleRate * SCALE_BPS)));
+            this.accumulator = SCALE_BPS - this.thresholdBps;
+        }
+
+        private boolean nextSampled() {
+            accumulator += thresholdBps;
+            if (accumulator >= SCALE_BPS) {
+                accumulator -= SCALE_BPS;
+                return true;
+            }
+            return false;
+        }
+    }
+
     private record QueuedClickEvent(
             Long campaignId,
             Long trackingLinkId,
             String channel,
             String userAgent,
             LocalDateTime explicitClickedAt,
-            Instant fallbackClickedInstant
+            Instant fallbackClickedInstant,
+            boolean degradedLevel1
     ) {
     }
 

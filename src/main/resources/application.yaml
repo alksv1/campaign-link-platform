@@ -111,3 +111,14 @@ campaign-link:
       max-batch-events: ${STATS_ASYNC_MAX_BATCH_EVENTS:10000}
       max-batch-buckets: ${STATS_ASYNC_MAX_BATCH_BUCKETS:500}
       shutdown-timeout: ${STATS_ASYNC_SHUTDOWN_TIMEOUT:5s}
+    degradation:
+      enabled: ${STATS_DEGRADATION_ENABLED:true}
+      forced-level: ${STATS_DEGRADATION_FORCED_LEVEL:}
+      level1-enter-ratio: ${STATS_DEGRADATION_LEVEL1_ENTER_RATIO:0.60}
+      level1-exit-ratio: ${STATS_DEGRADATION_LEVEL1_EXIT_RATIO:0.40}
+      level2-enter-ratio: ${STATS_DEGRADATION_LEVEL2_ENTER_RATIO:0.85}
+      level2-exit-ratio: ${STATS_DEGRADATION_LEVEL2_EXIT_RATIO:0.50}
+      level1-channel-sample-rate: ${STATS_DEGRADATION_LEVEL1_CHANNEL_SAMPLE_RATE:0.10}
+      consecutive-failures-to-level2: ${STATS_DEGRADATION_CONSECUTIVE_FAILURES_TO_LEVEL2:3}
+      failure-cooldown: ${STATS_DEGRADATION_FAILURE_COOLDOWN:15s}
+      recovery-cooldown: ${STATS_DEGRADATION_RECOVERY_COOLDOWN:5s}
