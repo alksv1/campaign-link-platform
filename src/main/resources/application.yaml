@@ -71,6 +71,7 @@ campaign-link:
       fpp: ${CACHE_BLOOM_FPP:0.01}
       warmup-on-startup: ${CACHE_BLOOM_WARMUP_ON_STARTUP:true}
       warmup-batch-size: ${CACHE_BLOOM_WARMUP_BATCH_SIZE:1000}
+      recovery-interval-ms: ${CACHE_BLOOM_RECOVERY_INTERVAL_MS:30000}
     l1:
       enabled: ${CACHE_L1_ENABLED:true}
       max-size: ${CACHE_L1_MAX_SIZE:10000}

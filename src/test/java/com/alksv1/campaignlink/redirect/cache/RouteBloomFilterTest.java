@@ -10,7 +10,6 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.data.redis.core.script.RedisScript;
 
 import java.time.Duration;
@@ -31,7 +30,6 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.same;
-import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -46,8 +44,8 @@ class RouteBloomFilterTest {
     @Mock
     private StringRedisTemplate stringRedisTemplate;
 
-    @Mock
-    private ValueOperations<String, String> valueOperations;
+    private static final List<String> WRITE_KEYS = List.of(
+            "cl:bloom:route", "cl:bloom:route:ready", "cl:bloom:route:generation");
 
     private SimpleMeterRegistry meterRegistry;
     private RedisCircuitBreaker circuitBreaker;
@@ -111,7 +109,7 @@ class RouteBloomFilterTest {
         assertThat(filter.mightContain("AbCd1234")).isTrue();
         filter.add("AbCd1234");
         assertThat(filter.addAll(List.of("AbCd1234", "EfGh5678"))).isTrue();
-        assertThat(filter.checkConnectivity()).isTrue();
+        assertThat(filter.beginWarmup()).isFalse();
         assertThat(filter.markReady()).isFalse();
         assertThat(filter.isReady()).isFalse();
 
@@ -175,11 +173,11 @@ class RouteBloomFilterTest {
 
         BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1_000_000L, 0.01, true, 1000);
         RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, circuitBreaker, meterRegistry);
-        when(stringRedisTemplate.opsForValue()).thenReturn(valueOperations);
+        prepareWarmup(filter);
 
         assertThat(filter.markReady()).isTrue();
         assertThat(filter.isReady()).isTrue();
-        verify(valueOperations).set("cl:bloom:route:ready", "1");
+        verify(stringRedisTemplate).execute(RouteBloomFilter.MARK_READY_SCRIPT, WRITE_KEYS, "token");
 
         Object[] absentArgs = toArgs(filter.computeBitOffsets("Absent01"));
         Object[] presentArgs = toArgs(filter.computeBitOffsets("Presnt01"));
@@ -226,12 +224,12 @@ class RouteBloomFilterTest {
         RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, circuitBreaker, meterRegistry);
         Object[] expectedArgs = toArgs(filter.computeBitOffsets("AddOne01"));
 
-        when(stringRedisTemplate.execute(same(RouteBloomFilter.ADD_BITS_SCRIPT), eq(List.of("cl:bloom:route")), eq(expectedArgs)))
+        when(stringRedisTemplate.execute(same(RouteBloomFilter.ADD_BITS_SCRIPT), eq(WRITE_KEYS), eq(expectedArgs)))
                 .thenReturn(1L);
 
         filter.add("AddOne01");
 
-        verify(stringRedisTemplate).execute(same(RouteBloomFilter.ADD_BITS_SCRIPT), eq(List.of("cl:bloom:route")), eq(expectedArgs));
+        verify(stringRedisTemplate).execute(same(RouteBloomFilter.ADD_BITS_SCRIPT), eq(WRITE_KEYS), eq(expectedArgs));
         assertThat(filter.isReady()).isTrue();
         assertThat(writeFailedCount()).isZero();
     }
@@ -246,7 +244,9 @@ class RouteBloomFilterTest {
         when(stringRedisTemplate.execute(same(RouteBloomFilter.ADD_BITS_SCRIPT), anyList(), any(Object[].class)))
                 .thenThrow(new RedisConnectionFailureException("Transient Redis write failure"));
 
-        assertThatCode(() -> filter.add("NewLnk01")).doesNotThrowAnyException();
+        assertThat(filter.add("NewLnk01")).isFalse();
+        assertThat(filter.isDirty()).isTrue();
+        verify(stringRedisTemplate).delete(List.of("cl:bloom:route:ready", "cl:bloom:route:generation"));
 
         assertThat(writeFailedCount()).isEqualTo(1.0);
         assertThat(filter.isReady()).isFalse();
@@ -255,6 +255,55 @@ class RouteBloomFilterTest {
         assertThat(filter.mightContain("NewLnk01")).isTrue();
         assertThat(requestCount("not_ready")).isEqualTo(1.0);
         verify(stringRedisTemplate, times(1)).execute(any(RedisScript.class), anyList(), any(Object[].class));
+    }
+
+    @Test
+    void missingBitmapWithReadySentinelFailsOpenBeforeReadingBits() {
+        String lookup = RouteBloomFilter.CHECK_BITS_SCRIPT.getScriptAsString();
+        assertThat(lookup).containsSubsequence("redis.call('GET', KEYS[2]) ~= '1' or redis.call('EXISTS', KEYS[1]) == 0",
+                "return -1", "redis.call('GETBIT'");
+        assertThat(RouteBloomFilter.ADD_BITS_SCRIPT.getScriptAsString())
+                .containsSubsequence("redis.call('EXISTS', KEYS[1]) == 0", "redis.call('DEL', KEYS[2], KEYS[3])", "SETBIT");
+        BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1000, 0.01, false, 2);
+        RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, circuitBreaker, meterRegistry);
+        when(stringRedisTemplate.execute(same(RouteBloomFilter.CHECK_BITS_SCRIPT), anyList(), any(Object[].class)))
+                .thenReturn(-1L);
+
+        assertThat(filter.mightContain("Valid001")).isTrue();
+        assertThat(filter.isReady()).isFalse();
+        assertThat(requestCount("rejected")).isZero();
+    }
+
+    @Test
+    void firstWriteAfterBitmapLossTriggersRecoveryWithoutWaitingForALookup() {
+        BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1000, 0.01, false, 2);
+        RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, circuitBreaker, meterRegistry);
+        when(stringRedisTemplate.execute(same(RouteBloomFilter.ADD_BITS_SCRIPT), eq(WRITE_KEYS), any(Object[].class)))
+                .thenReturn(-1L);
+
+        assertThat(filter.add("New00001")).isTrue();
+        assertThat(filter.isReady()).isFalse();
+        assertThat(filter.mightContain("Old00001")).isTrue();
+        assertThat(writeFailedCount()).isZero();
+    }
+
+    @Test
+    void failedInvalidationDuringWarmupPreventsPublishingIncompleteBitmap() {
+        BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1000, 0.01, true, 2);
+        RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, circuitBreaker, meterRegistry);
+        when(stringRedisTemplate.execute(same(RouteBloomFilter.BEGIN_WARMUP_SCRIPT), eq(WRITE_KEYS),
+                eq("clean"), any(String.class))).thenReturn("before");
+        assertThat(filter.beginWarmup()).isTrue();
+        when(stringRedisTemplate.execute(same(RouteBloomFilter.ADD_BITS_SCRIPT), eq(WRITE_KEYS), any(Object[].class)))
+                .thenReturn(null);
+        when(stringRedisTemplate.delete(List.of("cl:bloom:route:ready", "cl:bloom:route:generation")))
+                .thenThrow(new RedisConnectionFailureException("Redis unreachable"));
+
+        assertThat(filter.add("Missed01")).isFalse();
+        assertThat(filter.markReady()).isFalse();
+        assertThat(filter.isReady()).isFalse();
+        assertThat(filter.isDirty()).isTrue();
+        verify(stringRedisTemplate, never()).execute(same(RouteBloomFilter.MARK_READY_SCRIPT), anyList(), any(String.class));
     }
 
     @Test
@@ -274,7 +323,7 @@ class RouteBloomFilterTest {
         input.add(null);
         input.add("   ");
 
-        when(stringRedisTemplate.execute(same(RouteBloomFilter.ADD_BITS_SCRIPT), eq(List.of("cl:bloom:route")), any(Object[].class)))
+        when(stringRedisTemplate.execute(same(RouteBloomFilter.ADD_BITS_SCRIPT), eq(WRITE_KEYS), any(Object[].class)))
                 .thenReturn(1L);
 
         boolean ok = filter.addAll(input);
@@ -282,7 +331,7 @@ class RouteBloomFilterTest {
         assertThat(ok).isTrue();
         ArgumentCaptor<Object[]> argsCaptor = ArgumentCaptor.forClass(Object[].class);
         verify(stringRedisTemplate, times(2))
-                .execute(same(RouteBloomFilter.ADD_BITS_SCRIPT), eq(List.of("cl:bloom:route")), argsCaptor.capture());
+                .execute(same(RouteBloomFilter.ADD_BITS_SCRIPT), eq(WRITE_KEYS), argsCaptor.capture());
         List<Object[]> batches = argsCaptor.getAllValues();
         assertThat(batches.get(0)).hasSize(RouteBloomFilter.ADD_BATCH_MAX_OFFSETS);
         assertThat(batches.get(1)).hasSize(100);
@@ -309,23 +358,26 @@ class RouteBloomFilterTest {
         BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1_000_000L, 0.01, true, 1000);
         RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, circuitBreaker, meterRegistry);
 
-        when(stringRedisTemplate.hasKey("cl:bloom:route"))
-                .thenReturn(Boolean.FALSE)
-                .thenThrow(new RedisConnectionFailureException("Redis unreachable"));
-        when(stringRedisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(stringRedisTemplate.execute(same(RouteBloomFilter.BEGIN_WARMUP_SCRIPT), eq(WRITE_KEYS),
+                eq("clean"), any(String.class)))
+                .thenThrow(new RedisConnectionFailureException("Redis unreachable"))
+                .thenReturn("token");
+        when(stringRedisTemplate.execute(RouteBloomFilter.MARK_READY_SCRIPT, WRITE_KEYS, "token")).thenReturn(1L);
 
-        assertThat(filter.checkConnectivity()).isTrue();
-        assertThat(filter.checkConnectivity()).isFalse();
-
+        assertThat(filter.beginWarmup()).isFalse();
+        assertThat(filter.markReady()).isFalse();
+        assertThat(filter.beginWarmup()).isTrue();
         assertThat(filter.markReady()).isTrue();
         assertThat(filter.isReady()).isTrue();
-        verify(valueOperations).set("cl:bloom:route:ready", "1");
+        verify(stringRedisTemplate).execute(RouteBloomFilter.MARK_READY_SCRIPT, WRITE_KEYS, "token");
         filter.markNotReady();
         assertThat(filter.isReady()).isFalse();
     }
 
     @Test
     void rejectsInvalidBloomFilterProperties() {
+        assertThatThrownBy(() -> new BloomFilterProperties(true, "cl:bloom:route", 1000, 0.01, true, 1000, 0))
+                .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new BloomFilterProperties(true, null, 1000, 0.01, true, 1000))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new BloomFilterProperties(true, "   ", 1000, 0.01, true, 1000))
@@ -401,8 +453,8 @@ class RouteBloomFilterTest {
         assertThat(batchFilter.isReady()).isFalse();
         assertThat(writeFailedCount()).isEqualTo(2.0);
 
-        // 5. checkConnectivity 短路返回 false
-        assertThat(filter.checkConnectivity()).isFalse();
+        assertThat(filter.isDirty()).isTrue();
+        assertThat(filter.beginWarmup()).isFalse();
 
         verifyNoInteractions(stringRedisTemplate);
     }
@@ -453,7 +505,7 @@ class RouteBloomFilterTest {
         );
         BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1_000_000L, 0.01, true, 1000);
         RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, breaker, meterRegistry);
-        when(stringRedisTemplate.opsForValue()).thenReturn(valueOperations);
+        prepareWarmup(filter);
         assertThat(filter.markReady()).isTrue();
         assertThat(filter.isReady()).isTrue();
 
@@ -487,16 +539,17 @@ class RouteBloomFilterTest {
         BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:links", 1_000_000L, 0.01, true, 1000);
         RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, circuitBreaker, meterRegistry);
         assertThat(filter.readySentinelKey()).isEqualTo("cl:bloom:links:ready");
-        when(stringRedisTemplate.opsForValue()).thenReturn(valueOperations);
+        prepareWarmup(filter);
         assertThat(filter.markReady()).isTrue();
-        verify(valueOperations, times(1)).set("cl:bloom:links:ready", "1");
+        verify(stringRedisTemplate).execute(same(RouteBloomFilter.MARK_READY_SCRIPT), anyList(), eq("token"));
 
-        // 模拟 Redis 清空后新建短码写入局部 BitMap：add / addAll 仅写 BitMap Key，绝不写哨兵键
-        when(stringRedisTemplate.execute(same(RouteBloomFilter.ADD_BITS_SCRIPT), eq(List.of("cl:bloom:links")), any(Object[].class)))
+        // Redis 清空后写入局部位图不能发布就绪哨兵。
+        List<String> keys = List.of("cl:bloom:links", "cl:bloom:links:ready", "cl:bloom:links:generation");
+        when(stringRedisTemplate.execute(same(RouteBloomFilter.ADD_BITS_SCRIPT), eq(keys), any(Object[].class)))
                 .thenReturn(1L);
         assertThat(filter.add("NewLink1")).isTrue();
         assertThat(filter.addAll(List.of("NewLink2", "NewLink3"))).isTrue();
-        verify(valueOperations, times(1)).set("cl:bloom:links:ready", "1");
+        verify(stringRedisTemplate).execute(same(RouteBloomFilter.MARK_READY_SCRIPT), anyList(), eq("token"));
 
         // 此时哨兵键仍缺失，对存量老短码查询原子返回 -1 -> 翻转 ready=false 并 fail-open 放行
         List<String> expectedCheckKeys = List.of("cl:bloom:links", "cl:bloom:links:ready");
@@ -510,7 +563,7 @@ class RouteBloomFilterTest {
         // 再次新建短码写入局部 BitMap 绝不会恢复哨兵键或将 ready 翻回 true
         assertThat(filter.add("NewLink4")).isTrue();
         assertThat(filter.isReady()).isFalse();
-        verify(valueOperations, times(1)).set("cl:bloom:links:ready", "1");
+        verify(stringRedisTemplate).execute(same(RouteBloomFilter.MARK_READY_SCRIPT), anyList(), eq("token"));
 
         // 后续查询继续本地短路 not_ready（0 次额外 Redis 查询）
         assertThat(filter.mightContain("OldLink2")).isTrue();
@@ -529,12 +582,13 @@ class RouteBloomFilterTest {
         );
         BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:links", 1_000_000L, 0.01, true, 1000);
         RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, breaker, meterRegistry);
-        when(stringRedisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(stringRedisTemplate.execute(same(RouteBloomFilter.BEGIN_WARMUP_SCRIPT), anyList(),
+                eq("clean"), any(String.class))).thenReturn("token");
+        when(stringRedisTemplate.execute(same(RouteBloomFilter.MARK_READY_SCRIPT), anyList(), eq("token")))
+                .thenThrow(new RedisConnectionFailureException("Redis write timeout"))
+                .thenReturn(1L);
 
-        // 1. 写入哨兵键抛出 Redis 异常：ready 保持 false，记录熔断失败（阈值 1 -> 熔断打开）
-        doThrow(new RedisConnectionFailureException("Redis write timeout"))
-                .doNothing()
-                .when(valueOperations).set("cl:bloom:links:ready", "1");
+        assertThat(filter.beginWarmup()).isTrue();
 
         assertThat(filter.markReady()).isFalse();
         assertThat(filter.isReady()).isFalse();
@@ -543,7 +597,7 @@ class RouteBloomFilterTest {
         // 2. 熔断打开期间再次调用 markReady()：直接短路返回 false，ready 保持 false，不触碰 Redis
         assertThat(filter.markReady()).isFalse();
         assertThat(filter.isReady()).isFalse();
-        verify(valueOperations, times(1)).set("cl:bloom:links:ready", "1");
+        verify(stringRedisTemplate).execute(same(RouteBloomFilter.MARK_READY_SCRIPT), anyList(), eq("token"));
 
         // 未就绪期间查询短路 not_ready
         assertThat(filter.mightContain("NoSent01")).isTrue();
@@ -552,10 +606,11 @@ class RouteBloomFilterTest {
 
         // 3. 冷却期结束后恢复写入：哨兵键写入成功，ready 置为 true，熔断器恢复 CLOSED
         fakeNanos.addAndGet(Duration.ofSeconds(10).toNanos());
+        assertThat(filter.beginWarmup()).isTrue();
         assertThat(filter.markReady()).isTrue();
         assertThat(filter.isReady()).isTrue();
         assertThat(breaker.state()).isEqualTo(RedisCircuitBreaker.State.CLOSED);
-        verify(valueOperations, times(2)).set("cl:bloom:links:ready", "1");
+        verify(stringRedisTemplate, times(2)).execute(same(RouteBloomFilter.MARK_READY_SCRIPT), anyList(), eq("token"));
     }
 
     @Test
@@ -642,6 +697,14 @@ class RouteBloomFilterTest {
         assertThat(requestCount("not_ready")).isEqualTo(threads + 1.0);
         verify(stringRedisTemplate, times(threads))
                 .execute(same(RouteBloomFilter.CHECK_BITS_SCRIPT), eq(List.of("cl:bloom:route", "cl:bloom:route:ready")), any(Object[].class));
+    }
+
+    private void prepareWarmup(RouteBloomFilter filter) {
+        when(stringRedisTemplate.execute(same(RouteBloomFilter.BEGIN_WARMUP_SCRIPT), anyList(),
+                eq("clean"), any(String.class))).thenReturn("token");
+        when(stringRedisTemplate.execute(same(RouteBloomFilter.MARK_READY_SCRIPT), anyList(), eq("token")))
+                .thenReturn(1L);
+        assertThat(filter.beginWarmup()).isTrue();
     }
 
     private static Object[] toArgs(long[] offsets) {

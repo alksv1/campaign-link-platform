@@ -3,6 +3,7 @@ package com.alksv1.campaignlink.stats.service.impl;
 import com.alksv1.campaignlink.stats.dto.ClickEventRecordCommand;
 import com.alksv1.campaignlink.stats.entity.ClickEvent;
 import com.alksv1.campaignlink.stats.mapper.ClickEventMapper;
+import com.alksv1.campaignlink.stats.model.ClickStatsBucket;
 import com.alksv1.campaignlink.stats.service.ClickEventRecorder;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -15,6 +16,7 @@ import org.springframework.stereotype.Service;
 @ConditionalOnProperty(prefix = "campaign-link.stats.async", name = "enabled", havingValue = "false")
 public class DatabaseClickEventRecorder implements ClickEventRecorder {
 
+    public static final int MAX_CHANNEL_LENGTH = ClickStatsBucket.MAX_CHANNEL_LENGTH;
     public static final int MAX_REFERER_LENGTH = 512;
     public static final int MAX_USER_AGENT_LENGTH = 512;
     public static final int MAX_CLIENT_IP_LENGTH = 64;
@@ -38,11 +40,12 @@ public class DatabaseClickEventRecorder implements ClickEventRecorder {
             log.warn("忽略空的点击事件记录命令");
             return;
         }
+        String normalizedChannel = normalizeChannel(command.channel());
         ClickEvent event = new ClickEvent();
         event.setCampaignId(command.campaignId());
         event.setTrackingLinkId(command.trackingLinkId());
         event.setShortCode(command.shortCode());
-        event.setChannel(command.channel());
+        event.setChannel(normalizedChannel);
         event.setReferer(truncate(command.referer(), MAX_REFERER_LENGTH));
         event.setUserAgent(truncate(command.userAgent(), MAX_USER_AGENT_LENGTH));
         event.setClientIp(truncate(command.clientIp(), MAX_CLIENT_IP_LENGTH));
@@ -56,10 +59,17 @@ public class DatabaseClickEventRecorder implements ClickEventRecorder {
                     command.campaignId(),
                     command.trackingLinkId(),
                     command.shortCode(),
-                    command.channel(),
+                    normalizedChannel,
                     exception
             );
         }
+    }
+
+    private static String normalizeChannel(String rawChannel) {
+        if (rawChannel == null || rawChannel.isBlank()) {
+            return "";
+        }
+        return truncate(rawChannel.trim(), MAX_CHANNEL_LENGTH).trim();
     }
 
     private static String truncate(String value, int maxLength) {

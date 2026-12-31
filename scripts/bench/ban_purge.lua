@@ -62,6 +62,9 @@ function init(args)
   wrk.headers["Referer"] = "https://bench.example.com/ban-purge"
 
   status_302 = 0
+  first_302_epoch = 0
+  last_302_epoch = 0
+  last_410_epoch = 0
   status_404 = 0
   status_410 = 0
   status_503 = 0
@@ -79,10 +82,17 @@ end
 function response(status, headers, body)
   total_responses = total_responses + 1
   if status == 302 then
+    -- Compare response times with the actual block completion in run_bench.sh.
+    -- The last 302 is sufficient to detect even one redirect past the cutoff.
+    last_302_epoch = os.time()
+    if status_302 == 0 then
+      first_302_epoch = last_302_epoch
+    end
     status_302 = status_302 + 1
   elseif status == 404 then
     status_404 = status_404 + 1
   elseif status == 410 then
+    last_410_epoch = os.time()
     status_410 = status_410 + 1
   elseif status == 503 then
     status_503 = status_503 + 1
@@ -94,6 +104,9 @@ function response(status, headers, body)
 end
 
 function done(summary, latency, requests)
+  local first_302 = 0
+  local last_302 = 0
+  local last_410 = 0
   local sum_302 = 0
   local sum_404 = 0
   local sum_410 = 0
@@ -103,6 +116,12 @@ function done(summary, latency, requests)
   local sum_total = 0
 
   for _, thread in ipairs(threads) do
+    local first = thread:get("first_302_epoch") or 0
+    if first > 0 and (first_302 == 0 or first < first_302) then
+      first_302 = first
+    end
+    last_302 = math.max(last_302, thread:get("last_302_epoch") or 0)
+    last_410 = math.max(last_410, thread:get("last_410_epoch") or 0)
     sum_302 = sum_302 + (thread:get("status_302") or 0)
     sum_404 = sum_404 + (thread:get("status_404") or 0)
     sum_410 = sum_410 + (thread:get("status_410") or 0)
@@ -114,6 +133,9 @@ function done(summary, latency, requests)
 
   print("--- BENCH_STATUS_COUNTS ---")
   print("SCENARIO=ban-purge")
+  print("FIRST_302_EPOCH=" .. tostring(first_302))
+  print("LAST_302_EPOCH=" .. tostring(last_302))
+  print("LAST_410_EPOCH=" .. tostring(last_410))
   print("STATUS_302=" .. tostring(sum_302))
   print("STATUS_404=" .. tostring(sum_404))
   print("STATUS_410=" .. tostring(sum_410))

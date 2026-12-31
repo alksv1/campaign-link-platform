@@ -5,6 +5,7 @@ import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Positive;
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.ConstructorBinding;
 import org.springframework.boot.context.properties.bind.DefaultValue;
 import org.springframework.validation.annotation.Validated;
 
@@ -19,8 +20,15 @@ public record BloomFilterProperties(
         @DefaultValue("1000000") @Positive long expectedInsertions,
         @DefaultValue("0.01") @DecimalMin(value = "0.0", inclusive = false) @DecimalMax(value = "1.0", inclusive = false) double fpp,
         @DefaultValue("true") boolean warmupOnStartup,
-        @DefaultValue("1000") @Positive int warmupBatchSize
+        @DefaultValue("1000") @Positive int warmupBatchSize,
+        @DefaultValue("30000") @Positive long recoveryIntervalMs
 ) {
+    public BloomFilterProperties(boolean enabled, String key, long expectedInsertions, double fpp,
+                                 boolean warmupOnStartup, int warmupBatchSize) {
+        this(enabled, key, expectedInsertions, fpp, warmupOnStartup, warmupBatchSize, 30_000L);
+    }
+
+    @ConstructorBinding
     public BloomFilterProperties {
         if (key == null || key.isBlank()) {
             throw new IllegalArgumentException("key must not be blank");
@@ -33,6 +41,9 @@ public record BloomFilterProperties(
         }
         if (warmupBatchSize <= 0) {
             throw new IllegalArgumentException("warmupBatchSize must be greater than 0");
+        }
+        if (recoveryIntervalMs <= 0) {
+            throw new IllegalArgumentException("recoveryIntervalMs must be greater than 0");
         }
     }
 }

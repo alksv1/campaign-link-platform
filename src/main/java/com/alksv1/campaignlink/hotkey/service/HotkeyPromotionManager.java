@@ -70,8 +70,22 @@ public interface HotkeyPromotionManager {
     }
 
     /**
+     * 按短码忽略旧版本封禁，只有接受封禁时才移出追踪态。默认委托给兼容的无版本实现。
+     */
+    default void suppressAll(Collection<String> shortCodes, long banVersion) {
+        suppressAll(shortCodes);
+    }
+
+    /**
      * 解除指定短码集合的热点晋升抑制（解封后允许重新参与热点晋升）。
      */
     default void unsuppressAll(Collection<String> shortCodes) {
+    }
+
+    /**
+     * 按短码解除抑制并保留解封版本，防止迟到的旧封禁重新生效。默认委托给兼容的无版本实现。
+     */
+    default void unsuppressAll(Collection<String> shortCodes, long banVersion) {
+        unsuppressAll(shortCodes);
     }
 }
