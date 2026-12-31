@@ -17,6 +17,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
+import org.springframework.data.redis.core.script.RedisScript;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -24,10 +25,12 @@ import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collection;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.stream.IntStream;
 
@@ -35,7 +38,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyCollection;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.times;
@@ -73,7 +77,12 @@ class RedisRouteCacheTest {
 
         assertThat(cache.isEnabled()).isFalse();
         assertThat(cache.get("AbCd1234")).isEmpty();
+        assertThat(cache.currentInvalidationVersion("AbCd1234")).isEmpty();
         cache.put(sampleSnapshot("AbCd1234", LocalDateTime.of(2026, 6, 1, 0, 0, 0), LocalDateTime.of(2026, 6, 30, 23, 59, 59)));
+        assertThat(cache.putIfUnchanged(
+                sampleSnapshot("AbCd1234", LocalDateTime.of(2026, 6, 1, 0, 0, 0), LocalDateTime.of(2026, 6, 30, 23, 59, 59)),
+                0L
+        )).isEqualTo(RedisRouteCache.PutResult.SKIPPED_DISABLED);
         cache.evict("AbCd1234");
         cache.evictAll(List.of("AbCd1234", "EfGh5678"));
 
@@ -83,6 +92,7 @@ class RedisRouteCacheTest {
         assertThat(requestCount("miss")).isZero();
         assertThat(requestCount("error")).isZero();
         assertThat(writeFailedCount()).isZero();
+        assertThat(backfillSkippedCount()).isZero();
         assertThat(evictRequestCount("bypass")).isEqualTo(2.0);
         assertThat(evictRequestCount("success")).isZero();
         assertThat(evictRequestCount("error")).isZero();
@@ -265,13 +275,25 @@ class RedisRouteCacheTest {
     }
 
     @Test
-    void evictsSingleShortCodeAndRecordsSuccessMetric() {
+    @SuppressWarnings("unchecked")
+    void evictsSingleShortCodeAtomicallyWithInvalidationBumpAndRecordsSuccessMetric() {
         L2RouteCacheProperties props = new L2RouteCacheProperties(true, "cl:route:", 300, 60);
         RedisRouteCache cache = new RedisRouteCache(stringRedisTemplate, objectMapper, props, circuitBreaker, meterRegistry);
 
         cache.evict("AbCd1234");
 
-        verify(stringRedisTemplate).delete("cl:route:AbCd1234");
+        ArgumentCaptor<List<String>> keysCaptor = ArgumentCaptor.forClass(List.class);
+        ArgumentCaptor<String> ttlCaptor = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<String> minVersionCaptor = ArgumentCaptor.forClass(String.class);
+        verify(stringRedisTemplate).execute(
+                any(RedisScript.class),
+                keysCaptor.capture(),
+                ttlCaptor.capture(),
+                minVersionCaptor.capture()
+        );
+        assertThat(keysCaptor.getValue()).containsExactly("cl:route:AbCd1234", "cl:route:inv:AbCd1234");
+        assertThat(Long.parseLong(ttlCaptor.getValue())).isEqualTo(360L);
+        assertThat(Long.parseLong(minVersionCaptor.getValue())).isPositive();
         assertThat(evictRequestCount("success")).isEqualTo(1.0);
         assertThat(evictRequestCount("bypass")).isZero();
         assertThat(evictRequestCount("error")).isZero();
@@ -293,8 +315,9 @@ class RedisRouteCacheTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     void degradesGracefullyWhenSingleEvictThrowsException() {
-        when(stringRedisTemplate.delete("cl:route:ErrDel01"))
+        when(stringRedisTemplate.execute(any(RedisScript.class), eq(List.of("cl:route:ErrDel01", "cl:route:inv:ErrDel01")), any(), any()))
                 .thenThrow(new RedisConnectionFailureException("Simulated Redis delete failure"));
         L2RouteCacheProperties props = new L2RouteCacheProperties(true, "cl:route:", 300, 60);
         RedisRouteCache cache = new RedisRouteCache(stringRedisTemplate, objectMapper, props, circuitBreaker, meterRegistry);
@@ -319,10 +342,14 @@ class RedisRouteCacheTest {
 
         cache.evictAll(Arrays.asList("Code0001", null, "Code0002", "  ", "Code0001", "", "Code0003"));
 
-        ArgumentCaptor<Collection<String>> keysCaptor = ArgumentCaptor.forClass(Collection.class);
-        verify(stringRedisTemplate).delete(keysCaptor.capture());
+        ArgumentCaptor<List<String>> keysCaptor = ArgumentCaptor.forClass(List.class);
+        verify(stringRedisTemplate).execute(any(RedisScript.class), keysCaptor.capture(), anyString(), anyString());
         assertThat(keysCaptor.getValue())
-                .containsExactly("cl:route:Code0001", "cl:route:Code0002", "cl:route:Code0003");
+                .containsExactly(
+                        "cl:route:Code0001", "cl:route:inv:Code0001",
+                        "cl:route:Code0002", "cl:route:inv:Code0002",
+                        "cl:route:Code0003", "cl:route:inv:Code0003"
+                );
         assertThat(evictRequestCount("success")).isEqualTo(1.0);
         assertThat(evictFailedCount()).isZero();
     }
@@ -339,24 +366,25 @@ class RedisRouteCacheTest {
 
         cache.evictAll(shortCodes);
 
-        ArgumentCaptor<Collection<String>> batchCaptor = ArgumentCaptor.forClass(Collection.class);
-        verify(stringRedisTemplate, times(3)).delete(batchCaptor.capture());
+        ArgumentCaptor<List<String>> batchCaptor = ArgumentCaptor.forClass(List.class);
+        verify(stringRedisTemplate, times(3)).execute(any(RedisScript.class), batchCaptor.capture(), anyString(), anyString());
 
-        List<Collection<String>> batches = batchCaptor.getAllValues();
+        List<List<String>> batches = batchCaptor.getAllValues();
         assertThat(batches).hasSize(3);
-        assertThat(batches.get(0)).hasSize(RedisRouteCache.EVICT_BATCH_SIZE);
-        assertThat(batches.get(1)).hasSize(RedisRouteCache.EVICT_BATCH_SIZE);
-        assertThat(batches.get(2)).hasSize(205);
+        assertThat(batches.get(0)).hasSize(RedisRouteCache.EVICT_BATCH_SIZE * 2);
+        assertThat(batches.get(1)).hasSize(RedisRouteCache.EVICT_BATCH_SIZE * 2);
+        assertThat(batches.get(2)).hasSize(205 * 2);
         assertThat(batches.get(0)).first().isEqualTo("cl:route:Code0001");
-        assertThat(batches.get(2)).last().isEqualTo("cl:route:Code1205");
+        assertThat(batches.get(2)).last().isEqualTo("cl:route:inv:Code1205");
         assertThat(evictRequestCount("success")).isEqualTo(3.0);
         assertThat(evictRequestCount("error")).isZero();
         assertThat(evictFailedCount()).isZero();
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     void evictAllContinuesRemainingBatchesAndDoesNotThrowWhenOneBatchFails() {
-        when(stringRedisTemplate.delete(anyCollection()))
+        when(stringRedisTemplate.execute(any(RedisScript.class), anyList(), anyString(), anyString()))
                 .thenReturn(500L)
                 .thenThrow(new RedisConnectionFailureException("Simulated Redis timeout on batch 2"))
                 .thenReturn(10L);
@@ -369,7 +397,7 @@ class RedisRouteCacheTest {
 
         assertThatCode(() -> cache.evictAll(shortCodes)).doesNotThrowAnyException();
 
-        verify(stringRedisTemplate, times(3)).delete(anyCollection());
+        verify(stringRedisTemplate, times(3)).execute(any(RedisScript.class), anyList(), anyString(), anyString());
         assertThat(evictRequestCount("success")).isEqualTo(2.0);
         assertThat(evictRequestCount("error")).isEqualTo(1.0);
         assertThat(evictFailedCount()).isEqualTo(1.0);
@@ -401,7 +429,10 @@ class RedisRouteCacheTest {
         RedisRouteCache cache = new RedisRouteCache(stringRedisTemplate, objectMapper, props, openBreaker, meterRegistry);
 
         assertThat(cache.get("Open0001")).isEmpty();
+        assertThat(cache.currentInvalidationVersion("Open0001")).isEmpty();
         assertThatCode(() -> cache.put(sampleSnapshot("Open0001", null, null))).doesNotThrowAnyException();
+        assertThat(cache.putIfUnchanged(sampleSnapshot("Open0001", null, null), 0L))
+                .isEqualTo(RedisRouteCache.PutResult.SKIPPED_CIRCUIT_OPEN);
         assertThatCode(() -> cache.evict("Open0001")).doesNotThrowAnyException();
         assertThatCode(() -> cache.evictAll(List.of("Open0001", "Open0002"))).doesNotThrowAnyException();
 
@@ -409,6 +440,7 @@ class RedisRouteCacheTest {
         assertThat(requestCount("circuit_open")).isEqualTo(1.0);
         assertThat(requestCount("error")).isZero();
         assertThat(writeFailedCount()).isZero();
+        assertThat(backfillSkippedCount()).isZero();
         assertThat(evictRequestCount("circuit_open")).isEqualTo(2.0);
         assertThat(evictRequestCount("error")).isZero();
         assertThat(evictFailedCount()).isZero();
@@ -484,8 +516,9 @@ class RedisRouteCacheTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     void evictAllStopsRemainingBatchesImmediatelyOnceCircuitBreakerTrips() {
-        when(stringRedisTemplate.delete(anyCollection()))
+        when(stringRedisTemplate.execute(any(RedisScript.class), anyList(), anyString(), anyString()))
                 .thenThrow(new RedisConnectionFailureException("Simulated Redis outage on batch 1"));
 
         RedisCircuitBreaker breaker = new RedisCircuitBreaker(
@@ -502,11 +535,173 @@ class RedisRouteCacheTest {
 
         assertThatCode(() -> cache.evictAll(shortCodes)).doesNotThrowAnyException();
 
-        verify(stringRedisTemplate, times(1)).delete(anyCollection());
+        verify(stringRedisTemplate, times(1)).execute(any(RedisScript.class), anyList(), anyString(), anyString());
         assertThat(breaker.isOpen()).isTrue();
         assertThat(evictRequestCount("error")).isEqualTo(1.0);
         assertThat(evictRequestCount("circuit_open")).isEqualTo(1.0);
         assertThat(evictFailedCount()).isEqualTo(1.0);
+    }
+
+    @Test
+    void readsCurrentInvalidationVersionAcrossAbsentPresentCorruptAndErrorCases() {
+        when(stringRedisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.get("cl:route:inv:Abs00001")).thenReturn(null);
+        when(valueOperations.get("cl:route:inv:Ver00001")).thenReturn("1735648893123");
+        when(valueOperations.get("cl:route:inv:Bad00001")).thenReturn("not-a-number");
+        when(valueOperations.get("cl:route:inv:Neg00001")).thenReturn("-5");
+        when(valueOperations.get("cl:route:inv:Err00001"))
+                .thenThrow(new RedisConnectionFailureException("Simulated Redis read timeout"));
+
+        RedisCircuitBreaker strictBreaker = new RedisCircuitBreaker(
+                new RedisCircuitBreakerProperties(true, 2, Duration.ofSeconds(10), 1),
+                meterRegistry
+        );
+        L2RouteCacheProperties props = new L2RouteCacheProperties(true, "cl:route:", 300, 60);
+        RedisRouteCache cache = new RedisRouteCache(stringRedisTemplate, objectMapper, props, strictBreaker, meterRegistry);
+
+        assertThat(cache.currentInvalidationVersion(null)).isEmpty();
+        assertThat(cache.currentInvalidationVersion("   ")).isEmpty();
+        assertThat(cache.currentInvalidationVersion("Abs00001")).isEqualTo(OptionalLong.of(0L));
+        assertThat(cache.currentInvalidationVersion("Ver00001")).isEqualTo(OptionalLong.of(1735648893123L));
+        // Corrupt or negative values return empty without tripping circuit breaker
+        assertThat(cache.currentInvalidationVersion("Bad00001")).isEmpty();
+        assertThat(cache.currentInvalidationVersion("Neg00001")).isEmpty();
+        assertThat(strictBreaker.isOpen()).isFalse();
+
+        // Redis failure degrades to empty and records circuit-breaker failure
+        assertThat(cache.currentInvalidationVersion("Err00001")).isEmpty();
+        assertThat(strictBreaker.isOpen()).isFalse();
+        assertThat(cache.currentInvalidationVersion("Err00001")).isEmpty();
+        assertThat(strictBreaker.isOpen()).isTrue();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void putIfUnchangedWritesWhenVersionMatchesAndSkipsStaleWhenVersionChanged() {
+        L2RouteCacheProperties props = new L2RouteCacheProperties(true, "cl:route:", 300, 60);
+        RedisRouteCache cache = new RedisRouteCache(stringRedisTemplate, objectMapper, props, circuitBreaker, meterRegistry);
+        RouteSnapshot snapshot = sampleSnapshot("Cas00001", null, null);
+
+        when(stringRedisTemplate.execute(
+                any(RedisScript.class),
+                eq(List.of("cl:route:Cas00001", "cl:route:inv:Cas00001")),
+                anyString(),
+                anyString(),
+                eq("0")
+        )).thenReturn(1L).thenReturn(0L);
+
+        assertThat(cache.putIfUnchanged(snapshot, 0L)).isEqualTo(RedisRouteCache.PutResult.WRITTEN);
+        assertThat(backfillSkippedCount()).isZero();
+        assertThat(writeFailedCount()).isZero();
+
+        assertThat(cache.putIfUnchanged(snapshot, 0L)).isEqualTo(RedisRouteCache.PutResult.SKIPPED_STALE);
+        assertThat(backfillSkippedCount()).isEqualTo(1.0);
+        assertThat(writeFailedCount()).isZero();
+        assertThat(circuitBreaker.isOpen()).isFalse();
+
+        assertThat(cache.putIfUnchanged(null, 0L)).isEqualTo(RedisRouteCache.PutResult.SKIPPED_DISABLED);
+        assertThat(cache.putIfUnchanged(sampleSnapshot("   ", null, null), 0L))
+                .isEqualTo(RedisRouteCache.PutResult.SKIPPED_DISABLED);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void putIfUnchangedDegradesGracefullyOnSerializationFailureNullResultAndRedisError() {
+        ObjectMapper failingMapper = org.mockito.Mockito.mock(ObjectMapper.class);
+        when(failingMapper.writeValueAsString(any()))
+                .thenThrow(new RuntimeException("Simulated Jackson error"));
+
+        RedisCircuitBreaker strictBreaker = new RedisCircuitBreaker(
+                new RedisCircuitBreakerProperties(true, 1, Duration.ofSeconds(10), 1),
+                meterRegistry
+        );
+        L2RouteCacheProperties props = new L2RouteCacheProperties(true, "cl:route:", 300, 60);
+        RedisRouteCache serFailCache = new RedisRouteCache(stringRedisTemplate, failingMapper, props, strictBreaker, meterRegistry);
+
+        assertThat(serFailCache.putIfUnchanged(sampleSnapshot("CasSer01", null, null), 0L))
+                .isEqualTo(RedisRouteCache.PutResult.FAILED);
+        verifyNoInteractions(stringRedisTemplate);
+        assertThat(strictBreaker.isOpen()).isFalse();
+        assertThat(writeFailedCount()).isEqualTo(1.0);
+
+        RedisRouteCache redisErrCache = new RedisRouteCache(stringRedisTemplate, objectMapper, props, strictBreaker, meterRegistry);
+        when(stringRedisTemplate.execute(any(RedisScript.class), anyList(), anyString(), anyString(), anyString()))
+                .thenReturn(null)
+                .thenThrow(new RedisConnectionFailureException("Simulated Redis Lua error"));
+
+        assertThat(redisErrCache.putIfUnchanged(sampleSnapshot("CasErr01", null, null), 0L))
+                .isEqualTo(RedisRouteCache.PutResult.FAILED);
+        assertThat(strictBreaker.isOpen()).isFalse();
+        assertThat(writeFailedCount()).isEqualTo(2.0);
+
+        assertThat(redisErrCache.putIfUnchanged(sampleSnapshot("CasErr01", null, null), 0L))
+                .isEqualTo(RedisRouteCache.PutResult.FAILED);
+        assertThat(strictBreaker.isOpen()).isTrue();
+        assertThat(writeFailedCount()).isEqualTo(3.0);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void statefulLuaSemanticsRejectStaleBackfillAfterEvictAndAcceptFreshBackfill() {
+        Map<String, String> store = new HashMap<>();
+        when(stringRedisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.get(anyString())).thenAnswer(invocation -> store.get(invocation.getArgument(0)));
+        when(stringRedisTemplate.execute(any(RedisScript.class), anyList(), anyString(), anyString()))
+                .thenAnswer(invocation -> {
+                    List<String> keys = invocation.getArgument(1);
+                    long minVersion = Long.parseLong(invocation.getArgument(3));
+                    long evicted = 0L;
+                    for (int i = 0; i < keys.size(); i += 2) {
+                        store.remove(keys.get(i));
+                        String raw = store.get(keys.get(i + 1));
+                        long current = raw == null ? 0L : Long.parseLong(raw);
+                        long nextVersion = Math.max(current + 1L, minVersion);
+                        store.put(keys.get(i + 1), String.valueOf(nextVersion));
+                        evicted++;
+                    }
+                    return evicted;
+                });
+        when(stringRedisTemplate.execute(any(RedisScript.class), anyList(), anyString(), anyString(), anyString()))
+                .thenAnswer(invocation -> {
+                    List<String> keys = invocation.getArgument(1);
+                    String raw = store.get(keys.get(1));
+                    long current = raw == null ? 0L : Long.parseLong(raw);
+                    long expected = Long.parseLong(invocation.getArgument(4));
+                    if (current != expected) {
+                        return 0L;
+                    }
+                    store.put(keys.get(0), invocation.getArgument(2));
+                    return 1L;
+                });
+
+        L2RouteCacheProperties props = new L2RouteCacheProperties(true, "cl:route:", 300, 60);
+        RedisRouteCache cache = new RedisRouteCache(stringRedisTemplate, objectMapper, props, circuitBreaker, meterRegistry);
+
+        RouteSnapshot staleActive = sampleSnapshot("RaceL201", null, null);
+        RouteSnapshot freshDisabled = new RouteSnapshot(
+                10L, 20L, "RaceL201", "wechat", "https://example.com/landing?utm_source=wechat",
+                "DISABLED", "ACTIVE", null, null
+        );
+
+        // 1. Sample before DB load -> absent (0)
+        long beforeEvictVersion = cache.currentInvalidationVersion("RaceL201").orElseThrow();
+        assertThat(beforeEvictVersion).isZero();
+
+        // 2. Concurrent write commits and evicts L2 -> bumps inv version monotonically
+        cache.evict("RaceL201");
+        long afterEvictVersion = cache.currentInvalidationVersion("RaceL201").orElseThrow();
+        assertThat(afterEvictVersion).isGreaterThan(beforeEvictVersion);
+
+        // 3. Resumed stale loader attempts conditional backfill with old version -> MUST be rejected
+        assertThat(cache.putIfUnchanged(staleActive, beforeEvictVersion))
+                .isEqualTo(RedisRouteCache.PutResult.SKIPPED_STALE);
+        assertThat(cache.get("RaceL201")).isEmpty();
+        assertThat(backfillSkippedCount()).isEqualTo(1.0);
+
+        // 4. Subsequent fresh loader samples new version -> conditional backfill succeeds
+        assertThat(cache.putIfUnchanged(freshDisabled, afterEvictVersion))
+                .isEqualTo(RedisRouteCache.PutResult.WRITTEN);
+        assertThat(cache.get("RaceL201")).contains(freshDisabled);
     }
 
     private double requestCount(String result) {
@@ -518,6 +713,12 @@ class RedisRouteCacheTest {
 
     private double writeFailedCount() {
         return meterRegistry.get(RedisRouteCache.WRITE_FAILED_METRIC)
+                .counter()
+                .count();
+    }
+
+    private double backfillSkippedCount() {
+        return meterRegistry.get(RedisRouteCache.BACKFILL_SKIPPED_METRIC)
                 .counter()
                 .count();
     }

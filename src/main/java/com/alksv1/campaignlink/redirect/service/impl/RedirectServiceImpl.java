@@ -34,6 +34,7 @@ import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
@@ -496,7 +497,7 @@ public class RedirectServiceImpl implements RedirectService {
         // L2 Redis 缓存已关闭时跳过跨实例分布式锁：持锁回源不会回填共享 L2，
         // 竞争实例退避后 Double-Check L2 也必然继续旁路为空，直接回源可避免白白浪费退避延迟。
         if (!redisRouteCache.isEnabled()) {
-            return loadFromDatabaseAndPopulateCaches(shortCode, generation);
+            return loadFromDatabaseAndPopulateCaches(shortCode, generation, false);
         }
 
         // L2 MISS：尝试获取跨实例原生 Redis 分布式锁，防止多实例并发回源击穿 MySQL
@@ -504,7 +505,7 @@ public class RedirectServiceImpl implements RedirectService {
         return switch (initialAttempt.status()) {
             case ACQUIRED -> loadUnderDistributedLock(shortCode, initialAttempt.token(), fixedGeneration);
             // 开关旁路、熔断打开或 Redis 故障时直接回源：Redis 已异常或熔断时继续退避空等只会白白拉高延迟，无法指望其他节点回填 L2
-            case BYPASSED, CIRCUIT_OPEN, ERROR -> loadFromDatabaseAndPopulateCaches(shortCode, generation);
+            case BYPASSED, CIRCUIT_OPEN, ERROR -> loadFromDatabaseAndPopulateCaches(shortCode, generation, true);
             case CONTENDED -> waitAndRetryUnderContention(shortCode, fixedGeneration);
         };
     }
@@ -523,7 +524,7 @@ public class RedirectServiceImpl implements RedirectService {
                     return l2Result;
                 }
             }
-            return loadFromDatabaseAndPopulateCaches(shortCode, lockedGeneration);
+            return loadFromDatabaseAndPopulateCaches(shortCode, lockedGeneration, true);
         } finally {
             routeDistributedLock.release(shortCode, token);
         }
@@ -545,7 +546,7 @@ public class RedirectServiceImpl implements RedirectService {
                 // 恢复中断标记并立刻退出退避直接回源，避免吞掉中断信号
                 Thread.currentThread().interrupt();
                 long interruptedGeneration = resolveGeneration(fixedGeneration);
-                return loadFromDatabaseAndPopulateCaches(shortCode, interruptedGeneration);
+                return loadFromDatabaseAndPopulateCaches(shortCode, interruptedGeneration, true);
             }
 
             long retryGeneration = resolveGeneration(fixedGeneration);
@@ -564,7 +565,7 @@ public class RedirectServiceImpl implements RedirectService {
                 }
                 case BYPASSED, CIRCUIT_OPEN, ERROR -> {
                     // Redis 在退避期间故障、熔断打开或锁已关闭，立即降级回源而非继续空等剩余重试次数
-                    return loadFromDatabaseAndPopulateCaches(shortCode, retryGeneration);
+                    return loadFromDatabaseAndPopulateCaches(shortCode, retryGeneration, true);
                 }
                 case CONTENDED -> {
                     // 仍由其他实例持锁，继续下一轮有界退避
@@ -575,7 +576,7 @@ public class RedirectServiceImpl implements RedirectService {
         // 所有重试耗尽仍未命中 L2 也未抢到锁，记录 fallback 指标并兜底查库，保障 302 可用性
         routeDistributedLock.recordFallback();
         long fallbackGeneration = resolveGeneration(fixedGeneration);
-        return loadFromDatabaseAndPopulateCaches(shortCode, fallbackGeneration);
+        return loadFromDatabaseAndPopulateCaches(shortCode, fallbackGeneration, true);
     }
 
     private RouteLoadResult handleL2CacheHit(RouteSnapshot snapshot, long generation) {
@@ -602,7 +603,13 @@ public class RedirectServiceImpl implements RedirectService {
         return new RouteLoadResult(snapshot, l1Written);
     }
 
-    private RouteLoadResult loadFromDatabaseAndPopulateCaches(String shortCode, long generation) {
+    private RouteLoadResult loadFromDatabaseAndPopulateCaches(String shortCode, long generation, boolean l2Enabled) {
+        // 在真正访问 MySQL 前采样共享 L2 失效版本号（仅在 L2 开启的回源路径执行，L1/L2 命中热路径零额外 Redis RTT），
+        // 供后续 Lua 条件回填检测回源期间是否发生本机或跨实例写失效（evict / evictAll）。
+        OptionalLong expectedL2Version = l2Enabled
+                ? redisRouteCache.currentInvalidationVersion(shortCode)
+                : OptionalLong.empty();
+
         // 仅对真正的 MySQL 路由查询施加并发限流，查询返回后立即在 finally 释放许可，
         // 避免后续回填 L2 Redis 或释放分布式锁的网络延迟长期占住数据库回源名额。
         RouteSnapshot snapshot = routeDbBacksourceLimiter.execute(
@@ -632,8 +639,35 @@ public class RedirectServiceImpl implements RedirectService {
             return new RouteLoadResult(snapshot, false);
         }
 
-        // 先回填共享 L2 Redis，再按失效代次条件回填本机 L1 Caffeine，与写失效“先删 L2 再删 L1”的层级顺序保持一致
-        redisRouteCache.put(snapshot);
+        // L2 已关闭时直接跳过 L2 条件回填守卫，交由 L1 代次校验保护本机缓存
+        if (!l2Enabled) {
+            redisRouteCache.put(snapshot);
+            boolean l1Written = writeToLocalRouteCache(snapshot, generation);
+            return new RouteLoadResult(snapshot, l1Written);
+        }
+
+        // 单机快速守卫：在写入共享 L2 Redis 之前先校验本机失效代次；
+        // 若在回源或后台异步刷新期间本机已观察到写失效（evict / evictAll），立刻跳过 L2 回填，
+        // 再交由 writeToLocalRouteCache 经 L1 代次校验记录跳过指标并拒绝写入本机缓存。
+        if (localRouteCache.currentInvalidationGeneration() != generation) {
+            redisRouteCache.recordBackfillSkipped();
+            boolean l1Written = writeToLocalRouteCache(snapshot, generation);
+            return new RouteLoadResult(snapshot, l1Written);
+        }
+
+        // 先按失效版本号条件回填共享 L2 Redis，再按失效代次条件回填本机 L1 Caffeine，与写失效“先删 L2 再删 L1”的层级顺序保持一致
+        if (expectedL2Version.isPresent()) {
+            RedisRouteCache.PutResult l2PutResult = redisRouteCache.putIfUnchanged(
+                    snapshot,
+                    expectedL2Version.getAsLong()
+            );
+            if (l2PutResult == RedisRouteCache.PutResult.SKIPPED_STALE) {
+                // 跨实例或并发写失效已推进 Redis 失效版本号，说明当前 DB 快照已被后续提交覆盖，
+                // 同步放弃回填本机 L1，杜绝本节点继续缓存过期 ACTIVE 快照。
+                return new RouteLoadResult(snapshot, false);
+            }
+        }
+
         boolean l1Written = writeToLocalRouteCache(snapshot, generation);
         return new RouteLoadResult(snapshot, l1Written);
     }
