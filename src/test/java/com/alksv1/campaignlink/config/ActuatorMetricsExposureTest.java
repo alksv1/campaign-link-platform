@@ -8,6 +8,7 @@ import com.alksv1.campaignlink.redirect.cache.RouteDbBacksourceLimiter;
 import com.alksv1.campaignlink.redirect.service.impl.RedirectServiceImpl;
 import com.alksv1.campaignlink.stats.service.impl.AsyncAggregatingClickEventRecorder;
 import com.alksv1.campaignlink.stats.service.impl.ClickStatsBatchServiceImpl;
+import com.alksv1.campaignlink.stats.support.StatsDegradationController;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -92,6 +93,9 @@ class ActuatorMetricsExposureTest {
                             AsyncAggregatingClickEventRecorder.EVENTS_METRIC,
                             AsyncAggregatingClickEventRecorder.FLUSHES_METRIC,
                             AsyncAggregatingClickEventRecorder.QUEUE_SIZE_METRIC,
+                            StatsDegradationController.LEVEL_METRIC,
+                            StatsDegradationController.TRANSITIONS_METRIC,
+                            StatsDegradationController.LEVEL1_EVENTS_METRIC,
                             ClickStatsBatchServiceImpl.BATCH_PERSIST_METRIC,
                             ClickStatsBatchServiceImpl.BATCH_CLICKS_PERSISTED_METRIC
                     )));
@@ -128,7 +132,7 @@ class ActuatorMetricsExposureTest {
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$.name").value(AsyncAggregatingClickEventRecorder.EVENTS_METRIC))
                     .andExpect(jsonPath("$.availableTags[?(@.tag=='result')].values[*]",
-                            hasItems("enqueued", "dropped_queue_full", "dropped_shutdown")));
+                            hasItems("enqueued", "dropped_queue_full", "dropped_shutdown", "dropped_degraded")));
 
             mvc.perform(get("/actuator/metrics/{metric}", AsyncAggregatingClickEventRecorder.FLUSHES_METRIC))
                     .andExpect(status().isOk())
@@ -139,6 +143,30 @@ class ActuatorMetricsExposureTest {
             mvc.perform(get("/actuator/metrics/{metric}", AsyncAggregatingClickEventRecorder.QUEUE_SIZE_METRIC))
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$.name").value(AsyncAggregatingClickEventRecorder.QUEUE_SIZE_METRIC));
+
+            mvc.perform(get("/actuator/metrics/{metric}", StatsDegradationController.LEVEL_METRIC))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value(StatsDegradationController.LEVEL_METRIC));
+
+            mvc.perform(get("/actuator/metrics/{metric}", StatsDegradationController.TRANSITIONS_METRIC))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value(StatsDegradationController.TRANSITIONS_METRIC))
+                    .andExpect(jsonPath("$.availableTags[?(@.tag=='reason')].values[*]",
+                            hasItems(
+                                    StatsDegradationController.REASON_QUEUE_HIGH_WATERMARK,
+                                    StatsDegradationController.REASON_QUEUE_RECOVERED,
+                                    StatsDegradationController.REASON_DISPATCH_FAILURE,
+                                    StatsDegradationController.REASON_FAILURE_COOLDOWN
+                            )));
+
+            mvc.perform(get("/actuator/metrics/{metric}", StatsDegradationController.LEVEL1_EVENTS_METRIC))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value(StatsDegradationController.LEVEL1_EVENTS_METRIC))
+                    .andExpect(jsonPath("$.availableTags[?(@.tag=='channel_mode')].values[*]",
+                            hasItems(
+                                    StatsDegradationController.CHANNEL_MODE_SAMPLED,
+                                    StatsDegradationController.CHANNEL_MODE_UNSAMPLED
+                            )));
 
             mvc.perform(get("/actuator/metrics/{metric}", ClickStatsBatchServiceImpl.BATCH_PERSIST_METRIC))
                     .andExpect(status().isOk())

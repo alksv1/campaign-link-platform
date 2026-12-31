@@ -81,6 +81,8 @@ class AsyncStatsConfigTest {
                     .tag(AsyncAggregatingClickEventRecorder.RESULT_TAG, "dropped_queue_full").counter()).isNotNull();
             assertThat(meterRegistry.find(AsyncAggregatingClickEventRecorder.EVENTS_METRIC)
                     .tag(AsyncAggregatingClickEventRecorder.RESULT_TAG, "dropped_shutdown").counter()).isNotNull();
+            assertThat(meterRegistry.find(AsyncAggregatingClickEventRecorder.EVENTS_METRIC)
+                    .tag(AsyncAggregatingClickEventRecorder.RESULT_TAG, "dropped_degraded").counter()).isNotNull();
             assertThat(meterRegistry.find(AsyncAggregatingClickEventRecorder.FLUSHES_METRIC)
                     .tag(AsyncAggregatingClickEventRecorder.RESULT_TAG, "success").counter()).isNotNull();
             assertThat(meterRegistry.find(AsyncAggregatingClickEventRecorder.FLUSHES_METRIC)

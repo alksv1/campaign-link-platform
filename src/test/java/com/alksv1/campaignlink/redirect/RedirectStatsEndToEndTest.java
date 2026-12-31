@@ -5,8 +5,11 @@ import com.alksv1.campaignlink.stats.entity.ClickEvent;
 import com.alksv1.campaignlink.stats.mapper.ClickEventMapper;
 import com.alksv1.campaignlink.stats.model.ClickStatsBatch;
 import com.alksv1.campaignlink.stats.model.ClickStatsBucket;
+import com.alksv1.campaignlink.stats.model.StatsDegradationLevel;
 import com.alksv1.campaignlink.stats.service.ClickStatsBatchService;
 import com.alksv1.campaignlink.stats.service.impl.AsyncAggregatingClickEventRecorder;
+import com.alksv1.campaignlink.stats.support.StatsDegradationController;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -78,10 +81,17 @@ class RedirectStatsEndToEndTest {
     private AsyncAggregatingClickEventRecorder asyncClickEventRecorder;
 
     @Autowired
+    private StatsDegradationController statsDegradationController;
+
+    @Autowired
+    private MeterRegistry meterRegistry;
+
+    @Autowired
     private ClickEventMapper clickEventMapper;
 
     @AfterEach
     void tearDown() {
+        statsDegradationController.clearManualOverride();
         asyncClickEventRecorder.flushNow();
         List<String> shortCodes = jdbcTemplate.queryForList("SELECT short_code FROM tracking_link", String.class);
         localRouteCache.evictAll(shortCodes);
@@ -476,6 +486,133 @@ class RedirectStatsEndToEndTest {
                 .andExpect(jsonPath("$.channelStats[0].clicks").value(5))
                 .andExpect(jsonPath("$.channelStats[1].channel").value("wechat"))
                 .andExpect(jsonPath("$.channelStats[1].clicks").value(5));
+    }
+
+    @Test
+    void returns302WithoutErrorsAndShedsStatsWhenDegradationIsForcedToLevel2() throws Exception {
+        MvcResult campaignResult = mvc.perform(post("/api/campaigns")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "name": "Level 2 熔断保护端到端活动",
+                                  "status": "ACTIVE",
+                                  "startAt": "2026-06-14T00:00:00",
+                                  "endAt": "2026-06-20T23:59:59"
+                                }
+                                """))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long campaignId = extractLongField(campaignResult.getResponse().getContentAsString(), "id");
+
+        MvcResult linkResult = mvc.perform(post("/api/campaigns/{campaignId}/tracking-links", campaignId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "channel": "douyin",
+                                  "targetUrl": "https://example.com/degraded-level2",
+                                  "status": "ACTIVE"
+                                }
+                                """))
+                .andExpect(status().isCreated())
+                .andReturn();
+        String shortCode = extractStringField(linkResult.getResponse().getContentAsString(), "shortCode");
+
+        double beforeDropped = meterRegistry.get(AsyncAggregatingClickEventRecorder.EVENTS_METRIC)
+                .tag(AsyncAggregatingClickEventRecorder.RESULT_TAG, "dropped_degraded")
+                .counter()
+                .count();
+
+        statsDegradationController.setManualOverride(StatsDegradationLevel.LEVEL_2);
+
+        for (int i = 0; i < 3; i++) {
+            mvc.perform(get("/r/{shortCode}", shortCode)
+                            .header(HttpHeaders.USER_AGENT, "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) Mobile/15E148 Safari/604.1"))
+                    .andExpect(status().isFound())
+                    .andExpect(header().string(HttpHeaders.LOCATION, "https://example.com/degraded-level2"))
+                    .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"));
+        }
+
+        asyncClickEventRecorder.flushNow();
+
+        double afterDropped = meterRegistry.get(AsyncAggregatingClickEventRecorder.EVENTS_METRIC)
+                .tag(AsyncAggregatingClickEventRecorder.RESULT_TAG, "dropped_degraded")
+                .counter()
+                .count();
+        assertThat(afterDropped - beforeDropped).isEqualTo(3.0);
+
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM click_stats_minute WHERE campaign_id = ?",
+                Integer.class,
+                campaignId
+        )).isZero();
+
+        mvc.perform(get("/api/campaigns/{campaignId}/stats", campaignId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalClicks").value(0))
+                .andExpect(jsonPath("$.channelStats").isEmpty());
+    }
+
+    @Test
+    void preservesExactPvWithUnknownUaDimensionsWhenDegradationIsForcedToLevel1() throws Exception {
+        MvcResult campaignResult = mvc.perform(post("/api/campaigns")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "name": "Level 1 轻量化降级端到端活动",
+                                  "status": "ACTIVE",
+                                  "startAt": "2026-06-14T00:00:00",
+                                  "endAt": "2026-06-20T23:59:59"
+                                }
+                                """))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long campaignId = extractLongField(campaignResult.getResponse().getContentAsString(), "id");
+
+        MvcResult linkResult = mvc.perform(post("/api/campaigns/{campaignId}/tracking-links", campaignId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "channel": "wechat",
+                                  "targetUrl": "https://example.com/degraded-level1",
+                                  "status": "ACTIVE"
+                                }
+                                """))
+                .andExpect(status().isCreated())
+                .andReturn();
+        String shortCode = extractStringField(linkResult.getResponse().getContentAsString(), "shortCode");
+
+        statsDegradationController.setManualOverride(StatsDegradationLevel.LEVEL_1);
+
+        for (int i = 0; i < 10; i++) {
+            mvc.perform(get("/r/{shortCode}", shortCode)
+                            .header(HttpHeaders.USER_AGENT, "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) Mobile/15E148 MicroMessenger/8.0"))
+                    .andExpect(status().isFound())
+                    .andExpect(header().string(HttpHeaders.LOCATION, "https://example.com/degraded-level1"))
+                    .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"));
+        }
+
+        asyncClickEventRecorder.flushNow();
+
+        mvc.perform(get("/api/campaigns/{campaignId}/stats", campaignId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.campaignId").value(campaignId))
+                .andExpect(jsonPath("$.totalClicks").value(10));
+
+        List<Map<String, Object>> buckets = jdbcTemplate.queryForList(
+                "SELECT channel, device_type, browser_type, click_count FROM click_stats_minute WHERE campaign_id = ? ORDER BY channel ASC",
+                campaignId
+        );
+        assertThat(buckets).hasSize(2);
+        assertThat(buckets).allSatisfy(row -> {
+            assertThat(row).containsEntry("DEVICE_TYPE", "UNKNOWN");
+            assertThat(row).containsEntry("BROWSER_TYPE", "UNKNOWN");
+        });
+        assertThat(buckets.get(0))
+                .containsEntry("CHANNEL", StatsDegradationLevel.LEVEL_1_UNSAMPLED_CHANNEL)
+                .containsEntry("CLICK_COUNT", 9L);
+        assertThat(buckets.get(1))
+                .containsEntry("CHANNEL", "wechat")
+                .containsEntry("CLICK_COUNT", 1L);
     }
 
     private static long extractLongField(String json, String fieldName) {
