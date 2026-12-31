@@ -38,6 +38,9 @@ public class RedirectUnavailableException extends RuntimeException {
         if ("ENDED".equals(status)) {
             return new RedirectUnavailableException("CAMPAIGN_ENDED", "活动已结束，当前状态为 ENDED");
         }
+        if ("BLOCKED".equals(status)) {
+            return new RedirectUnavailableException("CAMPAIGN_BLOCKED", "活动已被风控紧急封禁，当前状态为 BLOCKED");
+        }
         if ("BANNED".equals(status)) {
             return new RedirectUnavailableException("CAMPAIGN_BANNED", "活动已被封禁，当前状态为 BANNED");
         }

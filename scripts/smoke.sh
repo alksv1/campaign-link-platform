@@ -195,6 +195,46 @@ printf '%s' "${SECOND_CACHE_CONTROL_HEADER}" | grep -iq "no-store"
 wait_for_campaign_stats "${CREATED_ID}" 2 "douyin"
 wait_for_hotkey_sample "${SHORT_CODE}" 1
 
+# Verify risk-control emergency block -> immediate 410 Gone (CAMPAIGN_BLOCKED) -> unblock -> 302 Found restored
+BLOCK_CAMPAIGN_BODY=$(curl_with_timeout -fsS -X POST "${BASE_URL}/api/campaigns/${CREATED_ID}/block" \
+  -H "Content-Type: application/json" \
+  -d '{"reason":"smoke-risk-drill"}')
+echo "POST /api/campaigns/${CREATED_ID}/block response: ${BLOCK_CAMPAIGN_BODY}"
+printf '%s' "${BLOCK_CAMPAIGN_BODY}" | jq -e --argjson id "${CREATED_ID}" \
+  '.id == $id and .status == "BLOCKED" and .banVersion == 1 and .blockReason == "smoke-risk-drill" and .blockedAt != null' > /dev/null
+
+BLOCKED_REDIRECT_RESPONSE=$(curl_with_timeout -sS -i "${BASE_URL}/r/${SHORT_CODE}" | tr -d '\r')
+echo "GET /r/${SHORT_CODE} after campaign BLOCKED:"
+printf '%s\n' "${BLOCKED_REDIRECT_RESPONSE}"
+BLOCKED_STATUS_LINE=$(printf '%s\n' "${BLOCKED_REDIRECT_RESPONSE}" | head -n 1)
+printf '%s' "${BLOCKED_STATUS_LINE}" | grep -Eq '^HTTP/[0-9.]+ 410([[:space:]]|$)'
+BLOCKED_LOCATION_HEADER=$(printf '%s\n' "${BLOCKED_REDIRECT_RESPONSE}" | awk 'tolower($0) ~ /^location:/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')
+BLOCKED_CACHE_CONTROL_HEADER=$(printf '%s\n' "${BLOCKED_REDIRECT_RESPONSE}" | awk 'tolower($0) ~ /^cache-control:/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')
+test -z "${BLOCKED_LOCATION_HEADER}"
+printf '%s' "${BLOCKED_CACHE_CONTROL_HEADER}" | grep -iq "no-store"
+BLOCKED_BODY=$(printf '%s\n' "${BLOCKED_REDIRECT_RESPONSE}" | awk 'found {print} /^$/ {found=1}')
+printf '%s' "${BLOCKED_BODY}" | jq -e '.code == "CAMPAIGN_BLOCKED"' > /dev/null
+
+UNBLOCK_CAMPAIGN_BODY=$(curl_with_timeout -fsS -X POST "${BASE_URL}/api/campaigns/${CREATED_ID}/unblock" \
+  -H "Content-Type: application/json" \
+  -d '{"targetStatus":"ACTIVE"}')
+echo "POST /api/campaigns/${CREATED_ID}/unblock response: ${UNBLOCK_CAMPAIGN_BODY}"
+printf '%s' "${UNBLOCK_CAMPAIGN_BODY}" | jq -e --argjson id "${CREATED_ID}" \
+  '.id == $id and .status == "ACTIVE" and .banVersion == 2 and .blockReason == null and .blockedAt == null' > /dev/null
+
+UNBLOCKED_REDIRECT_RESPONSE=$(curl_with_timeout -sS -i \
+  -H "Referer: https://smoke.example.com/feed-unblocked" \
+  -H "User-Agent: CI-Smoke-Test/1.0" \
+  "${BASE_URL}/r/${SHORT_CODE}" | tr -d '\r')
+echo "GET /r/${SHORT_CODE} after campaign unblocked:"
+printf '%s\n' "${UNBLOCKED_REDIRECT_RESPONSE}"
+UNBLOCKED_STATUS_LINE=$(printf '%s\n' "${UNBLOCKED_REDIRECT_RESPONSE}" | head -n 1)
+printf '%s' "${UNBLOCKED_STATUS_LINE}" | grep -Eq '^HTTP/[0-9.]+ 302([[:space:]]|$)'
+UNBLOCKED_LOCATION_HEADER=$(printf '%s\n' "${UNBLOCKED_REDIRECT_RESPONSE}" | awk 'tolower($0) ~ /^location:/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')
+UNBLOCKED_CACHE_CONTROL_HEADER=$(printf '%s\n' "${UNBLOCKED_REDIRECT_RESPONSE}" | awk 'tolower($0) ~ /^cache-control:/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')
+test "${UNBLOCKED_LOCATION_HEADER}" = "${TARGET_URL}"
+printf '%s' "${UNBLOCKED_CACHE_CONTROL_HEADER}" | grep -iq "no-store"
+
 # Verify L2 Redis cache invalidation after tracking link status write commit
 DISABLE_LINK_BODY=$(curl_with_timeout -fsS -X PATCH "${BASE_URL}/api/tracking-links/${LINK_ID}/status" \
   -H "Content-Type: application/json" \
@@ -264,7 +304,7 @@ test -z "${MISSING_LOCATION_HEADER}"
 MISSING_BODY=$(printf '%s\n' "${MISSING_REDIRECT_RESPONSE}" | awk 'found {print} /^$/ {found=1}')
 printf '%s' "${MISSING_BODY}" | jq -e '.code == "TRACKING_LINK_NOT_FOUND"' > /dev/null
 
-wait_for_campaign_stats "${CREATED_ID}" 3 "douyin"
+wait_for_campaign_stats "${CREATED_ID}" 4 "douyin"
 
 if [ "${STATS_ROCKETMQ_ENABLED:-false}" = "true" ]; then
   PRODUCE_OK_BODY=$(curl_with_timeout -fsS "${BASE_URL}/actuator/metrics/campaignlink.stats.mq.produce?tag=result:success")
@@ -288,8 +328,9 @@ if [ "${STATS_ROCKETMQ_ENABLED:-false}" = "true" ]; then
 fi
 
 grep -q "启动预热 Redis 布隆过滤器完成" "${APP_LOG}"
+grep -q "启动同步风控封禁态完成" "${APP_LOG}"
 
-if grep -E "WARN.*LocalRouteCache|ERROR.*LocalRouteCache|WARN.*RedisRouteCache|ERROR.*RedisRouteCache|WARN.*RouteCacheInvalidationListener|ERROR.*RouteCacheInvalidationListener|WARN.*RouteDistributedLock|ERROR.*RouteDistributedLock|WARN.*RouteBloomFilter|ERROR.*RouteBloomFilter|WARN.*RedisCircuitBreaker|ERROR.*RedisCircuitBreaker|WARN.*RouteDbBacksourceLimiter|ERROR.*RouteDbBacksourceLimiter|WARN.*RedirectServiceImpl|ERROR.*RedirectServiceImpl|WARN.*AsyncAggregatingClickEventRecorder|ERROR.*AsyncAggregatingClickEventRecorder|WARN.*StatsDegradationController|ERROR.*StatsDegradationController|WARN.*RocketMqClickBatchDispatcher|ERROR.*RocketMqClickBatchDispatcher|WARN.*ClickStatsRocketMqConsumer|ERROR.*ClickStatsRocketMqConsumer|WARN.*HeavyKeeperHotkeyDetector|ERROR.*HeavyKeeperHotkeyDetector|WARN.*DefaultHotkeyPromotionManager|ERROR.*DefaultHotkeyPromotionManager|L2 Redis 路由缓存|L1 本地路由缓存|L1 路由缓存后台异步刷新|路由分布式锁|布隆过滤器失败|布隆过滤器中断|布隆过滤器返回异常|校验 Redis 布隆过滤器连通性失败|Redis 熔断器|MySQL 路由回源|路由回源限流|异步点击聚合队列已满|异步点击聚合批次落库失败|异步点击聚合器关闭等待超时|统计链路自动降级|统计链路处于 Level 2|序列化点击统计批次失败|发送点击统计批次到 RocketMQ|RocketMQ 发送点击统计批次返回非 SEND_OK|忽略无法反序列化的点击统计 RocketMQ 毒丸消息|消费点击统计批次落库失败|热点采样队列已满|热点探测器关闭等待超时" "${APP_LOG}"; then
+if grep -E "WARN.*LocalRouteCache|ERROR.*LocalRouteCache|WARN.*RedisRouteCache|ERROR.*RedisRouteCache|WARN.*RouteCacheInvalidationListener|ERROR.*RouteCacheInvalidationListener|WARN.*RouteDistributedLock|ERROR.*RouteDistributedLock|WARN.*RouteBloomFilter|ERROR.*RouteBloomFilter|WARN.*RedisCircuitBreaker|ERROR.*RedisCircuitBreaker|WARN.*RouteDbBacksourceLimiter|ERROR.*RouteDbBacksourceLimiter|WARN.*RedirectServiceImpl|ERROR.*RedirectServiceImpl|WARN.*AsyncAggregatingClickEventRecorder|ERROR.*AsyncAggregatingClickEventRecorder|WARN.*StatsDegradationController|ERROR.*StatsDegradationController|WARN.*RocketMqClickBatchDispatcher|ERROR.*RocketMqClickBatchDispatcher|WARN.*ClickStatsRocketMqConsumer|ERROR.*ClickStatsRocketMqConsumer|WARN.*HeavyKeeperHotkeyDetector|ERROR.*HeavyKeeperHotkeyDetector|WARN.*DefaultHotkeyPromotionManager|ERROR.*DefaultHotkeyPromotionManager|WARN.*CampaignBanRegistry|ERROR.*CampaignBanRegistry|WARN.*DefaultCampaignBanRegistry|ERROR.*DefaultCampaignBanRegistry|WARN.*CampaignBanSyncRunner|ERROR.*CampaignBanSyncRunner|L2 Redis 路由缓存|L1 本地路由缓存|L1 路由缓存后台异步刷新|路由分布式锁|布隆过滤器失败|布隆过滤器中断|布隆过滤器返回异常|校验 Redis 布隆过滤器连通性失败|Redis 熔断器|MySQL 路由回源|路由回源限流|异步点击聚合队列已满|异步点击聚合批次落库失败|异步点击聚合器关闭等待超时|统计链路自动降级|统计链路处于 Level 2|序列化点击统计批次失败|发送点击统计批次到 RocketMQ|RocketMQ 发送点击统计批次返回非 SEND_OK|忽略无法反序列化的点击统计 RocketMQ 毒丸消息|消费点击统计批次落库失败|热点采样队列已满|热点探测器关闭等待超时|启动同步风控封禁态失败|读取 Redis 风控封禁态失败|写入 Redis 风控封禁态失败" "${APP_LOG}"; then
   echo "Unexpected route cache, Bloom filter, distributed lock, Redis circuit breaker, DB backsource limiter, async click aggregator, RocketMQ, or hotkey detector warning/error found in application log!"
   exit 1
 fi

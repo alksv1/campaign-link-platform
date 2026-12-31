@@ -1,7 +1,9 @@
 package com.alksv1.campaignlink.campaign.service.impl;
 
+import com.alksv1.campaignlink.campaign.dto.CampaignBlockRequest;
 import com.alksv1.campaignlink.campaign.dto.CampaignCreateRequest;
 import com.alksv1.campaignlink.campaign.dto.CampaignResponse;
+import com.alksv1.campaignlink.campaign.dto.CampaignUnblockRequest;
 import com.alksv1.campaignlink.campaign.dto.CampaignUpdateRequest;
 import com.alksv1.campaignlink.campaign.entity.Campaign;
 import com.alksv1.campaignlink.campaign.event.CampaignUpdatedEvent;
@@ -9,23 +11,44 @@ import com.alksv1.campaignlink.campaign.exception.CampaignNotFoundException;
 import com.alksv1.campaignlink.campaign.mapper.CampaignMapper;
 import com.alksv1.campaignlink.campaign.service.CampaignService;
 import com.alksv1.campaignlink.common.dto.PageResponse;
+import com.alksv1.campaignlink.risk.event.CampaignRiskControlEvent;
+import com.alksv1.campaignlink.risk.exception.CampaignStateConflictException;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Clock;
+import java.time.LocalDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
+import java.util.Objects;
 
 @Service
 public class CampaignServiceImpl implements CampaignService {
 
     public static final int MAX_PAGE_SIZE = 100;
 
+    private static final String STATUS_BLOCKED = "BLOCKED";
+    private static final String STATUS_PAUSED = "PAUSED";
+
     private final CampaignMapper mapper;
     private final ApplicationEventPublisher eventPublisher;
+    private final Clock clock;
+
+    @Autowired
+    public CampaignServiceImpl(
+            CampaignMapper mapper,
+            ApplicationEventPublisher eventPublisher,
+            Clock clock
+    ) {
+        this.mapper = Objects.requireNonNull(mapper, "mapper must not be null");
+        this.eventPublisher = Objects.requireNonNull(eventPublisher, "eventPublisher must not be null");
+        this.clock = Objects.requireNonNull(clock, "clock must not be null");
+    }
 
     public CampaignServiceImpl(CampaignMapper mapper, ApplicationEventPublisher eventPublisher) {
-        this.mapper = mapper;
-        this.eventPublisher = eventPublisher;
+        this(mapper, eventPublisher, Clock.systemDefaultZone());
     }
 
     @Override
@@ -78,10 +101,63 @@ public class CampaignServiceImpl implements CampaignService {
         campaign.setStatus(request.status());
         campaign.setStartAt(request.startAt());
         campaign.setEndAt(request.endAt());
-        mapper.updateById(campaign);
-        CampaignResponse updated = getById(id);
+        int updatedRows = mapper.updateById(campaign);
+        Campaign current = mapper.selectById(id);
+        if (current == null) {
+            throw new CampaignNotFoundException(id);
+        }
+        if (updatedRows == 0 && STATUS_BLOCKED.equals(current.getStatus())) {
+            throw CampaignStateConflictException.campaignBlocked(id);
+        }
+        CampaignResponse updated = CampaignResponse.from(current);
         // 通过领域事件解耦缓存失效，并交由 AFTER_COMMIT 监听器在数据库事务提交后批量删除该活动名下的路由缓存。
         eventPublisher.publishEvent(new CampaignUpdatedEvent(updated.id()));
         return updated;
+    }
+
+    @Override
+    @Transactional
+    public CampaignResponse block(long id, CampaignBlockRequest request) {
+        String trimmedReason = request.reason().trim();
+        LocalDateTime now = LocalDateTime.now(clock).truncatedTo(ChronoUnit.MILLIS);
+        int updatedRows = mapper.blockById(id, trimmedReason, now);
+        if (updatedRows == 0) {
+            throw new CampaignNotFoundException(id);
+        }
+        Campaign blocked = mapper.selectById(id);
+        if (blocked == null) {
+            throw new CampaignNotFoundException(id);
+        }
+        eventPublisher.publishEvent(new CampaignRiskControlEvent(
+                blocked.getId(),
+                true,
+                blocked.getBanVersion(),
+                blocked.getBlockReason(),
+                clock.instant()
+        ));
+        return CampaignResponse.from(blocked);
+    }
+
+    @Override
+    @Transactional
+    public CampaignResponse unblock(long id, CampaignUnblockRequest request) {
+        String targetStatus = request == null ? STATUS_PAUSED : request.resolvedTargetStatus();
+        LocalDateTime now = LocalDateTime.now(clock).truncatedTo(ChronoUnit.MILLIS);
+        int updatedRows = mapper.unblockById(id, targetStatus, now);
+        Campaign current = mapper.selectById(id);
+        if (current == null) {
+            throw new CampaignNotFoundException(id);
+        }
+        if (updatedRows == 0) {
+            throw CampaignStateConflictException.campaignNotBlocked(id, current.getStatus());
+        }
+        eventPublisher.publishEvent(new CampaignRiskControlEvent(
+                current.getId(),
+                false,
+                current.getBanVersion(),
+                null,
+                clock.instant()
+        ));
+        return CampaignResponse.from(current);
     }
 }

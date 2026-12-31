@@ -31,6 +31,7 @@ MISS_RATIO="${MISS_RATIO:-5}"
 
 INVALIDATOR_PID=""
 FAULT_INJECTOR_PID=""
+BAN_PURGE_DRILL_PID=""
 WRK_PID=""
 STATS_PID=""
 REDIS_OUTAGE_TARGET_CONTAINER=""
@@ -42,8 +43,10 @@ STATS_PIPELINE_SECTION_FILE=""
 HOTKEY_SECTION_FILE=""
 FAULT_TIMELINE_SECTION_FILE=""
 MQ_FAULT_TIMELINE_SECTION_FILE=""
+BAN_PURGE_SECTION_FILE=""
 BREAKDOWN_WAVE_FILE=""
 FAULT_LOG_FILE=""
+BAN_PURGE_LOG_FILE=""
 BENCH_EXIT_CODE=0
 FAILED_DRILLS=()
 
@@ -56,7 +59,7 @@ Options:
   --codes-file <path>          Path to seeded short codes file (default: short_codes.txt)
   --meta-file <path>           Optional path to seed_meta.json with campaign_id and hotLinks
   --cache-profile <name>       Cache/stats profile label recorded in summary report (default: default)
-  --scenarios <list>           Comma-separated scenarios: uniform,hotkey,zipf,penetration,breakdown,redis-outage,mq-outage
+  --scenarios <list>           Comma-separated scenarios: uniform,hotkey,zipf,penetration,breakdown,redis-outage,mq-outage,ban-purge
                                (default: uniform,hotkey)
   --threads <n>                wrk threads (default: 4)
   --connections <n>            wrk concurrent connections (default: 100)
@@ -182,6 +185,9 @@ resolve_lua_script() {
     mq-outage)
       printf '%s/uniform.lua' "${SCRIPT_DIR}"
       ;;
+    ban-purge)
+      printf '%s/ban_purge.lua' "${SCRIPT_DIR}"
+      ;;
     *)
       printf '%s/%s.lua' "${SCRIPT_DIR}" "${scenario}"
       ;;
@@ -254,6 +260,7 @@ fi
 
 HAS_REDIS_OUTAGE="false"
 HAS_MQ_OUTAGE="false"
+HAS_BAN_PURGE="false"
 for raw_scenario in "${SCENARIO_LIST[@]}"; do
   scenario="$(printf '%s' "${raw_scenario}" | tr -d '[:space:]')"
   case "${scenario}" in
@@ -264,8 +271,11 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
     mq-outage)
       HAS_MQ_OUTAGE="true"
       ;;
+    ban-purge)
+      HAS_BAN_PURGE="true"
+      ;;
     *)
-      echo "Error: unsupported scenario '${scenario}'. Allowed: uniform, hotkey, zipf, penetration, breakdown, redis-outage, mq-outage." >&2
+      echo "Error: unsupported scenario '${scenario}'. Allowed: uniform, hotkey, zipf, penetration, breakdown, redis-outage, mq-outage, ban-purge." >&2
       exit 1
       ;;
   esac
@@ -328,6 +338,11 @@ cleanup() {
     wait "${WRK_PID}" 2>/dev/null || true
     WRK_PID=""
   fi
+  if [ -n "${BAN_PURGE_DRILL_PID}" ]; then
+    kill "${BAN_PURGE_DRILL_PID}" 2>/dev/null || true
+    wait "${BAN_PURGE_DRILL_PID}" 2>/dev/null || true
+    BAN_PURGE_DRILL_PID=""
+  fi
   stop_breakdown_invalidator
   stop_fault_injector
   REDIS_OUTAGE_TARGET_CONTAINER=""
@@ -358,11 +373,17 @@ cleanup() {
   if [ -n "${MQ_FAULT_TIMELINE_SECTION_FILE}" ]; then
     rm -f "${MQ_FAULT_TIMELINE_SECTION_FILE}"
   fi
+  if [ -n "${BAN_PURGE_SECTION_FILE}" ]; then
+    rm -f "${BAN_PURGE_SECTION_FILE}"
+  fi
   if [ -n "${BREAKDOWN_WAVE_FILE}" ]; then
     rm -f "${BREAKDOWN_WAVE_FILE}"
   fi
   if [ -n "${FAULT_LOG_FILE}" ]; then
     rm -f "${FAULT_LOG_FILE}"
+  fi
+  if [ -n "${BAN_PURGE_LOG_FILE}" ]; then
+    rm -f "${BAN_PURGE_LOG_FILE}"
   fi
   return "${exit_code}"
 }
@@ -1036,6 +1057,248 @@ capture_hotkey_metrics() {
     "${active_cnt}" "${cooling_cnt}" "${top1_cnt}" "${l1_promos}"
 }
 
+capture_risk_metrics() {
+  local op_block op_unblock redir_blocked stale_rej active_bans
+
+  op_block="$(query_actuator_metric "campaignlink.risk.ban.operations" "action:block")"
+  op_unblock="$(query_actuator_metric "campaignlink.risk.ban.operations" "action:unblock")"
+  redir_blocked="$(query_actuator_metric "campaignlink.risk.redirect.blocked")"
+  stale_rej="$(query_actuator_metric "campaignlink.risk.ban.stale_version_rejected")"
+  active_bans="$(query_actuator_metric "campaignlink.risk.ban.active.count")"
+
+  printf '%s|%s|%s|%s|%s' \
+    "${op_block}" "${op_unblock}" "${redir_blocked}" "${stale_rej}" "${active_bans}"
+}
+
+count_codes_still_hot() {
+  local target_codes=("$@")
+  if [ "${#target_codes[@]}" -eq 0 ] || ! command -v curl >/dev/null 2>&1; then
+    printf '0'
+    return 0
+  fi
+  local base="${BASE_URL%/}"
+  local payload
+  payload="$(curl -fsS --connect-timeout 2 --max-time 3 "${base}/api/hotkeys?limit=100" 2>/dev/null || true)"
+  if [ -z "${payload}" ]; then
+    printf ''
+    return 0
+  fi
+  if [ -n "${PYTHON_BIN}" ]; then
+    "${PYTHON_BIN}" -c '
+import json, sys
+targets = set(sys.argv[1:])
+try:
+    data = json.loads(sys.stdin.read())
+    items = data.get("hotkeys") or []
+    cnt = 0
+    for item in items:
+        if isinstance(item, dict) and item.get("shortCode") in targets and item.get("state") in ("HOT_L1", "COOLING"):
+            cnt += 1
+    print(cnt)
+except Exception:
+    print("")
+' "${target_codes[@]}" <<< "${payload}" 2>/dev/null | tr -d '\r[:space:]' || true
+    return 0
+  fi
+  if command -v jq >/dev/null 2>&1; then
+    local joined
+    joined="$(printf '%s\n' "${target_codes[@]}" | jq -R . | jq -s .)"
+    printf '%s' "${payload}" | jq -r --argjson targets "${joined}" \
+      '[(.hotkeys // [])[] | select((.shortCode as $c | $targets | index($c)) != null and (.state == "HOT_L1" or .state == "COOLING"))] | length' \
+      2>/dev/null | tr -d '\r[:space:]' || true
+    return 0
+  fi
+  printf ''
+}
+
+run_ban_purge_drill() {
+  local campaign_id="$1"
+  local delay_sec="$2"
+  local log_file="$3"
+  shift 3
+  local hot_codes=("$@")
+  local sleep_pid=""
+
+  set +e
+  trap 'if [ -n "${sleep_pid}" ]; then kill "${sleep_pid}" 2>/dev/null || true; fi; exit 1' TERM INT
+
+  : > "${log_file}"
+
+  if [ "${delay_sec}" -gt 0 ]; then
+    sleep "${delay_sec}" &
+    sleep_pid=$!
+    wait "${sleep_pid}" 2>/dev/null || exit 1
+    sleep_pid=""
+  fi
+
+  local pre_ban_hot
+  pre_ban_hot="$(count_codes_still_hot "${hot_codes[@]}")"
+
+  local base="${BASE_URL%/}"
+  local ban_start_utc ban_completed_utc ban_completed_epoch
+  ban_start_utc="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+
+  local ban_http_status="0"
+  local ban_version="0"
+  local ban_status="UNKNOWN"
+  local ban_latency_ms="0"
+  local probe_total="0"
+  local probe_410="0"
+  local probe_302_leaks="0"
+  local probe_other="0"
+
+  if [ -n "${PYTHON_BIN}" ]; then
+    local py_result
+    py_result="$("${PYTHON_BIN}" -c '
+import http.client, json, sys, time, urllib.parse
+
+base = sys.argv[1].rstrip("/")
+cid = sys.argv[2]
+codes = sys.argv[3:]
+parsed = urllib.parse.urlsplit(base)
+host = parsed.hostname
+port = parsed.port or (443 if parsed.scheme == "https" else 80)
+base_path = parsed.path.rstrip("/")
+
+def new_conn():
+    if parsed.scheme == "https":
+        return http.client.HTTPSConnection(host, port, timeout=10.0)
+    return http.client.HTTPConnection(host, port, timeout=10.0)
+
+conn = new_conn()
+t0 = time.monotonic()
+body_bytes = json.dumps({"reason": "bench-experiment-5-ban-purge"}).encode("utf-8")
+ban_status_code = 0
+ban_ver = 0
+ban_st = "UNKNOWN"
+try:
+    conn.request("POST", f"{base_path}/api/campaigns/{cid}/block", body=body_bytes,
+                 headers={"Content-Type": "application/json", "Accept": "application/json"})
+    resp = conn.getresponse()
+    raw = resp.read().decode("utf-8", errors="replace")
+    ban_status_code = resp.status
+    if raw.strip():
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                ban_ver = int(data.get("banVersion") or 0)
+                ban_st = str(data.get("status") or "UNKNOWN")
+        except Exception:
+            pass
+except Exception:
+    ban_status_code = 0
+ban_ms = int(round((time.monotonic() - t0) * 1000))
+ban_epoch = int(time.time())
+
+probe_total = 100
+probe_410 = 0
+probe_302 = 0
+probe_other = 0
+for i in range(probe_total):
+    code = codes[i % len(codes)]
+    try:
+        conn.request("GET", f"{base_path}/r/{code}",
+                     headers={"User-Agent": "CampaignLink-Bench-BanPurge-Probe/1.0"})
+        presp = conn.getresponse()
+        praw = presp.read().decode("utf-8", errors="replace")
+        pstatus = presp.status
+        cc = (presp.getheader("Cache-Control") or "").lower()
+        loc = presp.getheader("Location")
+        if pstatus == 302:
+            probe_302 += 1
+        elif pstatus == 410:
+            pcode = ""
+            if praw.strip():
+                try:
+                    pdata = json.loads(praw)
+                    if isinstance(pdata, dict):
+                        pcode = str(pdata.get("code") or "")
+                except Exception:
+                    pass
+            if pcode == "CAMPAIGN_BLOCKED" and "no-store" in cc and not loc:
+                probe_410 += 1
+            else:
+                probe_other += 1
+        else:
+            probe_other += 1
+    except Exception:
+        probe_other += 1
+        try:
+            conn.close()
+        except Exception:
+            pass
+        conn = new_conn()
+
+try:
+    conn.close()
+except Exception:
+    pass
+
+print(f"{ban_status_code}|{ban_ver}|{ban_st}|{ban_ms}|{ban_epoch}|{probe_total}|{probe_410}|{probe_302}|{probe_other}")
+' "${base}" "${campaign_id}" "${hot_codes[@]}" 2>/dev/null || true)"
+    IFS='|' read -r ban_http_status ban_version ban_status ban_latency_ms ban_completed_epoch probe_total probe_410 probe_302_leaks probe_other <<< "${py_result:-0|0|UNKNOWN|0|0|0|0|0|0}"
+    ban_completed_utc="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+  else
+    local tmp_body="${log_file}.body"
+    ban_http_status="$(curl -sS -o "${tmp_body}" -w '%{http_code}' --connect-timeout 3 --max-time 10 \
+      -X POST -H "Content-Type: application/json" \
+      -d '{"reason":"bench-experiment-5-ban-purge"}' \
+      "${base}/api/campaigns/${campaign_id}/block" 2>/dev/null || printf '0')"
+    ban_completed_utc="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+    ban_completed_epoch="$(date -u '+%s')"
+    if [ -f "${tmp_body}" ] && command -v jq >/dev/null 2>&1; then
+      ban_version="$(jq -r '.banVersion // 0' "${tmp_body}" 2>/dev/null || printf '0')"
+      ban_status="$(jq -r '.status // "UNKNOWN"' "${tmp_body}" 2>/dev/null || printf 'UNKNOWN')"
+    fi
+    rm -f "${tmp_body}"
+    probe_total=100
+    local i idx code resp_raw status_line loc_hdr cc_hdr body_txt body_code
+    for i in $(seq 0 99); do
+      idx=$(( i % ${#hot_codes[@]} ))
+      code="${hot_codes[${idx}]}"
+      resp_raw="$(curl -sS -i --connect-timeout 2 --max-time 5 "${base}/r/${code}" 2>/dev/null | tr -d '\r' || true)"
+      status_line="$(printf '%s\n' "${resp_raw}" | head -n 1)"
+      if printf '%s' "${status_line}" | grep -Eq '^HTTP/[0-9.]+ 302([[:space:]]|$)'; then
+        probe_302_leaks=$(( probe_302_leaks + 1 ))
+      elif printf '%s' "${status_line}" | grep -Eq '^HTTP/[0-9.]+ 410([[:space:]]|$)'; then
+        loc_hdr="$(printf '%s\n' "${resp_raw}" | awk 'tolower($0) ~ /^location:/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')"
+        cc_hdr="$(printf '%s\n' "${resp_raw}" | awk 'tolower($0) ~ /^cache-control:/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')"
+        body_txt="$(printf '%s\n' "${resp_raw}" | awk 'found {print} /^$/ {found=1}')"
+        body_code="$(printf '%s' "${body_txt}" | jq -r '.code // empty' 2>/dev/null || true)"
+        if [ "${body_code}" = "CAMPAIGN_BLOCKED" ] && [ -z "${loc_hdr}" ] && printf '%s' "${cc_hdr}" | grep -iq "no-store"; then
+          probe_410=$(( probe_410 + 1 ))
+        else
+          probe_other=$(( probe_other + 1 ))
+        fi
+      else
+        probe_other=$(( probe_other + 1 ))
+      fi
+    done
+  fi
+
+  local post_ban_hot
+  post_ban_hot="$(count_codes_still_hot "${hot_codes[@]}")"
+
+  {
+    printf 'PRE_BAN_HOT_COUNT=%s\n' "${pre_ban_hot:-0}"
+    printf 'BAN_START_UTC=%s\n' "${ban_start_utc}"
+    printf 'BAN_COMPLETED_UTC=%s\n' "${ban_completed_utc}"
+    printf 'BAN_COMPLETED_EPOCH=%s\n' "${ban_completed_epoch:-0}"
+    printf 'BAN_LATENCY_MS=%s\n' "${ban_latency_ms:-0}"
+    printf 'BAN_HTTP_STATUS=%s\n' "${ban_http_status:-0}"
+    printf 'BAN_VERSION=%s\n' "${ban_version:-0}"
+    printf 'BAN_STATUS=%s\n' "${ban_status:-UNKNOWN}"
+    printf 'PROBE_TOTAL=%s\n' "${probe_total:-0}"
+    printf 'PROBE_410=%s\n' "${probe_410:-0}"
+    printf 'PROBE_302_LEAKS=%s\n' "${probe_302_leaks:-0}"
+    printf 'PROBE_OTHER=%s\n' "${probe_other:-0}"
+    printf 'POST_BAN_HOT_COUNT=%s\n' "${post_ban_hot:-}"
+  } > "${log_file}"
+
+  echo "[ban-purge] Emergency block executed at ${ban_completed_utc}: HTTP=${ban_http_status}, status=${ban_status}, banVersion=${ban_version}, latency=${ban_latency_ms}ms; post-ban probe: 410=${probe_410}/${probe_total}, 302_leaks=${probe_302_leaks}, other=${probe_other}; hotkeys=${pre_ban_hot:-?}->${post_ban_hot:-?}."
+  exit 0
+}
+
 query_top_hotkeys_summary() {
   local limit="${1:-3}"
   if ! command -v curl >/dev/null 2>&1; then
@@ -1429,6 +1692,7 @@ STATS_PIPELINE_SECTION_FILE="${OUTPUT_DIR}/.stats_pipeline_section.md"
 HOTKEY_SECTION_FILE="${OUTPUT_DIR}/.hotkey_section.md"
 FAULT_TIMELINE_SECTION_FILE="${OUTPUT_DIR}/.fault_timeline_section.md"
 MQ_FAULT_TIMELINE_SECTION_FILE="${OUTPUT_DIR}/.mq_fault_timeline_section.md"
+BAN_PURGE_SECTION_FILE="${OUTPUT_DIR}/.ban_purge_section.md"
 RUN_TIMESTAMP_UTC="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
 CAMPAIGN_ID="$(extract_campaign_id)"
 
@@ -1439,6 +1703,7 @@ CAMPAIGN_ID="$(extract_campaign_id)"
 : > "${HOTKEY_SECTION_FILE}"
 : > "${FAULT_TIMELINE_SECTION_FILE}"
 : > "${MQ_FAULT_TIMELINE_SECTION_FILE}"
+: > "${BAN_PURGE_SECTION_FILE}"
 
 {
   printf '# Benchmark Summary\n\n'
@@ -1452,7 +1717,7 @@ CAMPAIGN_ID="$(extract_campaign_id)"
   else
     printf -- '- **Seeded Short Codes**: `%s` (`HOT_COUNT=%s`)\n' "${CODE_COUNT}" "${HOT_COUNT}"
   fi
-  if [ "${HAS_REDIS_OUTAGE}" = "true" ] || [ "${HAS_MQ_OUTAGE}" = "true" ]; then
+  if [ "${HAS_REDIS_OUTAGE}" = "true" ] || [ "${HAS_MQ_OUTAGE}" = "true" ] || [ "${HAS_BAN_PURGE}" = "true" ]; then
     printf -- '- **wrk Profile**: threads=`%s`, connections=`%s`, warmup=`%ss`, duration=`%ss`, breakdown_interval=`%ss`, fault_delay=`%ss`, fault_duration=`%ss`\n' \
       "${THREADS}" "${CONNECTIONS}" "${WARMUP}" "${DURATION}" "${BREAKDOWN_INTERVAL}" "${FAULT_DELAY}" "${FAULT_DURATION}"
   else
@@ -1491,6 +1756,8 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   EFF_FAULT_DURATION="${FAULT_DURATION}"
   EFF_FAULT_RECOVERY="0"
   FAULT_CLAMPED="false"
+  EFF_BAN_DELAY="${FAULT_DELAY}"
+  BAN_PURGE_HOT_CODES=()
 
   if [ "${SCENARIO}" = "redis-outage" ]; then
     REDIS_CID_FOR_OUTAGE="$(get_redis_container_id)"
@@ -1526,6 +1793,21 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
     elif [ "${DURATION}" -lt 35 ]; then
       echo "[mq-outage] Note: --duration=${DURATION}s (delay=${EFF_FAULT_DELAY}s, pause=${EFF_FAULT_DURATION}s, recovery=${EFF_FAULT_RECOVERY}s); >=40s is recommended to observe full LEVEL_2 trip and LEVEL_0 self-healing."
     fi
+  elif [ "${SCENARIO}" = "ban-purge" ]; then
+    if [ -z "${CAMPAIGN_ID}" ]; then
+      echo "Error: [ban-purge] requires --meta-file containing campaign_id to execute POST /api/campaigns/{id}/block." >&2
+      exit 1
+    fi
+    if [ "${EFF_BAN_DELAY}" -ge "${DURATION}" ]; then
+      EFF_BAN_DELAY=$(( DURATION / 3 ))
+      if [ "${EFF_BAN_DELAY}" -lt 1 ]; then
+        EFF_BAN_DELAY=1
+      fi
+      echo "[ban-purge] Warning: --fault-delay (${FAULT_DELAY}s) >= --duration (${DURATION}s); clamped ban delay to ${EFF_BAN_DELAY}s." >&2
+    fi
+    while IFS= read -r scode; do
+      [ -n "${scode}" ] && BAN_PURGE_HOT_CODES+=("${scode}")
+    done <<< "$(extract_hot_short_codes "${SCENARIO_HOT_COUNT}")"
   fi
 
   BREAKDOWN_MODE=""
@@ -1577,6 +1859,7 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   RESILIENCE_BEFORE="$(capture_resilience_metrics)"
   STATS_PIPELINE_BEFORE="$(capture_stats_pipeline_metrics)"
   HOTKEY_BEFORE="$(capture_hotkey_metrics)"
+  RISK_BEFORE="$(capture_risk_metrics)"
   CAMPAIGN_CLICKS_BEFORE="$(query_campaign_total_clicks "${CAMPAIGN_ID}")"
   echo "[${SCENARIO}] Pre-run counters: MySQL Questions=${MYSQL_Q_BEFORE:-N/A}, Com_select=${MYSQL_SELECT_BEFORE:-N/A}, Com_insert=${MYSQL_INSERT_BEFORE:-N/A}, Redis commands=${REDIS_BEFORE:-N/A}, Campaign clicks=${CAMPAIGN_CLICKS_BEFORE:-N/A}"
 
@@ -1610,6 +1893,11 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
     echo "[${SCENARIO}] Scheduling RocketMQ Broker fault injection on ${MQ_CNAME_FOR_OUTAGE} (${MQ_CID_FOR_OUTAGE}): delay=${EFF_FAULT_DELAY}s, pause=${EFF_FAULT_DURATION}s, recovery=${EFF_FAULT_RECOVERY}s..."
     run_container_fault_injector "${MQ_CID_FOR_OUTAGE}" "${EFF_FAULT_DELAY}" "${EFF_FAULT_DURATION}" "${FAULT_LOG_FILE}" "mq-outage" &
     FAULT_INJECTOR_PID=$!
+  elif [ "${SCENARIO}" = "ban-purge" ]; then
+    BAN_PURGE_LOG_FILE="${OUTPUT_DIR}/.${SCENARIO}_drill.tmp"
+    echo "[${SCENARIO}] Scheduling emergency campaign block + 100-req post-ban zero-leak probe on campaign ${CAMPAIGN_ID}: delay=${EFF_BAN_DELAY}s, hot_codes=${BAN_PURGE_HOT_CODES[*]}..."
+    run_ban_purge_drill "${CAMPAIGN_ID}" "${EFF_BAN_DELAY}" "${BAN_PURGE_LOG_FILE}" "${BAN_PURGE_HOT_CODES[@]}" &
+    BAN_PURGE_DRILL_PID=$!
   fi
 
   echo "[${SCENARIO}] Measuring (${DURATION}s, -t${THREADS} -c${CONNECTIONS})..."
@@ -1727,6 +2015,27 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
     MQ_UNPAUSE_STATUS="$(parse_kv_file "${FAULT_LOG_FILE}" "UNPAUSE_STATUS")"
     rm -f "${FAULT_LOG_FILE}"
     FAULT_LOG_FILE=""
+  elif [ "${SCENARIO}" = "ban-purge" ]; then
+    BAN_PURGE_DRILL_EXIT=0
+    if [ -n "${BAN_PURGE_DRILL_PID}" ]; then
+      wait "${BAN_PURGE_DRILL_PID}" 2>/dev/null || BAN_PURGE_DRILL_EXIT=$?
+      BAN_PURGE_DRILL_PID=""
+    fi
+    BP_PRE_BAN_HOT="$(parse_kv_file "${BAN_PURGE_LOG_FILE}" "PRE_BAN_HOT_COUNT")"
+    BP_BAN_START_UTC="$(parse_kv_file "${BAN_PURGE_LOG_FILE}" "BAN_START_UTC")"
+    BP_BAN_COMPLETED_UTC="$(parse_kv_file "${BAN_PURGE_LOG_FILE}" "BAN_COMPLETED_UTC")"
+    BP_BAN_COMPLETED_EPOCH="$(parse_kv_file "${BAN_PURGE_LOG_FILE}" "BAN_COMPLETED_EPOCH")"
+    BP_BAN_LATENCY_MS="$(parse_kv_file "${BAN_PURGE_LOG_FILE}" "BAN_LATENCY_MS")"
+    BP_BAN_HTTP_STATUS="$(parse_kv_file "${BAN_PURGE_LOG_FILE}" "BAN_HTTP_STATUS")"
+    BP_BAN_VERSION="$(parse_kv_file "${BAN_PURGE_LOG_FILE}" "BAN_VERSION")"
+    BP_BAN_STATUS="$(parse_kv_file "${BAN_PURGE_LOG_FILE}" "BAN_STATUS")"
+    BP_PROBE_TOTAL="$(parse_kv_file "${BAN_PURGE_LOG_FILE}" "PROBE_TOTAL")"
+    BP_PROBE_410="$(parse_kv_file "${BAN_PURGE_LOG_FILE}" "PROBE_410")"
+    BP_PROBE_302_LEAKS="$(parse_kv_file "${BAN_PURGE_LOG_FILE}" "PROBE_302_LEAKS")"
+    BP_PROBE_OTHER="$(parse_kv_file "${BAN_PURGE_LOG_FILE}" "PROBE_OTHER")"
+    BP_POST_BAN_HOT="$(parse_kv_file "${BAN_PURGE_LOG_FILE}" "POST_BAN_HOT_COUNT")"
+    rm -f "${BAN_PURGE_LOG_FILE}"
+    BAN_PURGE_LOG_FILE=""
   fi
 
   wait "${STATS_PID}" 2>/dev/null || true
@@ -1786,6 +2095,7 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   RESILIENCE_AFTER="$(capture_resilience_metrics)"
   STATS_PIPELINE_AFTER="$(capture_stats_pipeline_metrics)"
   HOTKEY_AFTER="$(capture_hotkey_metrics)"
+  RISK_AFTER="$(capture_risk_metrics)"
   TOP_HOTKEYS_SUMMARY="$(query_top_hotkeys_summary 3)"
   CAMPAIGN_CLICKS_AFTER="$(query_campaign_total_clicks "${CAMPAIGN_ID}")"
   echo "[${SCENARIO}] Post-run counters: MySQL Questions=${MYSQL_Q_AFTER:-N/A}, Com_select=${MYSQL_SELECT_AFTER:-N/A}, Com_insert=${MYSQL_INSERT_AFTER:-N/A}, Redis commands=${REDIS_AFTER:-N/A}, Campaign clicks=${CAMPAIGN_CLICKS_AFTER:-N/A}"
@@ -1932,6 +2242,14 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   HK_TRANSITIONS_SUMMARY="$(format_tuple "${D_HK_C2H}" "${D_HK_H2COOL}" "${D_HK_COOL2H}" "${D_HK_COOL2C}")"
   HK_ACTIVE_COOLING_SUMMARY="$(format_tuple "${HK_ACTIVE_END}" "${HK_COOLING_END}")"
 
+  IFS='|' read -r B_RISK_BLOCK B_RISK_UNBLOCK B_RISK_REDIR_BLOCKED B_RISK_STALE_REJ _B_RISK_ACTIVE <<< "${RISK_BEFORE}"
+  IFS='|' read -r A_RISK_BLOCK A_RISK_UNBLOCK A_RISK_REDIR_BLOCKED A_RISK_STALE_REJ A_RISK_ACTIVE <<< "${RISK_AFTER}"
+  D_RISK_BLOCK="$(calc_delta "${B_RISK_BLOCK}" "${A_RISK_BLOCK}")"
+  D_RISK_UNBLOCK="$(calc_delta "${B_RISK_UNBLOCK}" "${A_RISK_UNBLOCK}")"
+  D_RISK_REDIR_BLOCKED="$(calc_delta "${B_RISK_REDIR_BLOCKED}" "${A_RISK_REDIR_BLOCKED}")"
+  D_RISK_STALE_REJ="$(calc_delta "${B_RISK_STALE_REJ}" "${A_RISK_STALE_REJ}")"
+  RISK_ACTIVE_END="$(format_int_gauge "${A_RISK_ACTIVE}")"
+
   ASYNC_EVENTS_SUMMARY="$(format_tuple "${D_EV_ENQ}" "${D_EV_QFULL}" "${D_EV_SHED}" "${D_EV_SHUT}")"
   FLUSHES_SUMMARY="$(format_tuple "${D_FL_OK}" "${D_FL_FAIL}")"
   DEGRADATION_SUMMARY="$(format_tuple "${D_DEG_TO_L1}" "${D_DEG_TO_L2}" "${D_DEG_TO_L0}" "${DEG_END_STATE}")"
@@ -2011,6 +2329,9 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   elif [ "${SCENARIO}" = "penetration" ]; then
     UNEXPECTED_ERR=$(( CNT_VALID_404 + CNT_MISSING_302 + CNT_410 + CNT_503 + CNT_5XX + CNT_OTHER + SOCKET_ERR_SUM ))
     UNEXPECTED_ERR_DETAIL="v404:${CNT_VALID_404}, m302:${CNT_MISSING_302}, 410:${CNT_410}, 503:${CNT_503}, 5xx:${CNT_5XX}, other:${CNT_OTHER}, sock:${SOCKET_ERR_SUM}"
+  elif [ "${SCENARIO}" = "ban-purge" ]; then
+    UNEXPECTED_ERR=$(( CNT_404 + CNT_503 + CNT_5XX + CNT_OTHER + SOCKET_ERR_SUM ))
+    UNEXPECTED_ERR_DETAIL="404:${CNT_404}, 503:${CNT_503}, 5xx:${CNT_5XX}, other:${CNT_OTHER}, sock:${SOCKET_ERR_SUM}"
   else
     UNEXPECTED_ERR=$(( CNT_404 + CNT_410 + CNT_503 + CNT_5XX + CNT_OTHER + SOCKET_ERR_SUM ))
     UNEXPECTED_ERR_DETAIL="404:${CNT_404}, 410:${CNT_410}, 503:${CNT_503}, 5xx:${CNT_5XX}, other:${CNT_OTHER}, sock:${SOCKET_ERR_SUM}"
@@ -2147,6 +2468,71 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
         "${MEASURE_END_UTC}" \
         "${MQ_DRILL_VALIDATION}"
     } >> "${MQ_FAULT_TIMELINE_SECTION_FILE}"
+  elif [ "${SCENARIO}" = "ban-purge" ]; then
+    BP_END_HOT="$(count_codes_still_hot "${BAN_PURGE_HOT_CODES[@]}")"
+    BP_FAIL_REASONS=()
+    if [ "${BAN_PURGE_DRILL_EXIT:-0}" -ne 0 ]; then
+      BP_FAIL_REASONS+=("drill_exit=${BAN_PURGE_DRILL_EXIT}")
+    fi
+    if [ "${BP_BAN_HTTP_STATUS}" != "200" ]; then
+      BP_FAIL_REASONS+=("ban_http_status=${BP_BAN_HTTP_STATUS:-0} (!=200)")
+    fi
+    if ! is_uint "${BP_BAN_VERSION}" || [ "${BP_BAN_VERSION}" -lt 1 ]; then
+      BP_FAIL_REASONS+=("ban_version=${BP_BAN_VERSION:-0} (<1)")
+    fi
+    if [ "${BP_PROBE_TOTAL}" != "100" ] || [ "${BP_PROBE_410}" != "100" ] || [ "${BP_PROBE_302_LEAKS}" != "0" ]; then
+      BP_FAIL_REASONS+=("post_ban_probe=410:${BP_PROBE_410:-0}/total:${BP_PROBE_TOTAL:-0}/302_leaks:${BP_PROBE_302_LEAKS:-?}/other:${BP_PROBE_OTHER:-?}")
+    fi
+    if ! is_uint "${CNT_302}" || [ "${CNT_302}" -le 0 ]; then
+      BP_FAIL_REASONS+=("wrk_http_302=${CNT_302} (<=0)")
+    fi
+    if ! is_uint "${CNT_410}" || [ "${CNT_410}" -le 0 ]; then
+      BP_FAIL_REASONS+=("wrk_http_410=${CNT_410} (<=0)")
+    fi
+    if [ "${UNEXPECTED_ERR}" -ne 0 ]; then
+      BP_FAIL_REASONS+=("unexpected_errors=${UNEXPECTED_ERR}")
+    fi
+    if ! is_uint "${D_RISK_REDIR_BLOCKED}" || [ "${D_RISK_REDIR_BLOCKED}" -le 0 ]; then
+      BP_FAIL_REASONS+=("risk_redirect_blocked=${D_RISK_REDIR_BLOCKED} (<=0)")
+    fi
+    if ! is_uint "${BP_POST_BAN_HOT}" || [ "${BP_POST_BAN_HOT}" -ne 0 ]; then
+      BP_FAIL_REASONS+=("post_ban_codes_still_hot=${BP_POST_BAN_HOT:-N/A} (!=0)")
+    fi
+    if ! is_uint "${BP_END_HOT}" || [ "${BP_END_HOT}" -ne 0 ]; then
+      BP_FAIL_REASONS+=("end_codes_still_hot=${BP_END_HOT:-N/A} (!=0)")
+    fi
+
+    if [ "${#BP_FAIL_REASONS[@]}" -eq 0 ]; then
+      BP_DRILL_VALIDATION="PASSED"
+      echo "[${SCENARIO}] Drill Validation: PASSED (ban_http=${BP_BAN_HTTP_STATUS}, ban_version=${BP_BAN_VERSION}, probe_410=${BP_PROBE_410}/${BP_PROBE_TOTAL}, 302_leaks=${BP_PROBE_302_LEAKS}, wrk_302=${CNT_302}, wrk_410=${CNT_410}, risk_blocked=${D_RISK_REDIR_BLOCKED}, hot_end=${BP_END_HOT})"
+    else
+      BP_REASON_TEXT="$(IFS='; '; printf '%s' "${BP_FAIL_REASONS[*]}")"
+      BP_DRILL_VALIDATION="FAILED (${BP_REASON_TEXT})"
+      FAILED_DRILLS+=("ban-purge risk-control drill validation failed: ${BP_REASON_TEXT}")
+      BENCH_EXIT_CODE=1
+      echo "[${SCENARIO}] Error: Drill Validation: FAILED (${BP_REASON_TEXT}). Diagnostic summary and artifacts will still be written before exiting non-zero." >&2
+    fi
+
+    {
+      printf '| `%s` | %ss | HTTP %s / v%s / %sms | %s | %s / %s / %s | %s / %s | %s / %s / %s / %s | %s -> %s (end: %s) | %s |\n' \
+        "${CAMPAIGN_ID}" \
+        "${EFF_BAN_DELAY}" \
+        "${BP_BAN_HTTP_STATUS:-0}" "${BP_BAN_VERSION:-0}" "${BP_BAN_LATENCY_MS:-0}" \
+        "${BP_BAN_COMPLETED_UTC:-N/A}" \
+        "${BP_PROBE_410:-0}" "${BP_PROBE_302_LEAKS:-0}" "${BP_PROBE_TOTAL:-0}" \
+        "${CNT_302}" "${CNT_410}" \
+        "${D_RISK_BLOCK}" "${D_RISK_REDIR_BLOCKED}" "${D_RISK_STALE_REJ}" "${RISK_ACTIVE_END}" \
+        "${BP_PRE_BAN_HOT:-N/A}" "${BP_POST_BAN_HOT:-N/A}" "${BP_END_HOT:-N/A}" \
+        "${BP_DRILL_VALIDATION}"
+    } >> "${BAN_PURGE_SECTION_FILE}"
+
+    # Unblock campaign back to ACTIVE after recording all post-ban metrics so subsequent runs start cleanly
+    if command -v curl >/dev/null 2>&1; then
+      curl -fsS -o /dev/null --connect-timeout 3 --max-time 5 \
+        -X POST -H "Content-Type: application/json" \
+        -d '{"targetStatus":"ACTIVE"}' \
+        "${BASE_URL%/}/api/campaigns/${CAMPAIGN_ID}/unblock" 2>/dev/null || true
+    fi
   fi
 
   {
@@ -2199,6 +2585,13 @@ done
     cat "${MQ_FAULT_TIMELINE_SECTION_FILE}"
   fi
 
+  if [ -s "${BAN_PURGE_SECTION_FILE}" ]; then
+    printf '\n## Risk-Control Ban & Purge Timeline (`ban-purge`)\n\n'
+    printf '| Campaign ID | Ban Delay | Block API (HTTP / Version / Latency) | Ban Completed | Post-Ban Probe (410 / 302 Leaks / Total) | wrk Live (302 / 410) | Risk Metrics (block / blocked_410 / stale_rej / active_end) | Hotkeys (pre -> post / end) | Drill Validation |\n'
+    printf '| --- | ---: | --- | --- | ---: | ---: | ---: | ---: | --- |\n'
+    cat "${BAN_PURGE_SECTION_FILE}"
+  fi
+
   printf '\n## Container Resource Snapshots (`docker stats --no-stream`)\n\n'
   cat "${STATS_SECTION_FILE}"
 
@@ -2207,6 +2600,7 @@ done
   printf -- '- For `penetration`, expected HTTP statuses are `VALID_302` (90%% valid codes) and `MISSING_404` (10%% synthetic missing codes); `Unexpected Errors = VALID_404 + MISSING_302 + 410 + 503 + 5xx(non-503) + other + socket_errors`.\n'
   printf -- '- For `redis-outage`, warmup hits only the top `HOT_COUNT` codes (default `50`) so cold tail codes remain uncached in L1; `VALID_302` (warmed hot set & valid cold links), `MISSING_404` (synthetic missing codes), and `VALID_503`/`MISSING_503` (controlled DB backsource load shedding) are tracked separately from `Unexpected Errors = VALID_404 + MISSING_302 + 410 + 5xx(non-503) + other + socket_errors`.\n'
   printf -- '- For `mq-outage`, `rocketmq-broker` is paused mid-run (`docker pause`) and unpaused after `--fault-duration` seconds; Drill Validation requires `Unexpected Errors == 0`, `mq_produce_failed >= 3`, `degradation_to_level2 >= 1`, `dropped_degraded > 0`, `degradation_level_end == LEVEL_0`, `mq_consume_applied > 0`, and `campaign_stats_delta > 0` after up to 10s post-run catch-up.\n'
+  printf -- '- For `ban-purge`, warmup promotes the seeded campaign hot codes into `HOT_L1` (120s extended logical TTL); at `--fault-delay` seconds into measurement, `POST /api/campaigns/{id}/block` executes live mid-load followed immediately by a 100-request post-ban zero-leak audit probe; Drill Validation requires `ban_http_status == 200`, `ban_version >= 1`, `post_ban_probe_410 == 100/100`, `post_ban_probe_302_leaks == 0`, `wrk_http_302 > 0`, `wrk_http_410 > 0`, `Unexpected Errors == 0`, `risk_redirect_blocked > 0`, and `banned_codes_still_hot == 0`.\n'
   printf -- '- During `breakdown`, warmup runs cleanly without invalidation; during measurement only, top `HOT_COUNT` hotspot links are invalidated every `--breakdown-interval` seconds via `PATCH /api/tracking-links/{id}/status` (`{"status":"ACTIVE"}`, evicting both L2 Redis and L1 Caffeine via `AFTER_COMMIT`) when `--meta-file` provides full `hotLinks` coverage for all `HOT_COUNT` codes, or via `redis-cli DEL cl:route:{code}` fallback when `--meta-file` is omitted. Invalidation waves are recorded as `full / partial` (plus `failed` when non-zero).\n'
   printf -- '- `L1 Hit Rate` counts `(fresh + stale) / (fresh + stale + miss)` on `v0.3.0+` images (falling back cleanly to `fresh / (fresh + miss)` when `result:stale_hit` is unavailable on older `v0.2.0` images).\n'
   printf -- '- `MySQL QPS`, `MySQL SELECT/s`, and `MySQL INSERT/s` are computed from `SHOW GLOBAL STATUS` deltas (`Questions`, `Com_select`, `Com_insert`) divided by `--duration`.\n'
@@ -2214,7 +2608,7 @@ done
   printf -- '- `Cache & Coalescing Telemetry`, `v0.3.0 Resilience & Protection Telemetry`, `v0.4.0 Async Stats & RocketMQ Pipeline Telemetry`, and `v0.5.0 Hotkey Detection & Auto-Promotion Telemetry` report Micrometer counter deltas (plus end-of-scenario gauges, `GET /api/campaigns/{id}/stats` click delta, and `GET /api/hotkeys?limit=3`) from `/actuator/metrics/*`; older images without a meter, tag, or endpoint gracefully display `N/A`.\n'
 } >> "${SUMMARY_FILE}"
 
-rm -f "${STATS_SECTION_FILE}" "${TELEMETRY_SECTION_FILE}" "${RESILIENCE_SECTION_FILE}" "${STATS_PIPELINE_SECTION_FILE}" "${HOTKEY_SECTION_FILE}" "${FAULT_TIMELINE_SECTION_FILE}" "${MQ_FAULT_TIMELINE_SECTION_FILE}"
+rm -f "${STATS_SECTION_FILE}" "${TELEMETRY_SECTION_FILE}" "${RESILIENCE_SECTION_FILE}" "${STATS_PIPELINE_SECTION_FILE}" "${HOTKEY_SECTION_FILE}" "${FAULT_TIMELINE_SECTION_FILE}" "${MQ_FAULT_TIMELINE_SECTION_FILE}" "${BAN_PURGE_SECTION_FILE}"
 STATS_SECTION_FILE=""
 TELEMETRY_SECTION_FILE=""
 RESILIENCE_SECTION_FILE=""
@@ -2222,6 +2616,7 @@ STATS_PIPELINE_SECTION_FILE=""
 HOTKEY_SECTION_FILE=""
 FAULT_TIMELINE_SECTION_FILE=""
 MQ_FAULT_TIMELINE_SECTION_FILE=""
+BAN_PURGE_SECTION_FILE=""
 
 echo ""
 echo "=== Benchmark Summary (${SUMMARY_FILE}) ==="

@@ -1,7 +1,9 @@
 package com.alksv1.campaignlink.campaign.controller;
 
+import com.alksv1.campaignlink.campaign.dto.CampaignBlockRequest;
 import com.alksv1.campaignlink.campaign.dto.CampaignCreateRequest;
 import com.alksv1.campaignlink.campaign.dto.CampaignResponse;
+import com.alksv1.campaignlink.campaign.dto.CampaignUnblockRequest;
 import com.alksv1.campaignlink.campaign.dto.CampaignUpdateRequest;
 import com.alksv1.campaignlink.campaign.service.CampaignService;
 import com.alksv1.campaignlink.common.dto.PageResponse;
@@ -109,14 +111,14 @@ public class CampaignController {
             @RequestParam(defaultValue = "20") @Min(1) @Max(100) int size,
             @Parameter(
                     description = "按活动状态精确过滤（可选）",
-                    schema = @Schema(allowableValues = {"DRAFT", "ACTIVE", "PAUSED", "ENDED", "BANNED"})
+                    schema = @Schema(allowableValues = {"DRAFT", "ACTIVE", "PAUSED", "ENDED", "BLOCKED", "BANNED"})
             )
-            @RequestParam(required = false) @Pattern(regexp = "DRAFT|ACTIVE|PAUSED|ENDED|BANNED") String status
+            @RequestParam(required = false) @Pattern(regexp = "DRAFT|ACTIVE|PAUSED|ENDED|BLOCKED|BANNED") String status
     ) {
         return service.list(page, size, status);
     }
 
-    @Operation(summary = "更新营销活动", description = "更新活动名称、状态及有效时间窗口。")
+    @Operation(summary = "更新营销活动", description = "更新活动名称、状态及有效时间窗口；已被风控封禁的活动禁止通过本接口修改。")
     @ApiResponses({
             @ApiResponse(
                     responseCode = "200",
@@ -132,10 +134,75 @@ public class CampaignController {
                     responseCode = "404",
                     description = "活动不存在（code: CAMPAIGN_NOT_FOUND）",
                     content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class))
+            ),
+            @ApiResponse(
+                    responseCode = "409",
+                    description = "活动处于风控封禁状态，禁止通过常规编辑接口修改（code: CAMPAIGN_BLOCKED）",
+                    content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class))
             )
     })
     @PutMapping("/{id}")
     public CampaignResponse update(@PathVariable @Positive long id, @Valid @RequestBody CampaignUpdateRequest request) {
         return service.update(id, request);
+    }
+
+    @Operation(
+            summary = "风控紧急封禁营销活动",
+            description = "原子递增 banVersion 并置状态为 BLOCKED，事务提交后立即写入双层封禁闸门、强制清理 L2/L1 路由缓存并将热点短码移出 HOT_L1 延长缓存态。"
+    )
+    @ApiResponses({
+            @ApiResponse(
+                    responseCode = "200",
+                    description = "封禁成功",
+                    content = @Content(mediaType = MediaType.APPLICATION_JSON_VALUE, schema = @Schema(implementation = CampaignResponse.class))
+            ),
+            @ApiResponse(
+                    responseCode = "400",
+                    description = "路径参数或封禁原因校验失败",
+                    content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class))
+            ),
+            @ApiResponse(
+                    responseCode = "404",
+                    description = "活动不存在（code: CAMPAIGN_NOT_FOUND）",
+                    content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class))
+            )
+    })
+    @PostMapping("/{id}/block")
+    public CampaignResponse block(@PathVariable @Positive long id, @Valid @RequestBody CampaignBlockRequest request) {
+        return service.block(id, request);
+    }
+
+    @Operation(
+            summary = "解除活动风控封禁",
+            description = "原子递增 banVersion、清空封禁原因与封禁时间并恢复为目标状态（默认 PAUSED，可选 ACTIVE），事务提交后同步解封双层闸门并失效相关路由缓存。"
+    )
+    @ApiResponses({
+            @ApiResponse(
+                    responseCode = "200",
+                    description = "解封成功",
+                    content = @Content(mediaType = MediaType.APPLICATION_JSON_VALUE, schema = @Schema(implementation = CampaignResponse.class))
+            ),
+            @ApiResponse(
+                    responseCode = "400",
+                    description = "路径参数或目标状态校验失败",
+                    content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class))
+            ),
+            @ApiResponse(
+                    responseCode = "404",
+                    description = "活动不存在（code: CAMPAIGN_NOT_FOUND）",
+                    content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class))
+            ),
+            @ApiResponse(
+                    responseCode = "409",
+                    description = "活动当前未处于 BLOCKED 状态（code: CAMPAIGN_NOT_BLOCKED）",
+                    content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class))
+            )
+    })
+    @PostMapping("/{id}/unblock")
+    public CampaignResponse unblock(
+            @PathVariable @Positive long id,
+            @Valid @RequestBody(required = false) CampaignUnblockRequest request
+    ) {
+        return service.unblock(id, request);
     }
 }

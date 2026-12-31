@@ -7,6 +7,9 @@ public class Campaign {
     private Long id;
     private String name;
     private String status;
+    private long banVersion;
+    private String blockReason;
+    private LocalDateTime blockedAt;
     private LocalDateTime startAt;
     private LocalDateTime endAt;
     private LocalDateTime createdAt;
@@ -34,6 +37,30 @@ public class Campaign {
 
     public void setStatus(String status) {
         this.status = status;
+    }
+
+    public long getBanVersion() {
+        return banVersion;
+    }
+
+    public void setBanVersion(long banVersion) {
+        this.banVersion = banVersion;
+    }
+
+    public String getBlockReason() {
+        return blockReason;
+    }
+
+    public void setBlockReason(String blockReason) {
+        this.blockReason = blockReason;
+    }
+
+    public LocalDateTime getBlockedAt() {
+        return blockedAt;
+    }
+
+    public void setBlockedAt(LocalDateTime blockedAt) {
+        this.blockedAt = blockedAt;
     }
 
     public LocalDateTime getStartAt() {

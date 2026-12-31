@@ -17,6 +17,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -65,6 +66,7 @@ public class DefaultHotkeyPromotionManager implements HotkeyPromotionManager {
 
     private final Object reconcileLock = new Object();
     private final Map<String, HotkeyStatus> tracked = new HashMap<>();
+    private final Set<String> suppressed = new HashSet<>();
     private volatile PromotionSnapshot snapshot = PromotionSnapshot.EMPTY;
 
     @Autowired
@@ -123,6 +125,10 @@ public class DefaultHotkeyPromotionManager implements HotkeyPromotionManager {
             while (iterator.hasNext()) {
                 Map.Entry<String, HotkeyStatus> mapEntry = iterator.next();
                 String shortCode = mapEntry.getKey();
+                if (suppressed.contains(shortCode)) {
+                    iterator.remove();
+                    continue;
+                }
                 HotkeyStatus current = mapEntry.getValue();
                 long currentCount = topKCounts.getOrDefault(shortCode, 0L);
 
@@ -202,7 +208,9 @@ public class DefaultHotkeyPromotionManager implements HotkeyPromotionManager {
                     continue;
                 }
                 String shortCode = entry.key();
-                if (!tracked.containsKey(shortCode) && entry.estimatedCount() >= promoteThreshold) {
+                if (!suppressed.contains(shortCode)
+                        && !tracked.containsKey(shortCode)
+                        && entry.estimatedCount() >= promoteThreshold) {
                     HotkeyStatus promoted = new HotkeyStatus(
                             shortCode,
                             entry.estimatedCount(),
@@ -270,6 +278,61 @@ public class DefaultHotkeyPromotionManager implements HotkeyPromotionManager {
     @Override
     public void recordL1HotPromotion() {
         l1PromotionsCounter.increment();
+    }
+
+    @Override
+    public void evictAll(Collection<String> shortCodes) {
+        if (shortCodes == null || shortCodes.isEmpty()) {
+            return;
+        }
+        synchronized (reconcileLock) {
+            boolean changed = false;
+            for (String shortCode : shortCodes) {
+                if (shortCode != null && !shortCode.isBlank()) {
+                    if (tracked.remove(shortCode) != null) {
+                        changed = true;
+                    }
+                }
+            }
+            if (changed) {
+                snapshot = PromotionSnapshot.from(tracked);
+            }
+        }
+    }
+
+    @Override
+    public void suppressAll(Collection<String> shortCodes) {
+        if (shortCodes == null || shortCodes.isEmpty()) {
+            return;
+        }
+        synchronized (reconcileLock) {
+            boolean changed = false;
+            for (String shortCode : shortCodes) {
+                if (shortCode != null && !shortCode.isBlank()) {
+                    suppressed.add(shortCode);
+                    if (tracked.remove(shortCode) != null) {
+                        changed = true;
+                    }
+                }
+            }
+            if (changed) {
+                snapshot = PromotionSnapshot.from(tracked);
+            }
+        }
+    }
+
+    @Override
+    public void unsuppressAll(Collection<String> shortCodes) {
+        if (shortCodes == null || shortCodes.isEmpty()) {
+            return;
+        }
+        synchronized (reconcileLock) {
+            for (String shortCode : shortCodes) {
+                if (shortCode != null && !shortCode.isBlank()) {
+                    suppressed.remove(shortCode);
+                }
+            }
+        }
     }
 
     private static boolean hasElapsed(Instant start, Instant now, Duration required) {

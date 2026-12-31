@@ -1,10 +1,14 @@
 package com.alksv1.campaignlink.redirect.cache;
 
 import com.alksv1.campaignlink.campaign.event.CampaignUpdatedEvent;
+import com.alksv1.campaignlink.hotkey.service.HotkeyPromotionManager;
+import com.alksv1.campaignlink.risk.event.CampaignRiskControlEvent;
+import com.alksv1.campaignlink.risk.service.CampaignBanRegistry;
 import com.alksv1.campaignlink.trackinglink.event.TrackingLinkStatusUpdatedEvent;
 import com.alksv1.campaignlink.trackinglink.service.TrackingLinkService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.event.TransactionPhase;
 import org.springframework.transaction.event.TransactionalEventListener;
@@ -36,6 +40,26 @@ public class RouteCacheInvalidationListener {
     private final TrackingLinkService trackingLinkService;
     private final RedisRouteCache redisRouteCache;
     private final LocalRouteCache localRouteCache;
+    private final CampaignBanRegistry campaignBanRegistry;
+    private final HotkeyPromotionManager hotkeyPromotionManager;
+
+    @Autowired
+    public RouteCacheInvalidationListener(
+            TrackingLinkService trackingLinkService,
+            RedisRouteCache redisRouteCache,
+            LocalRouteCache localRouteCache,
+            CampaignBanRegistry campaignBanRegistry,
+            HotkeyPromotionManager hotkeyPromotionManager
+    ) {
+        this.trackingLinkService = Objects.requireNonNull(trackingLinkService, "trackingLinkService must not be null");
+        this.redisRouteCache = Objects.requireNonNull(redisRouteCache, "redisRouteCache must not be null");
+        this.localRouteCache = Objects.requireNonNull(localRouteCache, "localRouteCache must not be null");
+        this.campaignBanRegistry = Objects.requireNonNull(campaignBanRegistry, "campaignBanRegistry must not be null");
+        this.hotkeyPromotionManager = Objects.requireNonNull(
+                hotkeyPromotionManager,
+                "hotkeyPromotionManager must not be null"
+        );
+    }
 
     public RouteCacheInvalidationListener(
             TrackingLinkService trackingLinkService,
@@ -45,6 +69,8 @@ public class RouteCacheInvalidationListener {
         this.trackingLinkService = Objects.requireNonNull(trackingLinkService, "trackingLinkService must not be null");
         this.redisRouteCache = Objects.requireNonNull(redisRouteCache, "redisRouteCache must not be null");
         this.localRouteCache = Objects.requireNonNull(localRouteCache, "localRouteCache must not be null");
+        this.campaignBanRegistry = null;
+        this.hotkeyPromotionManager = null;
     }
 
     /**
@@ -117,6 +143,128 @@ public class RouteCacheInvalidationListener {
                     event.campaignId(),
                     exception
             );
+        }
+    }
+
+    /**
+     * 活动风控封禁/解封事务提交后执行强制联动清理：
+     * <ul>
+     *   <li>封禁（{@code blocked=true}）：先写入双层封禁闸门（本机 0ms 立即拦截 + Redis 版本化 Lua 原子写入），
+     *       再按先 L2 后 L1 顺序强删全部短码缓存，并将短码移出且抑制 {@link HotkeyPromotionManager} 热点晋升态；</li>
+     *   <li>解封（{@code blocked=false}）：先写入更高 {@code banVersion} 的解封态（Redis + 本机），
+     *       再解除热点抑制并按先 L2 后 L1 顺序清理缓存以按需回源最新数据库状态。</li>
+     * </ul>
+     */
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    public void onCampaignRiskControl(CampaignRiskControlEvent event) {
+        if (event == null) {
+            return;
+        }
+        if (campaignBanRegistry != null) {
+            try {
+                if (event.blocked()) {
+                    campaignBanRegistry.recordBlock(
+                            event.campaignId(),
+                            event.banVersion(),
+                            event.reason(),
+                            event.occurredAt()
+                    );
+                } else {
+                    campaignBanRegistry.recordUnblock(
+                            event.campaignId(),
+                            event.banVersion(),
+                            event.occurredAt()
+                    );
+                }
+            } catch (RuntimeException exception) {
+                log.warn(
+                        "活动风控事件更新封禁闸门失败，已忽略并继续清理路由缓存: campaignId={}, blocked={}, banVersion={}",
+                        event.campaignId(),
+                        event.blocked(),
+                        event.banVersion(),
+                        exception
+                );
+            }
+        }
+
+        List<String> shortCodes;
+        try {
+            shortCodes = trackingLinkService.listShortCodesByCampaignId(event.campaignId());
+        } catch (RuntimeException exception) {
+            log.warn(
+                    "活动风控事件后查询短码列表失败，已跳过短码级强制清理（活动级封禁闸门仍已生效）: campaignId={}, blocked={}",
+                    event.campaignId(),
+                    event.blocked(),
+                    exception
+            );
+            return;
+        }
+        if (shortCodes == null || shortCodes.isEmpty()) {
+            return;
+        }
+
+        if (campaignBanRegistry != null) {
+            try {
+                if (event.blocked()) {
+                    campaignBanRegistry.registerBlockedShortCodes(event.campaignId(), shortCodes);
+                } else {
+                    campaignBanRegistry.clearBlockedShortCodes(shortCodes);
+                }
+            } catch (RuntimeException exception) {
+                log.warn(
+                        "活动风控事件更新短码封禁索引失败，已忽略: campaignId={}, blocked={}",
+                        event.campaignId(),
+                        event.blocked(),
+                        exception
+                );
+            }
+        }
+
+        if (!event.blocked() && hotkeyPromotionManager != null) {
+            try {
+                hotkeyPromotionManager.unsuppressAll(shortCodes);
+            } catch (RuntimeException exception) {
+                log.warn(
+                        "活动解封后解除热点晋升抑制失败，已忽略: campaignId={}",
+                        event.campaignId(),
+                        exception
+                );
+            }
+        }
+
+        try {
+            redisRouteCache.evictAll(shortCodes);
+        } catch (RuntimeException exception) {
+            log.warn(
+                    "活动风控事件后批量失效 L2 Redis 路由缓存失败，已忽略并继续清理 L1 本地缓存: campaignId={}, blocked={}",
+                    event.campaignId(),
+                    event.blocked(),
+                    exception
+            );
+        }
+
+        try {
+            localRouteCache.evictAll(shortCodes);
+        } catch (RuntimeException exception) {
+            log.warn(
+                    "活动风控事件后批量失效 L1 本地路由缓存失败，已忽略: campaignId={}, blocked={}",
+                    event.campaignId(),
+                    event.blocked(),
+                    exception
+            );
+        }
+
+        if (event.blocked() && hotkeyPromotionManager != null) {
+            try {
+                hotkeyPromotionManager.suppressAll(shortCodes);
+                hotkeyPromotionManager.evictAll(shortCodes);
+            } catch (RuntimeException exception) {
+                log.warn(
+                        "活动封禁后清理热点晋升状态失败，已忽略: campaignId={}",
+                        event.campaignId(),
+                        exception
+                );
+            }
         }
     }
 }
