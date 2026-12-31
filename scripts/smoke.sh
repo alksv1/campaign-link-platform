@@ -37,6 +37,29 @@ wait_for_campaign_stats() {
   return 1
 }
 
+wait_for_hotkey_sample() {
+  local expected_code="$1"
+  local min_count="${2:-1}"
+  local max_attempts="${3:-15}"
+  local interval_seconds="${4:-0.2}"
+  local hotkeys_body=""
+
+  for _ in $(seq 1 "${max_attempts}"); do
+    hotkeys_body=$(curl_with_timeout -fsS "${BASE_URL}/api/hotkeys?limit=5")
+    if printf '%s' "${hotkeys_body}" | jq -e \
+      --arg code "${expected_code}" \
+      --argjson min "${min_count}" \
+      '.enabled == true and (.hotkeys | type == "array") and any(.hotkeys[]; .shortCode == $code and .estimatedCount >= $min)' > /dev/null; then
+      echo "GET /api/hotkeys?limit=5 response: ${hotkeys_body}"
+      return 0
+    fi
+    sleep "${interval_seconds}"
+  done
+
+  echo "Timed out waiting for GET /api/hotkeys?limit=5 to include shortCode=${expected_code} with estimatedCount>=${min_count}. Last response: ${hotkeys_body}"
+  return 1
+}
+
 JAR_FILES=("${JAR_DIR}"/*.jar)
 if [ "${#JAR_FILES[@]}" -ne 1 ] || [ ! -f "${JAR_FILES[0]}" ]; then
   echo "Expected exactly one JAR in ${JAR_DIR}/, found:"
@@ -170,6 +193,7 @@ test "${SECOND_LOCATION_HEADER}" = "${TARGET_URL}"
 printf '%s' "${SECOND_CACHE_CONTROL_HEADER}" | grep -iq "no-store"
 
 wait_for_campaign_stats "${CREATED_ID}" 2 "douyin"
+wait_for_hotkey_sample "${SHORT_CODE}" 1
 
 # Verify L2 Redis cache invalidation after tracking link status write commit
 DISABLE_LINK_BODY=$(curl_with_timeout -fsS -X PATCH "${BASE_URL}/api/tracking-links/${LINK_ID}/status" \
@@ -265,7 +289,7 @@ fi
 
 grep -q "启动预热 Redis 布隆过滤器完成" "${APP_LOG}"
 
-if grep -E "WARN.*LocalRouteCache|ERROR.*LocalRouteCache|WARN.*RedisRouteCache|ERROR.*RedisRouteCache|WARN.*RouteCacheInvalidationListener|ERROR.*RouteCacheInvalidationListener|WARN.*RouteDistributedLock|ERROR.*RouteDistributedLock|WARN.*RouteBloomFilter|ERROR.*RouteBloomFilter|WARN.*RedisCircuitBreaker|ERROR.*RedisCircuitBreaker|WARN.*RouteDbBacksourceLimiter|ERROR.*RouteDbBacksourceLimiter|WARN.*RedirectServiceImpl|ERROR.*RedirectServiceImpl|WARN.*AsyncAggregatingClickEventRecorder|ERROR.*AsyncAggregatingClickEventRecorder|WARN.*StatsDegradationController|ERROR.*StatsDegradationController|WARN.*RocketMqClickBatchDispatcher|ERROR.*RocketMqClickBatchDispatcher|WARN.*ClickStatsRocketMqConsumer|ERROR.*ClickStatsRocketMqConsumer|WARN.*HeavyKeeperHotkeyDetector|ERROR.*HeavyKeeperHotkeyDetector|L2 Redis 路由缓存|L1 本地路由缓存|L1 路由缓存后台异步刷新|路由分布式锁|布隆过滤器失败|布隆过滤器中断|布隆过滤器返回异常|校验 Redis 布隆过滤器连通性失败|Redis 熔断器|MySQL 路由回源|路由回源限流|异步点击聚合队列已满|异步点击聚合批次落库失败|异步点击聚合器关闭等待超时|统计链路自动降级|统计链路处于 Level 2|序列化点击统计批次失败|发送点击统计批次到 RocketMQ|RocketMQ 发送点击统计批次返回非 SEND_OK|忽略无法反序列化的点击统计 RocketMQ 毒丸消息|消费点击统计批次落库失败|热点采样队列已满|热点探测器关闭等待超时" "${APP_LOG}"; then
+if grep -E "WARN.*LocalRouteCache|ERROR.*LocalRouteCache|WARN.*RedisRouteCache|ERROR.*RedisRouteCache|WARN.*RouteCacheInvalidationListener|ERROR.*RouteCacheInvalidationListener|WARN.*RouteDistributedLock|ERROR.*RouteDistributedLock|WARN.*RouteBloomFilter|ERROR.*RouteBloomFilter|WARN.*RedisCircuitBreaker|ERROR.*RedisCircuitBreaker|WARN.*RouteDbBacksourceLimiter|ERROR.*RouteDbBacksourceLimiter|WARN.*RedirectServiceImpl|ERROR.*RedirectServiceImpl|WARN.*AsyncAggregatingClickEventRecorder|ERROR.*AsyncAggregatingClickEventRecorder|WARN.*StatsDegradationController|ERROR.*StatsDegradationController|WARN.*RocketMqClickBatchDispatcher|ERROR.*RocketMqClickBatchDispatcher|WARN.*ClickStatsRocketMqConsumer|ERROR.*ClickStatsRocketMqConsumer|WARN.*HeavyKeeperHotkeyDetector|ERROR.*HeavyKeeperHotkeyDetector|WARN.*DefaultHotkeyPromotionManager|ERROR.*DefaultHotkeyPromotionManager|L2 Redis 路由缓存|L1 本地路由缓存|L1 路由缓存后台异步刷新|路由分布式锁|布隆过滤器失败|布隆过滤器中断|布隆过滤器返回异常|校验 Redis 布隆过滤器连通性失败|Redis 熔断器|MySQL 路由回源|路由回源限流|异步点击聚合队列已满|异步点击聚合批次落库失败|异步点击聚合器关闭等待超时|统计链路自动降级|统计链路处于 Level 2|序列化点击统计批次失败|发送点击统计批次到 RocketMQ|RocketMQ 发送点击统计批次返回非 SEND_OK|忽略无法反序列化的点击统计 RocketMQ 毒丸消息|消费点击统计批次落库失败|热点采样队列已满|热点探测器关闭等待超时" "${APP_LOG}"; then
   echo "Unexpected route cache, Bloom filter, distributed lock, Redis circuit breaker, DB backsource limiter, async click aggregator, RocketMQ, or hotkey detector warning/error found in application log!"
   exit 1
 fi

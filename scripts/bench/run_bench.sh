@@ -39,6 +39,7 @@ STATS_SECTION_FILE=""
 TELEMETRY_SECTION_FILE=""
 RESILIENCE_SECTION_FILE=""
 STATS_PIPELINE_SECTION_FILE=""
+HOTKEY_SECTION_FILE=""
 FAULT_TIMELINE_SECTION_FILE=""
 MQ_FAULT_TIMELINE_SECTION_FILE=""
 BREAKDOWN_WAVE_FILE=""
@@ -55,7 +56,7 @@ Options:
   --codes-file <path>          Path to seeded short codes file (default: short_codes.txt)
   --meta-file <path>           Optional path to seed_meta.json with campaign_id and hotLinks
   --cache-profile <name>       Cache/stats profile label recorded in summary report (default: default)
-  --scenarios <list>           Comma-separated scenarios: uniform,hotkey,penetration,breakdown,redis-outage,mq-outage
+  --scenarios <list>           Comma-separated scenarios: uniform,hotkey,zipf,penetration,breakdown,redis-outage,mq-outage
                                (default: uniform,hotkey)
   --threads <n>                wrk threads (default: 4)
   --connections <n>            wrk concurrent connections (default: 100)
@@ -256,7 +257,7 @@ HAS_MQ_OUTAGE="false"
 for raw_scenario in "${SCENARIO_LIST[@]}"; do
   scenario="$(printf '%s' "${raw_scenario}" | tr -d '[:space:]')"
   case "${scenario}" in
-    uniform|hotkey|penetration|breakdown) ;;
+    uniform|hotkey|zipf|penetration|breakdown) ;;
     redis-outage)
       HAS_REDIS_OUTAGE="true"
       ;;
@@ -264,7 +265,7 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
       HAS_MQ_OUTAGE="true"
       ;;
     *)
-      echo "Error: unsupported scenario '${scenario}'. Allowed: uniform, hotkey, penetration, breakdown, redis-outage, mq-outage." >&2
+      echo "Error: unsupported scenario '${scenario}'. Allowed: uniform, hotkey, zipf, penetration, breakdown, redis-outage, mq-outage." >&2
       exit 1
       ;;
   esac
@@ -347,6 +348,9 @@ cleanup() {
   fi
   if [ -n "${STATS_PIPELINE_SECTION_FILE}" ]; then
     rm -f "${STATS_PIPELINE_SECTION_FILE}"
+  fi
+  if [ -n "${HOTKEY_SECTION_FILE}" ]; then
+    rm -f "${HOTKEY_SECTION_FILE}"
   fi
   if [ -n "${FAULT_TIMELINE_SECTION_FILE}" ]; then
     rm -f "${FAULT_TIMELINE_SECTION_FILE}"
@@ -1003,6 +1007,78 @@ capture_stats_pipeline_metrics() {
     "${bp_app}" "${bp_dup}" "${bp_emp}" "${bp_clicks}"
 }
 
+capture_hotkey_metrics() {
+  local s_enq s_qfull s_skip s_shut
+  local decays
+  local t_c2h t_h2cool t_cool2h t_cool2c
+  local active_cnt cooling_cnt top1_cnt l1_promos
+
+  s_enq="$(query_actuator_metric "campaignlink.hotkey.samples" "result:enqueued")"
+  s_qfull="$(query_actuator_metric "campaignlink.hotkey.samples" "result:dropped_queue_full")"
+  s_skip="$(query_actuator_metric "campaignlink.hotkey.samples" "result:skipped_sampling")"
+  s_shut="$(query_actuator_metric "campaignlink.hotkey.samples" "result:dropped_shutdown")"
+  decays="$(query_actuator_metric "campaignlink.hotkey.decays")"
+
+  t_c2h="$(query_actuator_metric "campaignlink.hotkey.transitions" "from:cold" "to:hot_l1")"
+  t_h2cool="$(query_actuator_metric "campaignlink.hotkey.transitions" "from:hot_l1" "to:cooling")"
+  t_cool2h="$(query_actuator_metric "campaignlink.hotkey.transitions" "from:cooling" "to:hot_l1")"
+  t_cool2c="$(query_actuator_metric "campaignlink.hotkey.transitions" "from:cooling" "to:cold")"
+
+  active_cnt="$(query_actuator_metric "campaignlink.hotkey.active.count")"
+  cooling_cnt="$(query_actuator_metric "campaignlink.hotkey.cooling.count")"
+  top1_cnt="$(query_actuator_metric "campaignlink.hotkey.top1.count")"
+  l1_promos="$(query_actuator_metric "campaignlink.hotkey.l1.promotions")"
+
+  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
+    "${s_enq}" "${s_qfull}" "${s_skip}" "${s_shut}" \
+    "${decays}" \
+    "${t_c2h}" "${t_h2cool}" "${t_cool2h}" "${t_cool2c}" \
+    "${active_cnt}" "${cooling_cnt}" "${top1_cnt}" "${l1_promos}"
+}
+
+query_top_hotkeys_summary() {
+  local limit="${1:-3}"
+  if ! command -v curl >/dev/null 2>&1; then
+    printf 'N/A'
+    return 0
+  fi
+  local base="${BASE_URL%/}"
+  local payload
+  payload="$(curl -fsS --connect-timeout 2 --max-time 3 "${base}/api/hotkeys?limit=${limit}" 2>/dev/null || true)"
+  if [ -z "${payload}" ]; then
+    printf 'N/A'
+    return 0
+  fi
+  if command -v jq >/dev/null 2>&1; then
+    local parsed
+    parsed="$(printf '%s' "${payload}" | jq -r \
+      'if (.hotkeys | type) != "array" then "N/A" elif (.hotkeys | length) == 0 then "none" else (.hotkeys | map("\(.shortCode)(\(.estimatedCount),\(.state))") | join(", ")) end' \
+      2>/dev/null | tr -d '\r' || true)"
+    printf '%s' "${parsed:-N/A}"
+    return 0
+  fi
+  if [ -n "${PYTHON_BIN}" ]; then
+    local parsed
+    parsed="$("${PYTHON_BIN}" -c '
+import json, sys
+try:
+    data = json.loads(sys.stdin.read())
+    items = data.get("hotkeys")
+    if not isinstance(items, list):
+        print("N/A")
+    elif not items:
+        print("none")
+    else:
+        print(", ".join(f"{it.get(\"shortCode\",\"?\")}({it.get(\"estimatedCount\",0)},{it.get(\"state\",\"?\")})" for it in items))
+except Exception:
+    print("N/A")
+' <<< "${payload}" 2>/dev/null | tr -d '\r' || true)"
+    printf '%s' "${parsed:-N/A}"
+    return 0
+  fi
+  printf 'N/A'
+}
+
 wait_for_stats_pipeline_settle() {
   local max_wait_sec="${1:-10}"
   local min_wait_sec="${2:-2}"
@@ -1290,6 +1366,15 @@ format_degradation_level() {
   esac
 }
 
+format_int_gauge() {
+  local raw="$1"
+  if ! is_number "${raw}"; then
+    printf 'N/A'
+    return 0
+  fi
+  awk -v v="${raw}" 'BEGIN { printf "%.0f", v }'
+}
+
 format_tuple() {
   local all_na="true"
   local val
@@ -1341,6 +1426,7 @@ STATS_SECTION_FILE="${OUTPUT_DIR}/.stats_section.md"
 TELEMETRY_SECTION_FILE="${OUTPUT_DIR}/.telemetry_section.md"
 RESILIENCE_SECTION_FILE="${OUTPUT_DIR}/.resilience_section.md"
 STATS_PIPELINE_SECTION_FILE="${OUTPUT_DIR}/.stats_pipeline_section.md"
+HOTKEY_SECTION_FILE="${OUTPUT_DIR}/.hotkey_section.md"
 FAULT_TIMELINE_SECTION_FILE="${OUTPUT_DIR}/.fault_timeline_section.md"
 MQ_FAULT_TIMELINE_SECTION_FILE="${OUTPUT_DIR}/.mq_fault_timeline_section.md"
 RUN_TIMESTAMP_UTC="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
@@ -1350,6 +1436,7 @@ CAMPAIGN_ID="$(extract_campaign_id)"
 : > "${TELEMETRY_SECTION_FILE}"
 : > "${RESILIENCE_SECTION_FILE}"
 : > "${STATS_PIPELINE_SECTION_FILE}"
+: > "${HOTKEY_SECTION_FILE}"
 : > "${FAULT_TIMELINE_SECTION_FILE}"
 : > "${MQ_FAULT_TIMELINE_SECTION_FILE}"
 
@@ -1489,6 +1576,7 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   METRICS_BEFORE="$(capture_cache_metrics)"
   RESILIENCE_BEFORE="$(capture_resilience_metrics)"
   STATS_PIPELINE_BEFORE="$(capture_stats_pipeline_metrics)"
+  HOTKEY_BEFORE="$(capture_hotkey_metrics)"
   CAMPAIGN_CLICKS_BEFORE="$(query_campaign_total_clicks "${CAMPAIGN_ID}")"
   echo "[${SCENARIO}] Pre-run counters: MySQL Questions=${MYSQL_Q_BEFORE:-N/A}, Com_select=${MYSQL_SELECT_BEFORE:-N/A}, Com_insert=${MYSQL_INSERT_BEFORE:-N/A}, Redis commands=${REDIS_BEFORE:-N/A}, Campaign clicks=${CAMPAIGN_CLICKS_BEFORE:-N/A}"
 
@@ -1697,6 +1785,8 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   METRICS_AFTER="$(capture_cache_metrics)"
   RESILIENCE_AFTER="$(capture_resilience_metrics)"
   STATS_PIPELINE_AFTER="$(capture_stats_pipeline_metrics)"
+  HOTKEY_AFTER="$(capture_hotkey_metrics)"
+  TOP_HOTKEYS_SUMMARY="$(query_top_hotkeys_summary 3)"
   CAMPAIGN_CLICKS_AFTER="$(query_campaign_total_clicks "${CAMPAIGN_ID}")"
   echo "[${SCENARIO}] Post-run counters: MySQL Questions=${MYSQL_Q_AFTER:-N/A}, Com_select=${MYSQL_SELECT_AFTER:-N/A}, Com_insert=${MYSQL_INSERT_AFTER:-N/A}, Redis commands=${REDIS_AFTER:-N/A}, Campaign clicks=${CAMPAIGN_CLICKS_AFTER:-N/A}"
 
@@ -1812,6 +1902,35 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   D_BP_EMP="$(calc_delta "${B_BP_EMP}" "${A_BP_EMP}")"
   D_BP_CLICKS="$(calc_delta "${B_BP_CLICKS}" "${A_BP_CLICKS}")"
   D_CAMPAIGN_CLICKS="$(calc_delta "${CAMPAIGN_CLICKS_BEFORE}" "${CAMPAIGN_CLICKS_AFTER}")"
+
+  IFS='|' read -r \
+    B_HK_ENQ B_HK_QFULL B_HK_SKIP B_HK_SHUT \
+    B_HK_DECAYS \
+    B_HK_C2H B_HK_H2COOL B_HK_COOL2H B_HK_COOL2C \
+    _B_HK_ACTIVE _B_HK_COOLING _B_HK_TOP1 B_HK_L1_PROMO <<< "${HOTKEY_BEFORE}"
+  IFS='|' read -r \
+    A_HK_ENQ A_HK_QFULL A_HK_SKIP A_HK_SHUT \
+    A_HK_DECAYS \
+    A_HK_C2H A_HK_H2COOL A_HK_COOL2H A_HK_COOL2C \
+    A_HK_ACTIVE A_HK_COOLING A_HK_TOP1 A_HK_L1_PROMO <<< "${HOTKEY_AFTER}"
+
+  D_HK_ENQ="$(calc_delta "${B_HK_ENQ}" "${A_HK_ENQ}")"
+  D_HK_QFULL="$(calc_delta "${B_HK_QFULL}" "${A_HK_QFULL}")"
+  D_HK_SKIP="$(calc_delta "${B_HK_SKIP}" "${A_HK_SKIP}")"
+  D_HK_SHUT="$(calc_delta "${B_HK_SHUT}" "${A_HK_SHUT}")"
+  D_HK_DECAYS="$(calc_delta "${B_HK_DECAYS}" "${A_HK_DECAYS}")"
+  D_HK_C2H="$(calc_delta "${B_HK_C2H}" "${A_HK_C2H}")"
+  D_HK_H2COOL="$(calc_delta "${B_HK_H2COOL}" "${A_HK_H2COOL}")"
+  D_HK_COOL2H="$(calc_delta "${B_HK_COOL2H}" "${A_HK_COOL2H}")"
+  D_HK_COOL2C="$(calc_delta "${B_HK_COOL2C}" "${A_HK_COOL2C}")"
+  D_HK_L1_PROMO="$(calc_delta "${B_HK_L1_PROMO}" "${A_HK_L1_PROMO}")"
+  HK_ACTIVE_END="$(format_int_gauge "${A_HK_ACTIVE}")"
+  HK_COOLING_END="$(format_int_gauge "${A_HK_COOLING}")"
+  HK_TOP1_END="$(format_int_gauge "${A_HK_TOP1}")"
+
+  HK_SAMPLES_SUMMARY="$(format_tuple "${D_HK_ENQ}" "${D_HK_QFULL}" "${D_HK_SKIP}" "${D_HK_SHUT}")"
+  HK_TRANSITIONS_SUMMARY="$(format_tuple "${D_HK_C2H}" "${D_HK_H2COOL}" "${D_HK_COOL2H}" "${D_HK_COOL2C}")"
+  HK_ACTIVE_COOLING_SUMMARY="$(format_tuple "${HK_ACTIVE_END}" "${HK_COOLING_END}")"
 
   ASYNC_EVENTS_SUMMARY="$(format_tuple "${D_EV_ENQ}" "${D_EV_QFULL}" "${D_EV_SHED}" "${D_EV_SHUT}")"
   FLUSHES_SUMMARY="$(format_tuple "${D_FL_OK}" "${D_FL_FAIL}")"
@@ -1948,6 +2067,16 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
     "${D_BP_CLICKS}" \
     "${D_CAMPAIGN_CLICKS}" >> "${STATS_PIPELINE_SECTION_FILE}"
 
+  printf '| `%s` | %s | %s | %s | %s | %s | %s | %s |\n' \
+    "${SCENARIO}" \
+    "${HK_SAMPLES_SUMMARY}" \
+    "${D_HK_DECAYS}" \
+    "${HK_TRANSITIONS_SUMMARY}" \
+    "${HK_ACTIVE_COOLING_SUMMARY}" \
+    "${HK_TOP1_END}" \
+    "${D_HK_L1_PROMO}" \
+    "${TOP_HOTKEYS_SUMMARY}" >> "${HOTKEY_SECTION_FILE}"
+
   if [ "${SCENARIO}" = "mq-outage" ]; then
     MQ_DRILL_FAIL_REASONS=()
     if [ "${MQ_PAUSE_STATUS}" != "ok (paused=true)" ]; then
@@ -2051,6 +2180,11 @@ done
   printf '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n'
   cat "${STATS_PIPELINE_SECTION_FILE}"
 
+  printf '\n## v0.5.0 Hotkey Detection & Auto-Promotion Telemetry\n\n'
+  printf '| Scenario | Hotkey Samples (enq / qfull / skip / shut) | Decays | State Transitions (C->H / H->Cool / Cool->H / Cool->C) | Active / Cooling End | Top1 Count End | L1 Hot Promotions | Top Detected Hotkeys |\n'
+  printf '| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n'
+  cat "${HOTKEY_SECTION_FILE}"
+
   if [ -s "${FAULT_TIMELINE_SECTION_FILE}" ]; then
     printf '\n## Fault Injection Timeline (`redis-outage`)\n\n'
     printf '| Redis Container | Fault Delay | Fault Duration | Recovery Window | Measurement Start | Redis Paused | Redis Unpaused | Measurement End | Drill Validation |\n'
@@ -2069,7 +2203,7 @@ done
   cat "${STATS_SECTION_FILE}"
 
   printf '## Notes\n\n'
-  printf -- '- For `uniform`, `hotkey`, `breakdown`, and `mq-outage`, expected HTTP status is `302`; `Unexpected Errors = 404 + 410 + 503 + 5xx(non-503) + other + socket_errors`.\n'
+  printf -- '- For `uniform`, `hotkey`, `zipf`, `breakdown`, and `mq-outage`, expected HTTP status is `302`; `Unexpected Errors = 404 + 410 + 503 + 5xx(non-503) + other + socket_errors`.\n'
   printf -- '- For `penetration`, expected HTTP statuses are `VALID_302` (90%% valid codes) and `MISSING_404` (10%% synthetic missing codes); `Unexpected Errors = VALID_404 + MISSING_302 + 410 + 503 + 5xx(non-503) + other + socket_errors`.\n'
   printf -- '- For `redis-outage`, warmup hits only the top `HOT_COUNT` codes (default `50`) so cold tail codes remain uncached in L1; `VALID_302` (warmed hot set & valid cold links), `MISSING_404` (synthetic missing codes), and `VALID_503`/`MISSING_503` (controlled DB backsource load shedding) are tracked separately from `Unexpected Errors = VALID_404 + MISSING_302 + 410 + 5xx(non-503) + other + socket_errors`.\n'
   printf -- '- For `mq-outage`, `rocketmq-broker` is paused mid-run (`docker pause`) and unpaused after `--fault-duration` seconds; Drill Validation requires `Unexpected Errors == 0`, `mq_produce_failed >= 3`, `degradation_to_level2 >= 1`, `dropped_degraded > 0`, `degradation_level_end == LEVEL_0`, `mq_consume_applied > 0`, and `campaign_stats_delta > 0` after up to 10s post-run catch-up.\n'
@@ -2077,14 +2211,15 @@ done
   printf -- '- `L1 Hit Rate` counts `(fresh + stale) / (fresh + stale + miss)` on `v0.3.0+` images (falling back cleanly to `fresh / (fresh + miss)` when `result:stale_hit` is unavailable on older `v0.2.0` images).\n'
   printf -- '- `MySQL QPS`, `MySQL SELECT/s`, and `MySQL INSERT/s` are computed from `SHOW GLOBAL STATUS` deltas (`Questions`, `Com_select`, `Com_insert`) divided by `--duration`.\n'
   printf -- '- `Redis OPS` is computed from `INFO stats` (`total_commands_processed`) delta divided by `--duration`.\n'
-  printf -- '- `Cache & Coalescing Telemetry`, `v0.3.0 Resilience & Protection Telemetry`, and `v0.4.0 Async Stats & RocketMQ Pipeline Telemetry` report Micrometer counter deltas (plus end-of-scenario gauges and `GET /api/campaigns/{id}/stats` click delta) from `/actuator/metrics/*`; older images without a meter or tag gracefully display `N/A`.\n'
+  printf -- '- `Cache & Coalescing Telemetry`, `v0.3.0 Resilience & Protection Telemetry`, `v0.4.0 Async Stats & RocketMQ Pipeline Telemetry`, and `v0.5.0 Hotkey Detection & Auto-Promotion Telemetry` report Micrometer counter deltas (plus end-of-scenario gauges, `GET /api/campaigns/{id}/stats` click delta, and `GET /api/hotkeys?limit=3`) from `/actuator/metrics/*`; older images without a meter, tag, or endpoint gracefully display `N/A`.\n'
 } >> "${SUMMARY_FILE}"
 
-rm -f "${STATS_SECTION_FILE}" "${TELEMETRY_SECTION_FILE}" "${RESILIENCE_SECTION_FILE}" "${STATS_PIPELINE_SECTION_FILE}" "${FAULT_TIMELINE_SECTION_FILE}" "${MQ_FAULT_TIMELINE_SECTION_FILE}"
+rm -f "${STATS_SECTION_FILE}" "${TELEMETRY_SECTION_FILE}" "${RESILIENCE_SECTION_FILE}" "${STATS_PIPELINE_SECTION_FILE}" "${HOTKEY_SECTION_FILE}" "${FAULT_TIMELINE_SECTION_FILE}" "${MQ_FAULT_TIMELINE_SECTION_FILE}"
 STATS_SECTION_FILE=""
 TELEMETRY_SECTION_FILE=""
 RESILIENCE_SECTION_FILE=""
 STATS_PIPELINE_SECTION_FILE=""
+HOTKEY_SECTION_FILE=""
 FAULT_TIMELINE_SECTION_FILE=""
 MQ_FAULT_TIMELINE_SECTION_FILE=""
 

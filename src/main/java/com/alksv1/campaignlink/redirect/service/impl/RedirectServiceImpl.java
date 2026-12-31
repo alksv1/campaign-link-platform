@@ -1,5 +1,8 @@
 package com.alksv1.campaignlink.redirect.service.impl;
 
+import com.alksv1.campaignlink.hotkey.config.HotkeyProperties;
+import com.alksv1.campaignlink.hotkey.service.HotkeyDetector;
+import com.alksv1.campaignlink.hotkey.service.HotkeyPromotionManager;
 import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RedisCircuitBreaker;
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
@@ -51,6 +54,9 @@ public class RedirectServiceImpl implements RedirectService {
     private final RouteDbBacksourceLimiter routeDbBacksourceLimiter;
     private final RedisCircuitBreaker redisCircuitBreaker;
     private final Executor l1RefreshExecutor;
+    private final HotkeyDetector hotkeyDetector;
+    private final HotkeyPromotionManager hotkeyPromotionManager;
+    private final HotkeyProperties hotkeyProperties;
     private final Clock clock;
     private final BackoffSleeper backoffSleeper;
 
@@ -74,6 +80,9 @@ public class RedirectServiceImpl implements RedirectService {
             RouteDbBacksourceLimiter routeDbBacksourceLimiter,
             RedisCircuitBreaker redisCircuitBreaker,
             @Qualifier(RedirectConfig.L1_REFRESH_EXECUTOR_BEAN) Executor l1RefreshExecutor,
+            HotkeyDetector hotkeyDetector,
+            HotkeyPromotionManager hotkeyPromotionManager,
+            HotkeyProperties hotkeyProperties,
             MeterRegistry meterRegistry,
             Clock clock
     ) {
@@ -87,6 +96,9 @@ public class RedirectServiceImpl implements RedirectService {
                 routeDbBacksourceLimiter,
                 redisCircuitBreaker,
                 l1RefreshExecutor,
+                hotkeyDetector,
+                hotkeyPromotionManager,
+                hotkeyProperties,
                 meterRegistry,
                 clock,
                 Thread::sleep
@@ -104,8 +116,116 @@ public class RedirectServiceImpl implements RedirectService {
             RedisCircuitBreaker redisCircuitBreaker,
             Executor l1RefreshExecutor,
             MeterRegistry meterRegistry,
+            Clock clock
+    ) {
+        this(
+                routeSnapshotMapper,
+                localRouteCache,
+                routeBloomFilter,
+                redisRouteCache,
+                routeSingleflight,
+                routeDistributedLock,
+                routeDbBacksourceLimiter,
+                redisCircuitBreaker,
+                l1RefreshExecutor,
+                null,
+                null,
+                HotkeyProperties.defaults(),
+                meterRegistry,
+                clock,
+                Thread::sleep,
+                false
+        );
+    }
+
+    public RedirectServiceImpl(
+            RouteSnapshotMapper routeSnapshotMapper,
+            LocalRouteCache localRouteCache,
+            RouteBloomFilter routeBloomFilter,
+            RedisRouteCache redisRouteCache,
+            RouteSingleflight routeSingleflight,
+            RouteDistributedLock routeDistributedLock,
+            RouteDbBacksourceLimiter routeDbBacksourceLimiter,
+            RedisCircuitBreaker redisCircuitBreaker,
+            Executor l1RefreshExecutor,
+            MeterRegistry meterRegistry,
             Clock clock,
             BackoffSleeper backoffSleeper
+    ) {
+        this(
+                routeSnapshotMapper,
+                localRouteCache,
+                routeBloomFilter,
+                redisRouteCache,
+                routeSingleflight,
+                routeDistributedLock,
+                routeDbBacksourceLimiter,
+                redisCircuitBreaker,
+                l1RefreshExecutor,
+                null,
+                null,
+                HotkeyProperties.defaults(),
+                meterRegistry,
+                clock,
+                backoffSleeper,
+                false
+        );
+    }
+
+    public RedirectServiceImpl(
+            RouteSnapshotMapper routeSnapshotMapper,
+            LocalRouteCache localRouteCache,
+            RouteBloomFilter routeBloomFilter,
+            RedisRouteCache redisRouteCache,
+            RouteSingleflight routeSingleflight,
+            RouteDistributedLock routeDistributedLock,
+            RouteDbBacksourceLimiter routeDbBacksourceLimiter,
+            RedisCircuitBreaker redisCircuitBreaker,
+            Executor l1RefreshExecutor,
+            HotkeyDetector hotkeyDetector,
+            HotkeyPromotionManager hotkeyPromotionManager,
+            HotkeyProperties hotkeyProperties,
+            MeterRegistry meterRegistry,
+            Clock clock,
+            BackoffSleeper backoffSleeper
+    ) {
+        this(
+                routeSnapshotMapper,
+                localRouteCache,
+                routeBloomFilter,
+                redisRouteCache,
+                routeSingleflight,
+                routeDistributedLock,
+                routeDbBacksourceLimiter,
+                redisCircuitBreaker,
+                l1RefreshExecutor,
+                hotkeyDetector,
+                hotkeyPromotionManager,
+                hotkeyProperties,
+                meterRegistry,
+                clock,
+                backoffSleeper,
+                true
+        );
+    }
+
+    private RedirectServiceImpl(
+            RouteSnapshotMapper routeSnapshotMapper,
+            LocalRouteCache localRouteCache,
+            RouteBloomFilter routeBloomFilter,
+            RedisRouteCache redisRouteCache,
+            RouteSingleflight routeSingleflight,
+            RouteDistributedLock routeDistributedLock,
+            RouteDbBacksourceLimiter routeDbBacksourceLimiter,
+            RedisCircuitBreaker redisCircuitBreaker,
+            Executor l1RefreshExecutor,
+            HotkeyDetector hotkeyDetector,
+            HotkeyPromotionManager hotkeyPromotionManager,
+            HotkeyProperties hotkeyProperties,
+            MeterRegistry meterRegistry,
+            Clock clock,
+            BackoffSleeper backoffSleeper,
+            boolean requireHotkeyComponents
     ) {
         this.routeSnapshotMapper = Objects.requireNonNull(routeSnapshotMapper, "routeSnapshotMapper must not be null");
         this.localRouteCache = Objects.requireNonNull(localRouteCache, "localRouteCache must not be null");
@@ -119,6 +239,13 @@ public class RedirectServiceImpl implements RedirectService {
         );
         this.redisCircuitBreaker = Objects.requireNonNull(redisCircuitBreaker, "redisCircuitBreaker must not be null");
         this.l1RefreshExecutor = Objects.requireNonNull(l1RefreshExecutor, "l1RefreshExecutor must not be null");
+        this.hotkeyDetector = requireHotkeyComponents
+                ? Objects.requireNonNull(hotkeyDetector, "hotkeyDetector must not be null")
+                : hotkeyDetector;
+        this.hotkeyPromotionManager = requireHotkeyComponents
+                ? Objects.requireNonNull(hotkeyPromotionManager, "hotkeyPromotionManager must not be null")
+                : hotkeyPromotionManager;
+        this.hotkeyProperties = Objects.requireNonNull(hotkeyProperties, "hotkeyProperties must not be null");
         Objects.requireNonNull(meterRegistry, "meterRegistry must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
         this.backoffSleeper = Objects.requireNonNull(backoffSleeper, "backoffSleeper must not be null");
@@ -149,6 +276,9 @@ public class RedirectServiceImpl implements RedirectService {
      */
     @Override
     public RedirectTarget resolve(String shortCode) {
+        if (hotkeyDetector != null && shortCode != null && !shortCode.isBlank()) {
+            hotkeyDetector.recordAccess(shortCode);
+        }
         LocalRouteCache.LookupResult lookupResult = localRouteCache.lookup(shortCode);
         RouteSnapshot snapshot = switch (lookupResult.status()) {
             case FRESH_HIT -> lookupResult.snapshot();
@@ -254,7 +384,7 @@ public class RedirectServiceImpl implements RedirectService {
         long generation = resolveGeneration(fixedGeneration);
         Optional<RouteSnapshot> cached = redisRouteCache.get(shortCode);
         if (cached.isPresent()) {
-            boolean l1Written = localRouteCache.putIfUnchanged(cached.get(), generation);
+            boolean l1Written = writeToLocalRouteCache(cached.get(), generation);
             return new RouteLoadResult(cached.get(), l1Written);
         }
         // L2 Redis 缓存已关闭时跳过跨实例分布式锁：持锁回源不会回填共享 L2，
@@ -282,7 +412,7 @@ public class RedirectServiceImpl implements RedirectService {
             long lockedGeneration = resolveGeneration(fixedGeneration);
             Optional<RouteSnapshot> doubleChecked = redisRouteCache.get(shortCode);
             if (doubleChecked.isPresent()) {
-                boolean l1Written = localRouteCache.putIfUnchanged(doubleChecked.get(), lockedGeneration);
+                boolean l1Written = writeToLocalRouteCache(doubleChecked.get(), lockedGeneration);
                 return new RouteLoadResult(doubleChecked.get(), l1Written);
             }
             return loadFromDatabaseAndPopulateCaches(shortCode, lockedGeneration);
@@ -313,7 +443,7 @@ public class RedirectServiceImpl implements RedirectService {
             long retryGeneration = resolveGeneration(fixedGeneration);
             Optional<RouteSnapshot> doubleChecked = redisRouteCache.get(shortCode);
             if (doubleChecked.isPresent()) {
-                boolean l1Written = localRouteCache.putIfUnchanged(doubleChecked.get(), retryGeneration);
+                boolean l1Written = writeToLocalRouteCache(doubleChecked.get(), retryGeneration);
                 return new RouteLoadResult(doubleChecked.get(), l1Written);
             }
 
@@ -351,8 +481,23 @@ public class RedirectServiceImpl implements RedirectService {
 
         // 先回填共享 L2 Redis，再按失效代次条件回填本机 L1 Caffeine，与写失效“先删 L2 再删 L1”的层级顺序保持一致
         redisRouteCache.put(snapshot);
-        boolean l1Written = localRouteCache.putIfUnchanged(snapshot, generation);
+        boolean l1Written = writeToLocalRouteCache(snapshot, generation);
         return new RouteLoadResult(snapshot, l1Written);
+    }
+
+    private boolean writeToLocalRouteCache(RouteSnapshot snapshot, long expectedGeneration) {
+        if (hotkeyPromotionManager != null && hotkeyPromotionManager.isHot(snapshot.shortCode())) {
+            boolean written = localRouteCache.putIfUnchanged(
+                    snapshot,
+                    expectedGeneration,
+                    hotkeyProperties.hotL1LogicalTtlSeconds()
+            );
+            if (written) {
+                hotkeyPromotionManager.recordL1HotPromotion();
+            }
+            return written;
+        }
+        return localRouteCache.putIfUnchanged(snapshot, expectedGeneration);
     }
 
     private long resolveGeneration(Long fixedGeneration) {

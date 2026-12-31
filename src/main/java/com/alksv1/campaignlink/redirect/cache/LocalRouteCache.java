@@ -159,6 +159,26 @@ public class LocalRouteCache {
      * @return {@code true} 表示代次未变且已写入 L1（同时刷新逻辑过期与物理过期时间）；{@code false} 表示未启用、快照无效或中途发生过写失效已放弃回填
      */
     public boolean putIfUnchanged(RouteSnapshot snapshot, long expectedGeneration) {
+        return putIfUnchanged(snapshot, expectedGeneration, null);
+    }
+
+    /**
+     * 仅在失效代次未发生变化时回填或刷新 L1 缓存（支持热点短码按需覆盖更长的逻辑过期 TTL）。
+     *
+     * <p>当开启逻辑过期且 {@code logicalTtlSecondsOverride} 严格大于默认 {@code ttlSeconds} 时，
+     * 将有效逻辑 TTL 钳制在 Caffeine 物理过期窗口（{@code ttlSeconds + staleTtlSeconds}）以内并叠加正常随机抖动，
+     * 绝不超过物理过期上限；同时完整保留 {@code invalidationGeneration} 写失效强硬删除不变量。</p>
+     *
+     * @param snapshot                  从 L2 或 MySQL 加载到的路由快照
+     * @param expectedGeneration        访问 L2/MySQL 或触发后台刷新前采样的失效代次
+     * @param logicalTtlSecondsOverride 可选的热点延长逻辑 TTL（秒）；为 {@code null} 或不大于默认值时按常规逻辑 TTL 写入
+     * @return {@code true} 表示代次未变且已写入 L1；{@code false} 表示未启用、快照无效或中途发生过写失效已放弃回填
+     */
+    public boolean putIfUnchanged(
+            RouteSnapshot snapshot,
+            long expectedGeneration,
+            Long logicalTtlSecondsOverride
+    ) {
         if (!properties.enabled() || snapshot == null || snapshot.shortCode() == null || snapshot.shortCode().isBlank()) {
             return false;
         }
@@ -167,7 +187,9 @@ public class LocalRouteCache {
                 backfillSkippedCounter.increment();
                 return false;
             }
-            long logicalExpireAtNanos = properties.logicalExpireEnabled() ? computeLogicalExpireAtNanos() : 0L;
+            long logicalExpireAtNanos = properties.logicalExpireEnabled()
+                    ? computeLogicalExpireAtNanos(logicalTtlSecondsOverride)
+                    : 0L;
             cache.put(snapshot.shortCode(), new LocalRouteEntry(snapshot, logicalExpireAtNanos));
             return true;
         }
@@ -222,11 +244,20 @@ public class LocalRouteCache {
         cache.cleanUp();
     }
 
-    private long computeLogicalExpireAtNanos() {
+    private long computeLogicalExpireAtNanos(Long logicalTtlSecondsOverride) {
         long maxJitterSeconds = properties.logicalTtlJitterSeconds();
         long rawJitter = maxJitterSeconds > 0 ? jitterSecondsProvider.applyAsLong(maxJitterSeconds) : 0L;
         long clampedJitter = Math.max(0L, Math.min(rawJitter, maxJitterSeconds));
-        long logicalTtlSeconds = Math.addExact(properties.ttlSeconds(), clampedJitter);
+
+        long defaultLogicalTtl = properties.ttlSeconds();
+        if (logicalTtlSecondsOverride != null && logicalTtlSecondsOverride > defaultLogicalTtl) {
+            long physicalTtlSeconds = properties.physicalTtlSeconds();
+            long clampedBase = Math.min(logicalTtlSecondsOverride, physicalTtlSeconds);
+            long logicalTtlSeconds = Math.min(Math.addExact(clampedBase, clampedJitter), physicalTtlSeconds);
+            return ticker.read() + TimeUnit.SECONDS.toNanos(logicalTtlSeconds);
+        }
+
+        long logicalTtlSeconds = Math.addExact(defaultLogicalTtl, clampedJitter);
         return ticker.read() + TimeUnit.SECONDS.toNanos(logicalTtlSeconds);
     }
 

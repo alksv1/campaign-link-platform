@@ -17,6 +17,7 @@ on:
           - baseline
           - uniform
           - hotkey
+          - zipf
           - penetration
           - breakdown
           - all
@@ -134,7 +135,7 @@ jobs:
             all)
               SCENARIOS="uniform,hotkey,penetration,breakdown"
               ;;
-            uniform|hotkey|penetration|breakdown|redis-outage|mq-outage)
+            uniform|hotkey|zipf|penetration|breakdown|redis-outage|mq-outage)
               SCENARIOS="${SCENARIO_PRESET}"
               ;;
             *)

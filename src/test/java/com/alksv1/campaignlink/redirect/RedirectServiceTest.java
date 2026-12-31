@@ -2,6 +2,12 @@ package com.alksv1.campaignlink.redirect;
 
 import com.alksv1.campaignlink.campaign.entity.Campaign;
 import com.alksv1.campaignlink.campaign.mapper.CampaignMapper;
+import com.alksv1.campaignlink.hotkey.config.HotkeyProperties;
+import com.alksv1.campaignlink.hotkey.model.HotkeyEntry;
+import com.alksv1.campaignlink.hotkey.service.HotkeyDetector;
+import com.alksv1.campaignlink.hotkey.service.HotkeyPromotionManager;
+import com.alksv1.campaignlink.hotkey.service.impl.DefaultHotkeyPromotionManager;
+import com.alksv1.campaignlink.redirect.cache.L1RouteCacheProperties;
 import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RedisCircuitBreaker;
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
@@ -20,23 +26,34 @@ import com.alksv1.campaignlink.trackinglink.entity.TrackingLink;
 import com.alksv1.campaignlink.trackinglink.exception.TrackingLinkNotFoundException;
 import com.alksv1.campaignlink.trackinglink.mapper.TrackingLinkMapper;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.mockito.InOrder;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE, properties = {
@@ -260,6 +277,138 @@ class RedirectServiceTest {
                     RedirectUnavailableException unavailable = (RedirectUnavailableException) exception;
                     assertThat(unavailable.getCode()).isEqualTo("CAMPAIGN_EXPIRED");
                 });
+    }
+
+    @Test
+    void recordsHotkeyAccessBeforeL1LookupEvenOnFreshHitAndSkipsBlankShortCode() {
+        LocalRouteCache mockedL1 = mock(LocalRouteCache.class);
+        HotkeyDetector mockedDetector = mock(HotkeyDetector.class);
+        HotkeyPromotionManager mockedPromotion = mock(HotkeyPromotionManager.class);
+        RouteSnapshot cached = new RouteSnapshot(
+                10L, 20L, "L1Hot001", "wechat", "https://example.com/hot-l1",
+                "ACTIVE", "ACTIVE", FIXED_NOW.minusHours(1), FIXED_NOW.plusHours(1)
+        );
+        when(mockedL1.lookup("L1Hot001")).thenReturn(LocalRouteCache.LookupResult.freshHit(cached));
+        when(mockedL1.lookup("   ")).thenReturn(LocalRouteCache.LookupResult.miss());
+
+        RedirectService service = new RedirectServiceImpl(
+                routeSnapshotMapper,
+                mockedL1,
+                routeBloomFilter,
+                redisRouteCache,
+                routeSingleflight,
+                routeDistributedLock,
+                routeDbBacksourceLimiter,
+                redisCircuitBreaker,
+                Runnable::run,
+                mockedDetector,
+                mockedPromotion,
+                HotkeyProperties.defaults(),
+                new SimpleMeterRegistry(),
+                FIXED_CLOCK
+        );
+
+        assertThat(service.resolve("L1Hot001").targetUrl()).isEqualTo("https://example.com/hot-l1");
+        InOrder order = inOrder(mockedDetector, mockedL1);
+        order.verify(mockedDetector).recordAccess("L1Hot001");
+        order.verify(mockedL1).lookup("L1Hot001");
+
+        assertThatThrownBy(() -> service.resolve("   "))
+                .isInstanceOf(TrackingLinkNotFoundException.class);
+        verify(mockedDetector, never()).recordAccess("   ");
+    }
+
+    @Test
+    void appliesExtendedL1LogicalTtlAndIncrementsMetricForPromotedHotKeyOnMissAndStaleRefresh() {
+        SimpleMeterRegistry isolatedRegistry = new SimpleMeterRegistry();
+        AtomicLong tickerNanos = new AtomicLong(0L);
+        L1RouteCacheProperties l1Props = new L1RouteCacheProperties(true, 100, 30, true, 300, 0, 4, 256);
+        LocalRouteCache realL1 = new LocalRouteCache(l1Props, isolatedRegistry, tickerNanos::get, max -> 0L);
+
+        HotkeyProperties hotkeyProps = new HotkeyProperties(
+                true, 4, 256, 20, 1.08, Duration.ofSeconds(10), 1024, 1, Duration.ofSeconds(2),
+                true, 200L, 100L, Duration.ofSeconds(15), Duration.ofSeconds(10), 120L
+        );
+        DefaultHotkeyPromotionManager promotionManager = new DefaultHotkeyPromotionManager(
+                hotkeyProps, isolatedRegistry, FIXED_CLOCK
+        );
+        HotkeyDetector mockedDetector = mock(HotkeyDetector.class);
+
+        RouteSnapshot snapshot = new RouteSnapshot(
+                10L, 20L, "Promo001", "douyin", "https://example.com/promo-hot",
+                "ACTIVE", "ACTIVE", FIXED_NOW.minusHours(1), FIXED_NOW.plusHours(1)
+        );
+        RouteSnapshotMapper mockedMapper = mock(RouteSnapshotMapper.class);
+        when(mockedMapper.selectByShortCode("Promo001")).thenReturn(snapshot);
+        RedisRouteCache mockedL2 = mock(RedisRouteCache.class);
+        when(mockedL2.isEnabled()).thenReturn(true);
+        when(mockedL2.get("Promo001")).thenReturn(Optional.of(snapshot));
+
+        RedirectService service = new RedirectServiceImpl(
+                mockedMapper,
+                realL1,
+                routeBloomFilter,
+                mockedL2,
+                routeSingleflight,
+                routeDistributedLock,
+                routeDbBacksourceLimiter,
+                redisCircuitBreaker,
+                Runnable::run,
+                mockedDetector,
+                promotionManager,
+                hotkeyProps,
+                isolatedRegistry,
+                FIXED_CLOCK
+        );
+
+        // 将 Promo001 晋升至 HOT_L1
+        promotionManager.reconcile(List.of(new HotkeyEntry("Promo001", 250L)));
+        assertThat(promotionManager.isHot("Promo001")).isTrue();
+
+        // 1. 首次 MISS 回填 L1：获得 120s 延长逻辑 TTL 且 l1.promotions 计数 +1
+        assertThat(service.resolve("Promo001").targetUrl()).isEqualTo("https://example.com/promo-hot");
+        assertThat(isolatedRegistry.get(DefaultHotkeyPromotionManager.L1_PROMOTIONS_METRIC).counter().count())
+                .isEqualTo(1.0);
+
+        // 60s（超过常规 30s）仍为 FRESH_HIT，不触发回源也不重复自增 l1.promotions
+        tickerNanos.addAndGet(Duration.ofSeconds(60).toNanos());
+        assertThat(realL1.lookup("Promo001").status()).isEqualTo(LocalRouteCache.LookupStatus.FRESH_HIT);
+
+        // 120s 到达逻辑过期边界：resolve 命中 STALE_HIT 并触发同步执行器后台刷新，再次以 120s 延长 TTL 写回，l1.promotions +1 (=2)
+        tickerNanos.addAndGet(Duration.ofSeconds(60).toNanos());
+        assertThat(service.resolve("Promo001").targetUrl()).isEqualTo("https://example.com/promo-hot");
+        assertThat(isolatedRegistry.get(DefaultHotkeyPromotionManager.L1_PROMOTIONS_METRIC).counter().count())
+                .isEqualTo(2.0);
+
+        // 刷新后推进 90s 仍为 FRESH_HIT，证明异步刷新也应用了 120s 延长逻辑 TTL
+        tickerNanos.addAndGet(Duration.ofSeconds(90).toNanos());
+        assertThat(realL1.lookup("Promo001").status()).isEqualTo(LocalRouteCache.LookupStatus.FRESH_HIT);
+
+        // 2. 若写失效导致 putIfUnchanged 返回 false，不得误记 l1.promotions
+        LocalRouteCache rejectingL1 = mock(LocalRouteCache.class);
+        when(rejectingL1.lookup("Promo001")).thenReturn(LocalRouteCache.LookupResult.miss());
+        when(rejectingL1.currentInvalidationGeneration()).thenReturn(1L);
+        when(rejectingL1.putIfUnchanged(any(), anyLong(), any())).thenReturn(false);
+
+        RedirectService rejectingService = new RedirectServiceImpl(
+                mockedMapper,
+                rejectingL1,
+                routeBloomFilter,
+                mockedL2,
+                routeSingleflight,
+                routeDistributedLock,
+                routeDbBacksourceLimiter,
+                redisCircuitBreaker,
+                Runnable::run,
+                mockedDetector,
+                promotionManager,
+                hotkeyProps,
+                isolatedRegistry,
+                FIXED_CLOCK
+        );
+        rejectingService.resolve("Promo001");
+        assertThat(isolatedRegistry.get(DefaultHotkeyPromotionManager.L1_PROMOTIONS_METRIC).counter().count())
+                .isEqualTo(2.0);
     }
 
     private long insertCampaign(String name, String status, LocalDateTime startAt, LocalDateTime endAt) {
