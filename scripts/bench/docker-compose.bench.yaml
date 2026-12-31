@@ -1,7 +1,9 @@
 services:
   mysql:
     image: mysql:8.4
+    command: ["--default-time-zone=+08:00"]
     environment:
+      TZ: Asia/Shanghai
       MYSQL_DATABASE: ${MYSQL_DATABASE:-campaign_link}
       MYSQL_USER: ${MYSQL_USER:-campaign}
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:-campaign_pass}
@@ -71,7 +73,8 @@ services:
       redis:
         condition: service_healthy
     environment:
-      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/${MYSQL_DATABASE:-campaign_link}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
+      TZ: Asia/Shanghai
+      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/${MYSQL_DATABASE:-campaign_link}?useUnicode=true&characterEncoding=utf8&allowPublicKeyRetrieval=true&useSSL=false
       SPRING_DATASOURCE_USERNAME: ${MYSQL_USER:-campaign}
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:-campaign_pass}
       SPRING_DATA_REDIS_HOST: redis

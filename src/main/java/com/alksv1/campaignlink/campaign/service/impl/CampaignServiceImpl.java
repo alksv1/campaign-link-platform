@@ -20,6 +20,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Clock;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Objects;
@@ -48,7 +49,7 @@ public class CampaignServiceImpl implements CampaignService {
     }
 
     public CampaignServiceImpl(CampaignMapper mapper, ApplicationEventPublisher eventPublisher) {
-        this(mapper, eventPublisher, Clock.systemDefaultZone());
+        this(mapper, eventPublisher, Clock.system(ZoneId.of("Asia/Shanghai")));
     }
 
     @Override

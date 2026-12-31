@@ -3,7 +3,7 @@ spring:
     import: "optional:file:./.env[.properties]"
 
   datasource:
-    url: jdbc:mysql://localhost:3307/campaign_link?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai
+    url: jdbc:mysql://localhost:3307/campaign_link?useUnicode=true&characterEncoding=utf8
     username: campaign
     password: ${MYSQL_PASSWORD}
     driver-class-name: com.mysql.cj.jdbc.Driver
@@ -16,6 +16,9 @@ spring:
       idle-timeout: ${HIKARI_IDLE_TIMEOUT_MS:300000}
       max-lifetime: ${HIKARI_MAX_LIFETIME_MS:1800000}
       data-source-properties:
+        # 通过连接池统一设置会话时区，默认使用偏移量以兼容未加载命名时区表的 MySQL。
+        connectionTimeZone: ${APP_TIME_ZONE:+08:00}
+        forceConnectionTimeZoneToSession: "true"
         connectTimeout: ${MYSQL_CONNECT_TIMEOUT_MS:2000}
         socketTimeout: ${MYSQL_SOCKET_TIMEOUT_MS:5000}
 
@@ -63,6 +66,7 @@ server:
     connection-timeout: ${SERVER_CONNECTION_TIMEOUT:5s}
 
 campaign-link:
+  time-zone: ${APP_TIME_ZONE:Asia/Shanghai}
   cache:
     bloom:
       enabled: ${CACHE_BLOOM_ENABLED:true}
