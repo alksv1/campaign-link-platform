@@ -1,5 +1,6 @@
 package com.alksv1.campaignlink.redirect;
 
+import com.alksv1.campaignlink.campaign.event.CampaignUpdatedEvent;
 import com.alksv1.campaignlink.redirect.cache.BloomFilterProperties;
 import com.alksv1.campaignlink.redirect.cache.DbBacksourceLimiterProperties;
 import com.alksv1.campaignlink.redirect.cache.DistributedLockProperties;
@@ -10,6 +11,7 @@ import com.alksv1.campaignlink.redirect.cache.RedisCircuitBreaker;
 import com.alksv1.campaignlink.redirect.cache.RedisCircuitBreakerProperties;
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RouteBloomFilter;
+import com.alksv1.campaignlink.redirect.cache.RouteCacheInvalidationListener;
 import com.alksv1.campaignlink.redirect.cache.RouteDbBacksourceLimiter;
 import com.alksv1.campaignlink.redirect.cache.RouteDistributedLock;
 import com.alksv1.campaignlink.redirect.cache.RouteSingleflight;
@@ -21,7 +23,9 @@ import com.alksv1.campaignlink.redirect.exception.RouteBacksourceOverloadedExcep
 import com.alksv1.campaignlink.redirect.mapper.RouteSnapshotMapper;
 import com.alksv1.campaignlink.redirect.service.RedirectService;
 import com.alksv1.campaignlink.redirect.service.impl.RedirectServiceImpl;
+import com.alksv1.campaignlink.trackinglink.event.TrackingLinkStatusUpdatedEvent;
 import com.alksv1.campaignlink.trackinglink.exception.TrackingLinkNotFoundException;
+import com.alksv1.campaignlink.trackinglink.service.TrackingLinkService;
 import com.github.benmanes.caffeine.cache.Ticker;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
@@ -36,6 +40,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
+import org.springframework.data.redis.core.script.RedisScript;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.time.Clock;
@@ -45,8 +50,11 @@ import java.time.ZoneId;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Queue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
@@ -58,6 +66,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
@@ -121,6 +130,9 @@ class RedirectServiceCacheTest {
         recordedBackoffWaits = new ArrayList<>();
         lenient().when(routeBloomFilter.mightContain(anyString())).thenReturn(true);
         lenient().when(redisRouteCache.isEnabled()).thenReturn(true);
+        lenient().when(redisRouteCache.currentInvalidationVersion(anyString())).thenReturn(OptionalLong.of(0L));
+        lenient().when(redisRouteCache.putIfUnchanged(any(), anyLong()))
+                .thenReturn(RedisRouteCache.PutResult.WRITTEN);
         lenient().when(routeDbBacksourceLimiter.execute(anyString(), any()))
                 .thenAnswer(invocation -> {
                     @SuppressWarnings("unchecked")
@@ -406,7 +418,9 @@ class RedirectServiceCacheTest {
         order.verify(localRouteCache).currentInvalidationGeneration();
         order.verify(redisRouteCache).get("Hit00001");
         order.verify(localRouteCache).putIfUnchanged(cached, 7L);
+        verify(redisRouteCache, never()).currentInvalidationVersion(anyString());
         verify(redisRouteCache, never()).put(any());
+        verify(redisRouteCache, never()).putIfUnchanged(any(), anyLong());
     }
 
     @ParameterizedTest
@@ -430,7 +444,9 @@ class RedirectServiceCacheTest {
 
         verifyNoInteractions(routeDistributedLock, routeDbBacksourceLimiter, routeSnapshotMapper);
         verify(localRouteCache).putIfUnchanged(cached, 3L);
+        verify(redisRouteCache, never()).currentInvalidationVersion(anyString());
         verify(redisRouteCache, never()).put(any());
+        verify(redisRouteCache, never()).putIfUnchanged(any(), anyLong());
     }
 
     @ParameterizedTest
@@ -455,7 +471,9 @@ class RedirectServiceCacheTest {
 
         verifyNoInteractions(routeDistributedLock, routeDbBacksourceLimiter, routeSnapshotMapper);
         verify(localRouteCache).putIfUnchanged(cached, 5L);
+        verify(redisRouteCache, never()).currentInvalidationVersion(anyString());
         verify(redisRouteCache, never()).put(any());
+        verify(redisRouteCache, never()).putIfUnchanged(any(), anyLong());
     }
 
     @Test
@@ -486,7 +504,9 @@ class RedirectServiceCacheTest {
         verifyNoInteractions(routeDistributedLock, routeDbBacksourceLimiter, routeSnapshotMapper);
         verify(localRouteCache).putIfUnchanged(notStarted, 2L);
         verify(localRouteCache).putIfUnchanged(expired, 2L);
+        verify(redisRouteCache, never()).currentInvalidationVersion(anyString());
         verify(redisRouteCache, never()).put(any());
+        verify(redisRouteCache, never()).putIfUnchanged(any(), anyLong());
     }
 
     @Test
@@ -517,8 +537,10 @@ class RedirectServiceCacheTest {
         order.verify(routeDistributedLock).tryAcquire("Miss0001");
         order.verify(localRouteCache).currentInvalidationGeneration();
         order.verify(redisRouteCache).get("Miss0001");
+        order.verify(redisRouteCache).currentInvalidationVersion("Miss0001");
         order.verify(routeSnapshotMapper).selectByShortCode("Miss0001");
-        order.verify(redisRouteCache).put(l2Captor.capture());
+        order.verify(localRouteCache).currentInvalidationGeneration();
+        order.verify(redisRouteCache).putIfUnchanged(l2Captor.capture(), eq(0L));
         order.verify(localRouteCache).putIfUnchanged(l1Captor.capture(), eq(11L));
         order.verify(routeDistributedLock).release("Miss0001", "tok-miss-1");
         verify(routeSnapshotMapper, times(1)).selectByShortCode("Miss0001");
@@ -545,7 +567,7 @@ class RedirectServiceCacheTest {
                 .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo("TRACKING_LINK_PAUSED"));
 
         verify(routeSnapshotMapper, times(1)).selectByShortCode("MissPau1");
-        verify(redisRouteCache).put(expected);
+        verify(redisRouteCache).putIfUnchanged(expected, 0L);
         verify(localRouteCache).putIfUnchanged(expected, 9L);
         verify(routeDistributedLock).release("MissPau1", "tok-pau-1");
     }
@@ -685,7 +707,7 @@ class RedirectServiceCacheTest {
         assertThat(recordedBackoffWaits).containsExactly(30L);
         verify(routeSnapshotMapper, times(1)).selectByShortCode("ContAcq1");
         verify(redisRouteCache, times(3)).get("ContAcq1");
-        verify(redisRouteCache, times(1)).put(any());
+        verify(redisRouteCache, times(1)).putIfUnchanged(any(), eq(0L));
         verify(localRouteCache).putIfUnchanged(any(), eq(12L));
         verify(routeDistributedLock).release("ContAcq1", "tok-retry-1");
         verify(routeDistributedLock, never()).recordFallback();
@@ -716,7 +738,7 @@ class RedirectServiceCacheTest {
         verify(routeDistributedLock, times(1)).recordFallback();
         verify(routeDistributedLock, never()).release(any(), any());
         verify(routeSnapshotMapper, times(1)).selectByShortCode("ContFb01");
-        verify(redisRouteCache, times(1)).put(any());
+        verify(redisRouteCache, times(1)).putIfUnchanged(any(), eq(0L));
         verify(localRouteCache, times(1)).putIfUnchanged(any(), eq(20L));
     }
 
@@ -777,7 +799,7 @@ class RedirectServiceCacheTest {
             verify(routeDistributedLock, never()).release(any(), any());
             verify(routeDistributedLock, never()).recordFallback();
             verify(routeSnapshotMapper, times(1)).selectByShortCode("ContIn01");
-            verify(redisRouteCache, times(1)).put(expectedSnapshot);
+            verify(redisRouteCache, times(1)).putIfUnchanged(expectedSnapshot, 0L);
             verify(localRouteCache, times(1)).putIfUnchanged(expectedSnapshot, 30L);
             assertThat(realLimiter.inFlight()).isZero();
             assertThat(realLimiter.availablePermits()).isEqualTo(1);
@@ -1242,11 +1264,15 @@ class RedirectServiceCacheTest {
                 .thenThrow(new RedisConnectionFailureException("Redis read timeout"));
         when(failingOps.setIfAbsent(eq("cl:lock:route:Degr0001"), any(String.class), eq(Duration.ofMillis(3000))))
                 .thenThrow(new RedisConnectionFailureException("Redis lock timeout"));
-        org.mockito.Mockito.doThrow(new RedisConnectionFailureException("Redis write timeout"))
-                .when(failingOps).set(any(), any(), any(Duration.class));
-
         when(failingTemplate.execute(any(), anyList(), any(Object[].class)))
                 .thenThrow(new RedisConnectionFailureException("Redis bloom timeout"));
+        when(failingTemplate.execute(
+                any(RedisScript.class),
+                eq(List.of("cl:route:Degr0001", "cl:route:inv:Degr0001")),
+                anyString(),
+                anyString(),
+                anyString()
+        )).thenThrow(new RedisConnectionFailureException("Redis write timeout"));
 
         SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
         RedisCircuitBreaker realCircuitBreaker = new RedisCircuitBreaker(
@@ -1403,7 +1429,7 @@ class RedirectServiceCacheTest {
             }
 
             verify(mockedMapper, times(1)).selectByShortCode("Hot00001");
-            verify(redisRouteCache, times(1)).put(expectedSnapshot);
+            verify(redisRouteCache, times(1)).putIfUnchanged(expectedSnapshot, 0L);
             verify(routeDistributedLock, times(1)).tryAcquire("Hot00001");
             verify(routeDistributedLock, times(1)).release("Hot00001", "tok-hot-1");
             assertThat(meterRegistry.get(RouteSingleflight.REQUESTS_METRIC)
@@ -1415,7 +1441,7 @@ class RedirectServiceCacheTest {
             // 后续请求直接命中 L1，不再进入 Singleflight、分布式锁、Redis 或数据库
             assertThat(service.resolve("Hot00001")).isEqualTo(expectedTarget);
             verify(mockedMapper, times(1)).selectByShortCode("Hot00001");
-            verify(redisRouteCache, times(1)).put(expectedSnapshot);
+            verify(redisRouteCache, times(1)).putIfUnchanged(expectedSnapshot, 0L);
             verify(routeDistributedLock, times(1)).tryAcquire("Hot00001");
             assertThat(meterRegistry.get(LocalRouteCache.REQUESTS_METRIC)
                     .tag(LocalRouteCache.RESULT_TAG, "hit").counter().count()).isEqualTo(1.0);
@@ -1692,8 +1718,8 @@ class RedirectServiceCacheTest {
         });
         doAnswer(invocation -> {
             permitReleasedBeforeL2Put.set(realLimiter.inFlight() == 0 && realLimiter.availablePermits() == 1);
-            return null;
-        }).when(redisRouteCache).put(expected);
+            return RedisRouteCache.PutResult.WRITTEN;
+        }).when(redisRouteCache).putIfUnchanged(expected, 0L);
         doAnswer(invocation -> {
             permitReleasedBeforeL1Put.set(realLimiter.inFlight() == 0 && realLimiter.availablePermits() == 1);
             return null;
@@ -1903,7 +1929,7 @@ class RedirectServiceCacheTest {
                 80L, 90L, "Sf503A01", "wechat", "https://example.com/recovered-after-503"
         ));
         verify(mockedMapper, times(1)).selectByShortCode("Sf503A01");
-        verify(redisRouteCache, times(1)).put(recoveredSnapshot);
+        verify(redisRouteCache, times(1)).putIfUnchanged(recoveredSnapshot, 0L);
         verify(routeDistributedLock).release("Sf503A01", "tok-sf-503-2");
         assertThat(meterRegistry.get(RouteSingleflight.INFLIGHT_METRIC).gauge().value()).isZero();
         assertThat(realLimiter.inFlight()).isZero();
@@ -2454,6 +2480,9 @@ class RedirectServiceCacheTest {
         assertThat(meterRegistry.get(RedirectServiceImpl.L1_REFRESH_REQUESTS_METRIC)
                 .tag(RedirectServiceImpl.RESULT_TAG, "success").counter().count()).isZero();
         assertThat(realLocalCache.lookup("EvDb0001").status()).isEqualTo(LocalRouteCache.LookupStatus.MISS);
+        verify(redisRouteCache, never()).put(any());
+        verify(redisRouteCache, never()).putIfUnchanged(any(), anyLong());
+        verify(redisRouteCache).recordBackfillSkipped();
         verify(routeDistributedLock).release("EvDb0001", "tok-evdb-1");
     }
 
@@ -2740,6 +2769,443 @@ class RedirectServiceCacheTest {
                 .tag(LocalRouteCache.RESULT_TAG, "stale_hit").counter().count()).isEqualTo(1.0);
         assertThat(meterRegistry.get(LocalRouteCache.REQUESTS_METRIC)
                 .tag(LocalRouteCache.RESULT_TAG, "miss").counter().count()).isEqualTo(1.0);
+    }
+
+    @Test
+    void concurrentLinkDisableDuringSuspendedDbMissLoaderDoesNotResurrectStaleActiveRouteInL2OrL1() throws Exception {
+        Map<String, String> sharedRedisStore = new ConcurrentHashMap<>();
+        StringRedisTemplate statefulRedis = createStatefulRedisTemplate(sharedRedisStore);
+        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+        RedisCircuitBreaker realBreaker = new RedisCircuitBreaker(
+                new RedisCircuitBreakerProperties(true, 5, Duration.ofSeconds(10), 2),
+                meterRegistry
+        );
+        LocalRouteCache realLocalCache = new LocalRouteCache(
+                new L1RouteCacheProperties(true, 1000, 30, true, 300, 0, 4, 256),
+                meterRegistry
+        );
+        RedisRouteCache realRedisCache = new RedisRouteCache(
+                statefulRedis,
+                JsonMapper.builder().build(),
+                new L2RouteCacheProperties(true, "cl:route:", 300, 0),
+                realBreaker,
+                meterRegistry
+        );
+        TrackingLinkService mockedTrackingLinkService = mock(TrackingLinkService.class);
+        RouteCacheInvalidationListener invalidationListener = new RouteCacheInvalidationListener(
+                mockedTrackingLinkService,
+                realRedisCache,
+                realLocalCache
+        );
+        RouteSingleflight realSingleflight = new RouteSingleflight(new SingleflightProperties(true), meterRegistry);
+        RouteDbBacksourceLimiter realLimiter = new RouteDbBacksourceLimiter(
+                new DbBacksourceLimiterProperties(true, 20, Duration.ofMillis(20), 1),
+                meterRegistry
+        );
+        RouteSnapshotMapper mockedMapper = mock(RouteSnapshotMapper.class);
+        RedirectService service = new RedirectServiceImpl(
+                mockedMapper,
+                realLocalCache,
+                routeBloomFilter,
+                realRedisCache,
+                realSingleflight,
+                routeDistributedLock,
+                realLimiter,
+                realBreaker,
+                Runnable::run,
+                meterRegistry,
+                FIXED_CLOCK
+        );
+
+        RouteSnapshot staleActive = new RouteSnapshot(
+                10L, 20L, "DisRc001", "wechat", "https://example.com/stale-active",
+                "ACTIVE", "ACTIVE", FIXED_NOW.minusHours(1), FIXED_NOW.plusHours(1)
+        );
+        RouteSnapshot disabledCommitted = new RouteSnapshot(
+                10L, 20L, "DisRc001", "wechat", "https://example.com/stale-active",
+                "DISABLED", "ACTIVE", FIXED_NOW.minusHours(1), FIXED_NOW.plusHours(1)
+        );
+
+        CountDownLatch dbReadCompleted = new CountDownLatch(1);
+        CountDownLatch resumeThreadA = new CountDownLatch(1);
+        AtomicReference<RouteSnapshot> dbRow = new AtomicReference<>(staleActive);
+
+        when(routeDistributedLock.tryAcquire("DisRc001"))
+                .thenReturn(RouteDistributedLock.LockAttempt.acquired("tok-dis-1"))
+                .thenReturn(RouteDistributedLock.LockAttempt.acquired("tok-dis-2"));
+        when(mockedMapper.selectByShortCode("DisRc001")).thenAnswer(invocation -> {
+            RouteSnapshot observed = dbRow.get();
+            if (observed == staleActive) {
+                dbReadCompleted.countDown();
+                assertThat(resumeThreadA.await(5, TimeUnit.SECONDS)).isTrue();
+            }
+            return observed;
+        });
+
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            // 1. Thread A misses L1 & L2, reads ACTIVE from MySQL, and suspends before cache backfill
+            Future<RedirectTarget> threadAFuture = executor.submit(() -> service.resolve("DisRc001"));
+            assertThat(dbReadCompleted.await(5, TimeUnit.SECONDS)).isTrue();
+
+            // 2. Thread B commits PATCH DISABLED (without bumping banVersion) and triggers AFTER_COMMIT eviction
+            dbRow.set(disabledCommitted);
+            invalidationListener.onTrackingLinkStatusUpdated(new TrackingLinkStatusUpdatedEvent(20L, "DisRc001"));
+
+            // 3. Thread A resumes and finishes; stale ACTIVE MUST NOT be written into Redis L2 or Caffeine L1
+            resumeThreadA.countDown();
+            assertThat(threadAFuture.get(5, TimeUnit.SECONDS).targetUrl()).isEqualTo("https://example.com/stale-active");
+
+            assertThat(realRedisCache.get("DisRc001")).isEmpty();
+            assertThat(realLocalCache.lookup("DisRc001").status()).isEqualTo(LocalRouteCache.LookupStatus.MISS);
+            assertThat(meterRegistry.get(RedisRouteCache.BACKFILL_SKIPPED_METRIC).counter().count()).isEqualTo(1.0);
+            assertThat(meterRegistry.get(LocalRouteCache.BACKFILL_SKIPPED_METRIC).counter().count()).isEqualTo(1.0);
+
+            // 4. Subsequent request MUST observe DISABLED (410), never stale 302
+            assertThatThrownBy(() -> service.resolve("DisRc001"))
+                    .isInstanceOf(RedirectUnavailableException.class)
+                    .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode())
+                            .isEqualTo("TRACKING_LINK_DISABLED"));
+            assertThat(realRedisCache.get("DisRc001")).contains(disabledCommitted);
+        } finally {
+            resumeThreadA.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void concurrentCampaignPauseDuringSuspendedDbMissLoaderDoesNotResurrectStaleActiveRouteInL2OrL1() throws Exception {
+        Map<String, String> sharedRedisStore = new ConcurrentHashMap<>();
+        StringRedisTemplate statefulRedis = createStatefulRedisTemplate(sharedRedisStore);
+        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+        RedisCircuitBreaker realBreaker = new RedisCircuitBreaker(
+                new RedisCircuitBreakerProperties(true, 5, Duration.ofSeconds(10), 2),
+                meterRegistry
+        );
+        LocalRouteCache realLocalCache = new LocalRouteCache(
+                new L1RouteCacheProperties(true, 1000, 30, true, 300, 0, 4, 256),
+                meterRegistry
+        );
+        RedisRouteCache realRedisCache = new RedisRouteCache(
+                statefulRedis,
+                JsonMapper.builder().build(),
+                new L2RouteCacheProperties(true, "cl:route:", 300, 0),
+                realBreaker,
+                meterRegistry
+        );
+        TrackingLinkService mockedTrackingLinkService = mock(TrackingLinkService.class);
+        when(mockedTrackingLinkService.listShortCodesByCampaignId(77L)).thenReturn(List.of("PauRc001", "PauRc002"));
+        RouteCacheInvalidationListener invalidationListener = new RouteCacheInvalidationListener(
+                mockedTrackingLinkService,
+                realRedisCache,
+                realLocalCache
+        );
+        RouteSingleflight realSingleflight = new RouteSingleflight(new SingleflightProperties(true), meterRegistry);
+        RouteDbBacksourceLimiter realLimiter = new RouteDbBacksourceLimiter(
+                new DbBacksourceLimiterProperties(true, 20, Duration.ofMillis(20), 1),
+                meterRegistry
+        );
+        RouteSnapshotMapper mockedMapper = mock(RouteSnapshotMapper.class);
+        RedirectService service = new RedirectServiceImpl(
+                mockedMapper,
+                realLocalCache,
+                routeBloomFilter,
+                realRedisCache,
+                realSingleflight,
+                routeDistributedLock,
+                realLimiter,
+                realBreaker,
+                Runnable::run,
+                meterRegistry,
+                FIXED_CLOCK
+        );
+
+        RouteSnapshot staleActive = new RouteSnapshot(
+                77L, 177L, "PauRc001", "douyin", "https://example.com/campaign-active",
+                "ACTIVE", "ACTIVE", FIXED_NOW.minusHours(1), FIXED_NOW.plusHours(1)
+        );
+        RouteSnapshot pausedCommitted = new RouteSnapshot(
+                77L, 177L, "PauRc001", "douyin", "https://example.com/campaign-active",
+                "ACTIVE", "PAUSED", FIXED_NOW.minusHours(1), FIXED_NOW.plusHours(1)
+        );
+
+        CountDownLatch dbReadCompleted = new CountDownLatch(1);
+        CountDownLatch resumeThreadA = new CountDownLatch(1);
+        AtomicReference<RouteSnapshot> dbRow = new AtomicReference<>(staleActive);
+
+        when(routeDistributedLock.tryAcquire("PauRc001"))
+                .thenReturn(RouteDistributedLock.LockAttempt.acquired("tok-pau-rc-1"))
+                .thenReturn(RouteDistributedLock.LockAttempt.acquired("tok-pau-rc-2"));
+        when(mockedMapper.selectByShortCode("PauRc001")).thenAnswer(invocation -> {
+            RouteSnapshot observed = dbRow.get();
+            if (observed == staleActive) {
+                dbReadCompleted.countDown();
+                assertThat(resumeThreadA.await(5, TimeUnit.SECONDS)).isTrue();
+            }
+            return observed;
+        });
+
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<RedirectTarget> threadAFuture = executor.submit(() -> service.resolve("PauRc001"));
+            assertThat(dbReadCompleted.await(5, TimeUnit.SECONDS)).isTrue();
+
+            // Thread B commits PUT PAUSED (campaign update -> evictAll)
+            dbRow.set(pausedCommitted);
+            invalidationListener.onCampaignUpdated(new CampaignUpdatedEvent(77L));
+
+            resumeThreadA.countDown();
+            assertThat(threadAFuture.get(5, TimeUnit.SECONDS).targetUrl()).isEqualTo("https://example.com/campaign-active");
+
+            // Neither Redis L2 nor Caffeine L1 retains the stale ACTIVE route
+            assertThat(realRedisCache.get("PauRc001")).isEmpty();
+            assertThat(realLocalCache.lookup("PauRc001").status()).isEqualTo(LocalRouteCache.LookupStatus.MISS);
+            assertThat(meterRegistry.get(RedisRouteCache.BACKFILL_SKIPPED_METRIC).counter().count()).isEqualTo(1.0);
+            assertThat(meterRegistry.get(LocalRouteCache.BACKFILL_SKIPPED_METRIC).counter().count()).isEqualTo(1.0);
+
+            // Next request observes PAUSED (410), not 302
+            assertThatThrownBy(() -> service.resolve("PauRc001"))
+                    .isInstanceOf(RedirectUnavailableException.class)
+                    .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode())
+                            .isEqualTo("CAMPAIGN_PAUSED"));
+            assertThat(realRedisCache.get("PauRc001")).contains(pausedCommitted);
+        } finally {
+            resumeThreadA.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void crossNodeInvalidationPreventsSuspendedRemoteDbMissLoaderFromResurrectingStaleRouteInSharedL2OrLocalL1() throws Exception {
+        Map<String, String> sharedRedisStore = new ConcurrentHashMap<>();
+        StringRedisTemplate sharedRedis = createStatefulRedisTemplate(sharedRedisStore);
+
+        // Node 1: serves redirect requests and suspends during DB miss load
+        SimpleMeterRegistry node1Registry = new SimpleMeterRegistry();
+        RedisCircuitBreaker node1Breaker = new RedisCircuitBreaker(
+                new RedisCircuitBreakerProperties(true, 5, Duration.ofSeconds(10), 2),
+                node1Registry
+        );
+        LocalRouteCache node1LocalCache = new LocalRouteCache(
+                new L1RouteCacheProperties(true, 1000, 30, true, 300, 0, 4, 256),
+                node1Registry
+        );
+        RedisRouteCache node1RedisCache = new RedisRouteCache(
+                sharedRedis,
+                JsonMapper.builder().build(),
+                new L2RouteCacheProperties(true, "cl:route:", 300, 0),
+                node1Breaker,
+                node1Registry
+        );
+
+        // Node 2: commits PATCH DISABLED / PUT PAUSED and evicts shared Redis L2 + Node 2's own L1
+        SimpleMeterRegistry node2Registry = new SimpleMeterRegistry();
+        RedisCircuitBreaker node2Breaker = new RedisCircuitBreaker(
+                new RedisCircuitBreakerProperties(true, 5, Duration.ofSeconds(10), 2),
+                node2Registry
+        );
+        LocalRouteCache node2LocalCache = new LocalRouteCache(
+                new L1RouteCacheProperties(true, 1000, 30, true, 300, 0, 4, 256),
+                node2Registry
+        );
+        RedisRouteCache node2RedisCache = new RedisRouteCache(
+                sharedRedis,
+                JsonMapper.builder().build(),
+                new L2RouteCacheProperties(true, "cl:route:", 300, 0),
+                node2Breaker,
+                node2Registry
+        );
+        RouteCacheInvalidationListener node2Listener = new RouteCacheInvalidationListener(
+                mock(TrackingLinkService.class),
+                node2RedisCache,
+                node2LocalCache
+        );
+
+        RouteSnapshotMapper sharedMapper = mock(RouteSnapshotMapper.class);
+        RouteDbBacksourceLimiter node1Limiter = new RouteDbBacksourceLimiter(
+                new DbBacksourceLimiterProperties(true, 20, Duration.ofMillis(20), 1),
+                node1Registry
+        );
+        RouteDbBacksourceLimiter node2Limiter = new RouteDbBacksourceLimiter(
+                new DbBacksourceLimiterProperties(true, 20, Duration.ofMillis(20), 1),
+                node2Registry
+        );
+        RedirectService node1Service = new RedirectServiceImpl(
+                sharedMapper,
+                node1LocalCache,
+                routeBloomFilter,
+                node1RedisCache,
+                new RouteSingleflight(new SingleflightProperties(true), node1Registry),
+                routeDistributedLock,
+                node1Limiter,
+                node1Breaker,
+                Runnable::run,
+                node1Registry,
+                FIXED_CLOCK
+        );
+        RedirectService node2Service = new RedirectServiceImpl(
+                sharedMapper,
+                node2LocalCache,
+                routeBloomFilter,
+                node2RedisCache,
+                new RouteSingleflight(new SingleflightProperties(true), node2Registry),
+                routeDistributedLock,
+                node2Limiter,
+                node2Breaker,
+                Runnable::run,
+                node2Registry,
+                FIXED_CLOCK
+        );
+
+        RouteSnapshot staleActive = new RouteSnapshot(
+                88L, 188L, "XNode001", "wechat", "https://example.com/cross-node-active",
+                "ACTIVE", "ACTIVE", FIXED_NOW.minusHours(1), FIXED_NOW.plusHours(1)
+        );
+        RouteSnapshot disabledCommitted = new RouteSnapshot(
+                88L, 188L, "XNode001", "wechat", "https://example.com/cross-node-active",
+                "DISABLED", "ACTIVE", FIXED_NOW.minusHours(1), FIXED_NOW.plusHours(1)
+        );
+
+        CountDownLatch dbReadCompleted = new CountDownLatch(1);
+        CountDownLatch resumeNode1 = new CountDownLatch(1);
+        AtomicReference<RouteSnapshot> dbRow = new AtomicReference<>(staleActive);
+
+        when(routeDistributedLock.tryAcquire("XNode001"))
+                .thenReturn(RouteDistributedLock.LockAttempt.acquired("tok-xnode-1"))
+                .thenReturn(RouteDistributedLock.LockAttempt.acquired("tok-xnode-2"));
+        when(sharedMapper.selectByShortCode("XNode001")).thenAnswer(invocation -> {
+            RouteSnapshot observed = dbRow.get();
+            if (observed == staleActive) {
+                dbReadCompleted.countDown();
+                assertThat(resumeNode1.await(5, TimeUnit.SECONDS)).isTrue();
+            }
+            return observed;
+        });
+
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            // 1. Node 1 misses L1 & L2, samples Redis inv version=0, reads ACTIVE from DB, and pauses
+            Future<RedirectTarget> node1Future = executor.submit(() -> node1Service.resolve("XNode001"));
+            assertThat(dbReadCompleted.await(5, TimeUnit.SECONDS)).isTrue();
+
+            // 2. Node 2 commits DISABLED and runs AFTER_COMMIT eviction on shared Redis L2 + Node 2's L1
+            //    (Node 1's local invalidationGeneration remains 0!)
+            dbRow.set(disabledCommitted);
+            node2Listener.onTrackingLinkStatusUpdated(new TrackingLinkStatusUpdatedEvent(188L, "XNode001"));
+            assertThat(node1LocalCache.currentInvalidationGeneration()).isZero();
+
+            // 3. Node 1 resumes: Lua CAS detects Redis inv version advanced -> skips BOTH shared L2 and Node 1 L1
+            resumeNode1.countDown();
+            assertThat(node1Future.get(5, TimeUnit.SECONDS).targetUrl()).isEqualTo("https://example.com/cross-node-active");
+
+            assertThat(node1RedisCache.get("XNode001")).isEmpty();
+            assertThat(node2RedisCache.get("XNode001")).isEmpty();
+            assertThat(node1LocalCache.lookup("XNode001").status()).isEqualTo(LocalRouteCache.LookupStatus.MISS);
+            assertThat(node1Registry.get(RedisRouteCache.BACKFILL_SKIPPED_METRIC).counter().count()).isEqualTo(1.0);
+
+            // 4. Subsequent requests on BOTH Node 1 and Node 2 observe DISABLED (410), never stale 302
+            assertThatThrownBy(() -> node1Service.resolve("XNode001"))
+                    .isInstanceOf(RedirectUnavailableException.class)
+                    .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode())
+                            .isEqualTo("TRACKING_LINK_DISABLED"));
+            assertThatThrownBy(() -> node2Service.resolve("XNode001"))
+                    .isInstanceOf(RedirectUnavailableException.class)
+                    .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode())
+                            .isEqualTo("TRACKING_LINK_DISABLED"));
+        } finally {
+            resumeNode1.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void failsOpenAndStillPopulatesL1WhenL2InvalidationVersionReadReturnsEmptyDueToRedisError() {
+        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+        LocalRouteCache realLocalCache = new LocalRouteCache(
+                new L1RouteCacheProperties(true, 1000, 30, true, 300, 0, 4, 256),
+                meterRegistry
+        );
+        RouteSingleflight realSingleflight = new RouteSingleflight(new SingleflightProperties(true), meterRegistry);
+        RouteSnapshotMapper mockedMapper = mock(RouteSnapshotMapper.class);
+        RedirectService service = new RedirectServiceImpl(
+                mockedMapper,
+                realLocalCache,
+                routeBloomFilter,
+                redisRouteCache,
+                realSingleflight,
+                routeDistributedLock,
+                routeDbBacksourceLimiter,
+                sharedCircuitBreaker,
+                Runnable::run,
+                meterRegistry,
+                FIXED_CLOCK
+        );
+
+        RouteSnapshot activeSnapshot = new RouteSnapshot(
+                90L, 190L, "FailOp01", "weibo", "https://example.com/fail-open-ok",
+                "ACTIVE", "ACTIVE", FIXED_NOW.minusHours(1), FIXED_NOW.plusHours(1)
+        );
+        when(redisRouteCache.get("FailOp01")).thenReturn(Optional.empty());
+        when(redisRouteCache.currentInvalidationVersion("FailOp01")).thenReturn(OptionalLong.empty());
+        when(routeDistributedLock.tryAcquire("FailOp01")).thenReturn(RouteDistributedLock.LockAttempt.error());
+        when(mockedMapper.selectByShortCode("FailOp01")).thenReturn(activeSnapshot);
+
+        assertThat(service.resolve("FailOp01").targetUrl()).isEqualTo("https://example.com/fail-open-ok");
+        verify(redisRouteCache, never()).put(any());
+        verify(redisRouteCache, never()).putIfUnchanged(any(), anyLong());
+        assertThat(realLocalCache.lookup("FailOp01").status()).isEqualTo(LocalRouteCache.LookupStatus.FRESH_HIT);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static StringRedisTemplate createStatefulRedisTemplate(Map<String, String> store) {
+        StringRedisTemplate template = mock(StringRedisTemplate.class);
+        ValueOperations<String, String> valueOps = mock(ValueOperations.class);
+        Object redisLock = new Object();
+        lenient().when(template.opsForValue()).thenReturn(valueOps);
+        lenient().when(valueOps.get(anyString())).thenAnswer(invocation -> {
+            synchronized (redisLock) {
+                return store.get(invocation.getArgument(0));
+            }
+        });
+        lenient().doAnswer(invocation -> {
+            synchronized (redisLock) {
+                store.put(invocation.getArgument(0), invocation.getArgument(1));
+                return null;
+            }
+        }).when(valueOps).set(anyString(), anyString(), any(Duration.class));
+        lenient().when(template.execute(any(RedisScript.class), anyList(), anyString(), anyString()))
+                .thenAnswer(invocation -> {
+                    List<String> keys = invocation.getArgument(1);
+                    long minVersion = Long.parseLong(invocation.getArgument(3));
+                    synchronized (redisLock) {
+                        long evicted = 0L;
+                        for (int i = 0; i < keys.size(); i += 2) {
+                            store.remove(keys.get(i));
+                            String raw = store.get(keys.get(i + 1));
+                            long current = raw == null ? 0L : Long.parseLong(raw);
+                            long nextVersion = Math.max(current + 1L, minVersion);
+                            store.put(keys.get(i + 1), String.valueOf(nextVersion));
+                            evicted++;
+                        }
+                        return evicted;
+                    }
+                });
+        lenient().when(template.execute(any(RedisScript.class), anyList(), anyString(), anyString(), anyString()))
+                .thenAnswer(invocation -> {
+                    List<String> keys = invocation.getArgument(1);
+                    String payload = invocation.getArgument(2);
+                    long expected = Long.parseLong(invocation.getArgument(4));
+                    synchronized (redisLock) {
+                        String raw = store.get(keys.get(1));
+                        long current = raw == null ? 0L : Long.parseLong(raw);
+                        if (current != expected) {
+                            return 0L;
+                        }
+                        store.put(keys.get(0), payload);
+                        return 1L;
+                    }
+                });
+        return template;
     }
 
     private static void awaitUntil(BooleanSupplier condition) {
