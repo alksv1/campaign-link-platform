@@ -6,6 +6,7 @@ import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RouteBloomFilter;
 import com.alksv1.campaignlink.redirect.cache.RouteDbBacksourceLimiter;
 import com.alksv1.campaignlink.redirect.service.impl.RedirectServiceImpl;
+import com.alksv1.campaignlink.stats.service.impl.ClickStatsBatchServiceImpl;
 import com.alksv1.campaignlink.stats.service.impl.DatabaseClickEventRecorder;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -88,7 +89,9 @@ class ActuatorMetricsExposureTest {
                             RedisCircuitBreaker.TRANSITIONS_METRIC,
                             RouteDbBacksourceLimiter.IN_FLIGHT_METRIC,
                             RouteDbBacksourceLimiter.REQUESTS_METRIC,
-                            DatabaseClickEventRecorder.CLICK_RECORD_FAILED_METRIC
+                            DatabaseClickEventRecorder.CLICK_RECORD_FAILED_METRIC,
+                            ClickStatsBatchServiceImpl.BATCH_PERSIST_METRIC,
+                            ClickStatsBatchServiceImpl.BATCH_CLICKS_PERSISTED_METRIC
                     )));
 
             mvc.perform(get("/actuator/metrics/{metric}", LocalRouteCache.REQUESTS_METRIC))
@@ -122,6 +125,16 @@ class ActuatorMetricsExposureTest {
             mvc.perform(get("/actuator/metrics/{metric}", DatabaseClickEventRecorder.CLICK_RECORD_FAILED_METRIC))
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$.name").value(DatabaseClickEventRecorder.CLICK_RECORD_FAILED_METRIC));
+
+            mvc.perform(get("/actuator/metrics/{metric}", ClickStatsBatchServiceImpl.BATCH_PERSIST_METRIC))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value(ClickStatsBatchServiceImpl.BATCH_PERSIST_METRIC))
+                    .andExpect(jsonPath("$.availableTags[?(@.tag=='result')].values[*]",
+                            hasItems("applied", "duplicate", "empty")));
+
+            mvc.perform(get("/actuator/metrics/{metric}", ClickStatsBatchServiceImpl.BATCH_CLICKS_PERSISTED_METRIC))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value(ClickStatsBatchServiceImpl.BATCH_CLICKS_PERSISTED_METRIC));
         }
     }
 }
