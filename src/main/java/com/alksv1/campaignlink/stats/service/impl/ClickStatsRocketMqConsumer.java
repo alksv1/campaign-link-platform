@@ -34,8 +34,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * 消费端采取 At-Least-Once + {@code click_batch_dedup} 幂等去重语义：
  * <ul>
  *   <li>反序列化损坏或业务不变式非法的毒丸消息直接记录指标并跳过，避免无限重试阻塞队列；</li>
- *   <li>持久化阶段发生瞬态数据库异常时返回 {@link ConsumeConcurrentlyStatus#RECONSUME_LATER}，
- *       依赖 RocketMQ 退避重投与 {@link ClickStatsBatchService} 幂等去重保障零重复累加。</li>
+ *   <li>首次持久化失败时停止消费，仅确认此前已处理的消息，由 RocketMQ 重投失败及后续消息。</li>
  * </ul></p>
  */
 @Service
@@ -92,8 +91,8 @@ public class ClickStatsRocketMqConsumer implements SmartLifecycle, AutoCloseable
             return ConsumeConcurrentlyStatus.CONSUME_SUCCESS;
         }
 
-        boolean retryRequired = false;
-        for (MessageExt message : messages) {
+        for (int index = 0; index < messages.size(); index++) {
+            MessageExt message = messages.get(index);
             if (message == null) {
                 continue;
             }
@@ -127,7 +126,6 @@ public class ClickStatsRocketMqConsumer implements SmartLifecycle, AutoCloseable
                 consumeLatencyTimer.record(System.nanoTime() - startNanos, TimeUnit.NANOSECONDS);
             } catch (RuntimeException exception) {
                 retryCounter.increment();
-                retryRequired = true;
                 log.warn(
                         "消费点击统计批次落库失败，将由 RocketMQ 重试投递: msgId={}, batchId={}, reconsumeTimes={}",
                         msgId,
@@ -135,12 +133,18 @@ public class ClickStatsRocketMqConsumer implements SmartLifecycle, AutoCloseable
                         message.getReconsumeTimes(),
                         exception
                 );
+                if (context == null) {
+                    return ConsumeConcurrentlyStatus.RECONSUME_LATER;
+                }
+                // RocketMQ 5.3.2 在 RECONSUME_LATER 时会将 ackIndex 重置为 -1，部分确认必须返回成功。
+                context.setAckIndex(index - 1);
+                return index == 0
+                        ? ConsumeConcurrentlyStatus.RECONSUME_LATER
+                        : ConsumeConcurrentlyStatus.CONSUME_SUCCESS;
             }
         }
 
-        return retryRequired
-                ? ConsumeConcurrentlyStatus.RECONSUME_LATER
-                : ConsumeConcurrentlyStatus.CONSUME_SUCCESS;
+        return ConsumeConcurrentlyStatus.CONSUME_SUCCESS;
     }
 
     @Override

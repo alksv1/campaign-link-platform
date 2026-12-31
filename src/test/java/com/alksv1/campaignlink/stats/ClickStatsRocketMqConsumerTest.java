@@ -14,6 +14,7 @@ import org.apache.rocketmq.client.consumer.listener.ConsumeConcurrentlyStatus;
 import org.apache.rocketmq.client.consumer.listener.MessageListenerConcurrently;
 import org.apache.rocketmq.client.exception.MQClientException;
 import org.apache.rocketmq.common.message.MessageExt;
+import org.apache.rocketmq.common.message.MessageQueue;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import tools.jackson.databind.ObjectMapper;
@@ -101,15 +102,18 @@ class ClickStatsRocketMqConsumerTest {
     }
 
     @Test
-    void returnsReconsumeLaterOnTransientPersistenceFailureIncludingMixedBatch() {
+    void acknowledgesOnlyTheCompletedPrefixAndStopsAtTheFirstPersistenceFailure() {
         ClickStatsBatchService batchService = mock(ClickStatsBatchService.class);
         RocketMqConsumerClient client = mock(RocketMqConsumerClient.class);
         SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
 
         ClickStatsBatch okBatch = sampleBatch("batch-ok-mixed");
+        ClickStatsBatch duplicateBatch = sampleBatch("batch-duplicate");
         ClickStatsBatch failingBatch = sampleBatch("batch-db-down");
+        ClickStatsBatch pendingBatch = sampleBatch("batch-pending");
 
         when(batchService.persistBatch(okBatch)).thenReturn(BatchPersistResult.APPLIED);
+        when(batchService.persistBatch(duplicateBatch)).thenReturn(BatchPersistResult.DUPLICATE_SKIPPED);
         when(batchService.persistBatch(failingBatch)).thenThrow(new RuntimeException("MySQL connection refused"));
 
         ClickStatsRocketMqConsumer consumer = new ClickStatsRocketMqConsumer(
@@ -120,14 +124,18 @@ class ClickStatsRocketMqConsumerTest {
         MessageExt badMsg = toMessage("msg-fail", failingBatch);
         badMsg.setReconsumeTimes(2);
 
+        ConsumeConcurrentlyContext context = new ConsumeConcurrentlyContext(new MessageQueue());
         ConsumeConcurrentlyStatus status = consumer.consumeMessages(
-                List.of(okMsg, badMsg),
-                mock(ConsumeConcurrentlyContext.class)
+                List.of(okMsg, toMessage("msg-duplicate", duplicateBatch), badMsg, toMessage("msg-pending", pendingBatch)),
+                context
         );
 
-        assertThat(status).isEqualTo(ConsumeConcurrentlyStatus.RECONSUME_LATER);
+        assertThat(status).isEqualTo(ConsumeConcurrentlyStatus.CONSUME_SUCCESS);
+        assertThat(context.getAckIndex()).isEqualTo(1);
         verify(batchService).persistBatch(okBatch);
+        verify(batchService).persistBatch(duplicateBatch);
         verify(batchService).persistBatch(failingBatch);
+        verify(batchService, never()).persistBatch(pendingBatch);
         assertThat(meterRegistry.get(ClickStatsRocketMqConsumer.CONSUME_METRIC)
                 .tag(ClickStatsRocketMqConsumer.RESULT_TAG, "applied").counter().count()).isEqualTo(1.0);
         assertThat(meterRegistry.get(ClickStatsRocketMqConsumer.CONSUME_METRIC)
@@ -136,6 +144,26 @@ class ClickStatsRocketMqConsumerTest {
         // Empty / null list returns CONSUME_SUCCESS safely
         assertThat(consumer.consumeMessages(null, null)).isEqualTo(ConsumeConcurrentlyStatus.CONSUME_SUCCESS);
         assertThat(consumer.consumeMessages(List.of(), null)).isEqualTo(ConsumeConcurrentlyStatus.CONSUME_SUCCESS);
+    }
+
+    @Test
+    void retriesTheEntireBatchWhenTheFirstMessageFails() {
+        ClickStatsBatchService batchService = mock(ClickStatsBatchService.class);
+        ClickStatsBatch failing = sampleBatch("first-failure");
+        ClickStatsBatch pending = sampleBatch("pending");
+        when(batchService.persistBatch(failing)).thenThrow(new RuntimeException("MySQL unavailable"));
+        ClickStatsRocketMqConsumer consumer = new ClickStatsRocketMqConsumer(
+                properties, codec, batchService, mock(RocketMqConsumerClient.class), new SimpleMeterRegistry()
+        );
+        ConsumeConcurrentlyContext context = new ConsumeConcurrentlyContext(new MessageQueue());
+
+        ConsumeConcurrentlyStatus status = consumer.consumeMessages(
+                List.of(toMessage("m1", failing), toMessage("m2", pending)), context
+        );
+
+        assertThat(status).isEqualTo(ConsumeConcurrentlyStatus.RECONSUME_LATER);
+        assertThat(context.getAckIndex()).isEqualTo(-1);
+        verify(batchService, never()).persistBatch(pending);
     }
 
     @Test

@@ -230,6 +230,40 @@ class AsyncAggregatingClickEventRecorderTest {
     }
 
     @Test
+    void tracksQueueDepthAcrossOffersBulkDrainAndShutdown() {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        AsyncStatsProperties props = new AsyncStatsProperties(
+                true, 32, Duration.ofSeconds(60), 4, 500, Duration.ofSeconds(3)
+        );
+        ClickEventRecordCommand event = new ClickEventRecordCommand(1L, 10L, "Depth001", "wechat", null, null, null);
+        List<ClickStatsBatch> dispatched = new CopyOnWriteArrayList<>();
+        try (AsyncAggregatingClickEventRecorder recorder = new AsyncAggregatingClickEventRecorder(
+                props, dispatched::add, defaultController(registry, FIXED_CLOCK), registry, FIXED_CLOCK
+        )) {
+            var gauge = registry.get(AsyncAggregatingClickEventRecorder.QUEUE_SIZE_METRIC).gauge();
+            assertThat(gauge.value()).isZero();
+            // 启动前填充队列，确保后台线程能一次取出多条。
+            for (int i = 1; i <= 9; i++) {
+                recorder.record(event);
+                assertThat(recorder.queueSize()).isEqualTo(i);
+                assertThat(gauge.value()).isEqualTo(i);
+            }
+
+            recorder.start();
+            recorder.flushNow();
+            assertThat(recorder.queueSize()).isZero();
+            assertThat(gauge.value()).isZero();
+            assertThat(dispatched).hasSize(3);
+
+            recorder.record(event);
+            recorder.stop();
+            assertThat(recorder.queueSize()).isZero();
+            assertThat(gauge.value()).isZero();
+            assertThat(dispatched).hasSize(4);
+        }
+    }
+
+    @Test
     void dropsOverflowWithoutBlockingWhenQueueIsSaturatedAndDegradationDisabled() throws Exception {
         CountDownLatch dispatcherEntered = new CountDownLatch(1);
         CountDownLatch releaseDispatcher = new CountDownLatch(1);
@@ -281,6 +315,7 @@ class AsyncAggregatingClickEventRecorderTest {
 
             releaseDispatcher.countDown();
             recorder.flushNow();
+            assertThat(registry.get(AsyncAggregatingClickEventRecorder.QUEUE_SIZE_METRIC).gauge().value()).isZero();
         }
 
         long totalDispatchedClicks = dispatched.stream()
@@ -581,7 +616,7 @@ class AsyncAggregatingClickEventRecorderTest {
             recorder.record(new ClickEventRecordCommand(1L, 10L, "Block001", "wechat", null, "curl/8.7.1", null));
             assertThat(dispatcherEntered.await(2, TimeUnit.SECONDS)).isTrue();
 
-            // 写入 7 条：第 7 条评估时 queue.size()=6 (0.60) -> 升级为 LEVEL_1
+            // 写入 7 条：第 7 条评估时队列深度为 6 (0.60) -> 升级为 LEVEL_1
             for (int i = 0; i < 7; i++) {
                 recorder.record(new ClickEventRecordCommand(1L, 10L, "FillL101", "wechat", null, "curl/8.7.1", null));
             }

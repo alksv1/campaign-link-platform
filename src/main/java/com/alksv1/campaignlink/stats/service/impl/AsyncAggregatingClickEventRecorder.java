@@ -37,6 +37,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -45,10 +46,10 @@ import java.util.concurrent.locks.ReentrantLock;
  *
  * <p>核心设计：
  * <ol>
- *   <li>HTTP 302 热路径先经 {@link StatsDegradationController} 无锁评估三级降级水位：
+ *   <li>HTTP 302 热路径无锁读取近似队列深度，交由 {@link StatsDegradationController} 评估三级降级水位：
  *       {@link StatsDegradationLevel#LEVEL_2} 下直接短路丢弃不分配事件对象；
  *       {@link StatsDegradationLevel#LEVEL_1} 下不保留原始 {@code User-Agent} 字符串；
- *       正常态仅执行 O(1) 非阻塞 {@link ArrayBlockingQueue#offer(Object)}，队列满时限频告警并丢弃；</li>
+ *       正常态执行一次 {@link ArrayBlockingQueue#offer(Object)}，获取一次队列锁，不等待空位，队列满时限频告警并丢弃；</li>
  *   <li>单一后台守护线程 {@value #WORKER_THREAD_NAME} 独占普通 {@link HashMap} 完成分钟截断与点击累加，
  *       零并发 Map 竞争；在 {@link StatsDegradationLevel#LEVEL_1} 轻量化模式下跳过 UA 解析，保留 100% 精确 PV
  *       并按确定性步长对渠道归因采样（未采样部分归入 {@value StatsDegradationLevel#LEVEL_1_UNSAMPLED_CHANNEL}）；</li>
@@ -80,6 +81,7 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
     private final StatsDegradationController degradationController;
     private final Clock clock;
     private final ArrayBlockingQueue<QueuedClickEvent> queue;
+    private final AtomicInteger approximateQueueSize = new AtomicInteger();
 
     private final Counter enqueuedCounter;
     private final Counter droppedQueueFullCounter;
@@ -124,8 +126,8 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
         this.droppedDegradedCounter = registerEventsCounter(meterRegistry, "dropped_degraded");
         this.flushSuccessCounter = registerFlushesCounter(meterRegistry, "success");
         this.flushFailedCounter = registerFlushesCounter(meterRegistry, "failed");
-        Gauge.builder(QUEUE_SIZE_METRIC, this.queue, ArrayBlockingQueue::size)
-                .description("Current number of click events queued in the async aggregator")
+        Gauge.builder(QUEUE_SIZE_METRIC, this, AsyncAggregatingClickEventRecorder::queueSize)
+                .description("Approximate number of click events queued in the async aggregator")
                 .register(meterRegistry);
     }
 
@@ -151,7 +153,7 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
             return;
         }
 
-        StatsDegradationLevel level = degradationController.evaluate(queue.size(), properties.queueCapacity());
+        StatsDegradationLevel level = degradationController.evaluate(queueSize(), properties.queueCapacity());
         if (level == StatsDegradationLevel.LEVEL_2) {
             droppedDegradedCounter.increment();
             logDegradedShedThrottled(command);
@@ -176,9 +178,11 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
             logQueueFullThrottled(command);
             return;
         }
+        approximateQueueSize.incrementAndGet();
 
         // 并发停机保护：若停机线程在 offer 完成前已结束排空并退出，移除遗留事件并归类为 dropped_shutdown
         if (!accepting.get() && workerExited && queue.remove(event)) {
+            approximateQueueSize.decrementAndGet();
             droppedShutdownCounter.increment();
             return;
         }
@@ -235,7 +239,8 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
     }
 
     public int queueSize() {
-        return queue.size();
+        // 消费可能先于 offer 后的递增。仅在读取时限幅，保留增减差值，排空时自然归零。
+        return Math.clamp(approximateQueueSize.get(), 0, properties.queueCapacity());
     }
 
     public int queueCapacity() {
@@ -276,7 +281,7 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
                     Thread.currentThread().interrupt();
                     log.warn(
                             "异步点击聚合器关闭等待被中断: remainingQueueSize={}",
-                            queue.size(),
+                            queueSize(),
                             interruptedException
                     );
                     return;
@@ -285,7 +290,7 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
                     log.warn(
                             "异步点击聚合器关闭等待超时，仍有未排空事件: shutdownTimeout={}, remainingQueueSize={}",
                             properties.shutdownTimeout(),
-                            queue.size()
+                            queueSize()
                     );
                 }
             }
@@ -325,12 +330,12 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
             while (running.get() || !queue.isEmpty() || !pendingMap.isEmpty() || !pendingFlushWaiters.isEmpty()) {
                 List<CompletableFuture<Void>> flushWaiters = pollAllFlushWaiters();
                 if (!flushWaiters.isEmpty()) {
+                    // 显式刷盘需按真实队列快照排空，不能依赖可能滞后的近似值。
                     int targetDrain = queue.size();
                     int drainedTotal = 0;
                     while (drainedTotal < targetDrain) {
                         int limit = Math.min(drainChunkSize, targetDrain - drainedTotal);
-                        drainBuffer.clear();
-                        int drained = queue.drainTo(drainBuffer, limit);
+                        int drained = drainEvents(drainBuffer, limit);
                         if (drained == 0) {
                             break;
                         }
@@ -351,14 +356,13 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
                         flushPending(pendingMap);
                         bufferedEvents = 0;
                     }
-                    degradationController.evaluate(queue.size(), properties.queueCapacity());
+                    degradationController.evaluate(queueSize(), properties.queueCapacity());
                     completeWaiters(flushWaiters);
                     continue;
                 }
 
                 if (!running.get()) {
-                    drainBuffer.clear();
-                    int drained = queue.drainTo(drainBuffer, drainChunkSize);
+                    int drained = drainEvents(drainBuffer, drainChunkSize);
                     if (drained > 0) {
                         for (int i = 0; i < drained; i++) {
                             if (pendingMap.isEmpty()) {
@@ -395,6 +399,7 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
 
                 QueuedClickEvent first = pollNextEvent(waitNanos);
                 if (first != null) {
+                    approximateQueueSize.decrementAndGet();
                     if (pendingMap.isEmpty()) {
                         windowStartNanos = System.nanoTime();
                     }
@@ -405,8 +410,7 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
                         bufferedEvents = 0;
                     }
 
-                    drainBuffer.clear();
-                    int drained = queue.drainTo(drainBuffer, drainChunkSize);
+                    int drained = drainEvents(drainBuffer, drainChunkSize);
                     for (int i = 0; i < drained; i++) {
                         if (pendingMap.isEmpty()) {
                             windowStartNanos = System.nanoTime();
@@ -425,12 +429,26 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
                     bufferedEvents = 0;
                 }
 
-                degradationController.evaluate(queue.size(), properties.queueCapacity());
+                degradationController.evaluate(queueSize(), properties.queueCapacity());
             }
         } finally {
             workerExited = true;
+            // 最后一次判空与发布 workerExited 之间仍可能有在途 offer，后续入队由 record 自行移除。
+            while (!running.get() && queue.poll() != null) {
+                approximateQueueSize.decrementAndGet();
+                droppedShutdownCounter.increment();
+            }
             completeWaiters(pollAllFlushWaiters());
         }
+    }
+
+    private int drainEvents(List<QueuedClickEvent> buffer, int limit) {
+        buffer.clear();
+        int drained = queue.drainTo(buffer, limit);
+        if (drained > 0) {
+            approximateQueueSize.addAndGet(-drained);
+        }
+        return drained;
     }
 
     private QueuedClickEvent pollNextEvent(long waitNanos) {
@@ -545,10 +563,10 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
         try {
             clickBatchDispatcher.dispatch(batch);
             flushSuccessCounter.increment();
-            degradationController.recordDispatchSuccess(queue.size(), properties.queueCapacity());
+            degradationController.recordDispatchSuccess(queueSize(), properties.queueCapacity());
         } catch (RuntimeException exception) {
             flushFailedCounter.increment();
-            degradationController.recordDispatchFailure(queue.size(), properties.queueCapacity());
+            degradationController.recordDispatchFailure(queueSize(), properties.queueCapacity());
             log.warn(
                     "异步点击聚合批次落库失败，已隔离异常以维持后台线程运行: batchId={}, bucketCount={}, totalClicks={}",
                     batchId,
@@ -585,7 +603,7 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
             long suppressed = suppressedDegradedLogs.getAndSet(0L);
             log.warn(
                     "统计链路处于 Level 2 降级熔断态，已丢弃当前点击事件以保护 302 跳转延迟: queueSize={}, queueCapacity={}, suppressedSinceLastLog={}, campaignId={}, trackingLinkId={}",
-                    queue.size(),
+                    queueSize(),
                     properties.queueCapacity(),
                     suppressed,
                     command.campaignId(),

@@ -202,6 +202,26 @@ class ClickStatsBatchServiceTest {
         }
 
         @Test
+        void ordersChannelsIgnoringCaseAndUsesExactSpellingOnlyAfterOtherIndexColumns() {
+            ClickBatchDedupMapper dedupMapper = mock(ClickBatchDedupMapper.class);
+            ClickStatsMinuteMapper minuteMapper = mock(ClickStatsMinuteMapper.class);
+            when(dedupMapper.insertIgnore("mixed-case", 4, 10L)).thenReturn(1);
+            ClickStatsBatchServiceImpl service = new ClickStatsBatchServiceImpl(
+                    dedupMapper, minuteMapper, new SimpleMeterRegistry()
+            );
+
+            LocalDateTime minute = LocalDateTime.of(2026, 6, 15, 10, 0);
+            ClickStatsBucket lower = new ClickStatsBucket(1L, 10L, "a", minute, null, null, 1L);
+            ClickStatsBucket upper = new ClickStatsBucket(1L, 10L, "A", minute, null, null, 2L);
+            ClickStatsBucket later = new ClickStatsBucket(1L, 10L, "A", minute.plusMinutes(1), null, null, 3L);
+            ClickStatsBucket other = new ClickStatsBucket(1L, 10L, "B", minute, null, null, 4L);
+
+            service.persistBatch(new ClickStatsBatch("mixed-case", List.of(other, later, lower, upper)));
+
+            verify(minuteMapper).batchUpsert(List.of(upper, lower, later, other));
+        }
+
+        @Test
         @SuppressWarnings("unchecked")
         void chunksLargeBatchIntoUpsertSlicesOfMaxChunkSize() {
             ClickBatchDedupMapper dedupMapper = mock(ClickBatchDedupMapper.class);
