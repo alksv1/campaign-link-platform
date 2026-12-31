@@ -34,10 +34,13 @@ FAULT_INJECTOR_PID=""
 WRK_PID=""
 STATS_PID=""
 REDIS_OUTAGE_TARGET_CONTAINER=""
+MQ_OUTAGE_TARGET_CONTAINER=""
 STATS_SECTION_FILE=""
 TELEMETRY_SECTION_FILE=""
 RESILIENCE_SECTION_FILE=""
+STATS_PIPELINE_SECTION_FILE=""
 FAULT_TIMELINE_SECTION_FILE=""
+MQ_FAULT_TIMELINE_SECTION_FILE=""
 BREAKDOWN_WAVE_FILE=""
 FAULT_LOG_FILE=""
 BENCH_EXIT_CODE=0
@@ -50,18 +53,18 @@ Usage: run_bench.sh [options]
 Options:
   --base-url <url>             Target app base URL (default: http://127.0.0.1:8080)
   --codes-file <path>          Path to seeded short codes file (default: short_codes.txt)
-  --meta-file <path>           Optional path to seed_meta.json with hotLinks for breakdown invalidation
-  --cache-profile <name>       Cache profile label recorded in summary report (default: default)
-  --scenarios <list>           Comma-separated scenarios: uniform,hotkey,penetration,breakdown,redis-outage
+  --meta-file <path>           Optional path to seed_meta.json with campaign_id and hotLinks
+  --cache-profile <name>       Cache/stats profile label recorded in summary report (default: default)
+  --scenarios <list>           Comma-separated scenarios: uniform,hotkey,penetration,breakdown,redis-outage,mq-outage
                                (default: uniform,hotkey)
   --threads <n>                wrk threads (default: 4)
   --connections <n>            wrk concurrent connections (default: 100)
   --warmup <sec>               Warmup duration in seconds (default: 10)
-  --duration <sec>             Formal sampling duration in seconds (default: 30; >=35s recommended for redis-outage)
+  --duration <sec>             Formal sampling duration in seconds (default: 30; >=35s recommended for outage drills)
   --breakdown-interval <sec>   Seconds between hotspot invalidation waves during breakdown (default: 2)
-  --fault-delay <sec>          Seconds into redis-outage measurement before pausing Redis (default: 5)
-  --fault-duration <sec>       Seconds Redis remains paused during redis-outage before unpausing (default: 15)
-  --compose-file <path>        Docker Compose file for MySQL/Redis/app metrics
+  --fault-delay <sec>          Seconds into outage measurement before pausing target container (default: 5)
+  --fault-duration <sec>       Seconds target container remains paused before unpausing (default: 15)
+  --compose-file <path>        Docker Compose file for MySQL/Redis/RocketMQ/app metrics
                                (default: scripts/bench/docker-compose.bench.yaml)
   --image-tag <tag>            Image tag label recorded in summary report (default: unknown)
   --output-dir <dir>           Directory for raw logs and summary.md (default: bench-results)
@@ -175,6 +178,9 @@ resolve_lua_script() {
     redis-outage)
       printf '%s/redis_outage.lua' "${SCRIPT_DIR}"
       ;;
+    mq-outage)
+      printf '%s/uniform.lua' "${SCRIPT_DIR}"
+      ;;
     *)
       printf '%s/%s.lua' "${SCRIPT_DIR}" "${scenario}"
       ;;
@@ -246,6 +252,7 @@ if [ "${#SCENARIO_LIST[@]}" -eq 0 ]; then
 fi
 
 HAS_REDIS_OUTAGE="false"
+HAS_MQ_OUTAGE="false"
 for raw_scenario in "${SCENARIO_LIST[@]}"; do
   scenario="$(printf '%s' "${raw_scenario}" | tr -d '[:space:]')"
   case "${scenario}" in
@@ -253,8 +260,11 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
     redis-outage)
       HAS_REDIS_OUTAGE="true"
       ;;
+    mq-outage)
+      HAS_MQ_OUTAGE="true"
+      ;;
     *)
-      echo "Error: unsupported scenario '${scenario}'. Allowed: uniform, hotkey, penetration, breakdown, redis-outage." >&2
+      echo "Error: unsupported scenario '${scenario}'. Allowed: uniform, hotkey, penetration, breakdown, redis-outage, mq-outage." >&2
       exit 1
       ;;
   esac
@@ -276,8 +286,8 @@ inspect_container_paused() {
   docker inspect -f '{{.State.Paused}}' "${cid}" 2>/dev/null | tr -d '\r[:space:]' || true
 }
 
-ensure_redis_unpaused() {
-  local cid="${1:-${REDIS_OUTAGE_TARGET_CONTAINER}}"
+ensure_container_unpaused() {
+  local cid="$1"
   if [ -z "${cid}" ] || ! command -v docker >/dev/null 2>&1; then
     return 0
   fi
@@ -303,7 +313,10 @@ stop_fault_injector() {
     FAULT_INJECTOR_PID=""
   fi
   if [ -n "${REDIS_OUTAGE_TARGET_CONTAINER}" ]; then
-    ensure_redis_unpaused "${REDIS_OUTAGE_TARGET_CONTAINER}"
+    ensure_container_unpaused "${REDIS_OUTAGE_TARGET_CONTAINER}"
+  fi
+  if [ -n "${MQ_OUTAGE_TARGET_CONTAINER}" ]; then
+    ensure_container_unpaused "${MQ_OUTAGE_TARGET_CONTAINER}"
   fi
 }
 
@@ -317,6 +330,7 @@ cleanup() {
   stop_breakdown_invalidator
   stop_fault_injector
   REDIS_OUTAGE_TARGET_CONTAINER=""
+  MQ_OUTAGE_TARGET_CONTAINER=""
   if [ -n "${STATS_PID}" ]; then
     kill "${STATS_PID}" 2>/dev/null || true
     wait "${STATS_PID}" 2>/dev/null || true
@@ -331,8 +345,14 @@ cleanup() {
   if [ -n "${RESILIENCE_SECTION_FILE}" ]; then
     rm -f "${RESILIENCE_SECTION_FILE}"
   fi
+  if [ -n "${STATS_PIPELINE_SECTION_FILE}" ]; then
+    rm -f "${STATS_PIPELINE_SECTION_FILE}"
+  fi
   if [ -n "${FAULT_TIMELINE_SECTION_FILE}" ]; then
     rm -f "${FAULT_TIMELINE_SECTION_FILE}"
+  fi
+  if [ -n "${MQ_FAULT_TIMELINE_SECTION_FILE}" ]; then
+    rm -f "${MQ_FAULT_TIMELINE_SECTION_FILE}"
   fi
   if [ -n "${BREAKDOWN_WAVE_FILE}" ]; then
     rm -f "${BREAKDOWN_WAVE_FILE}"
@@ -372,6 +392,69 @@ get_redis_container_id() {
     return 0
   fi
   docker compose -f "${COMPOSE_FILE}" ps -q redis 2>/dev/null | head -n 1 | tr -d '\r[:space:]' || true
+}
+
+get_rocketmq_broker_container_id() {
+  if [ ! -f "${COMPOSE_FILE}" ] || ! command -v docker >/dev/null 2>&1; then
+    printf ''
+    return 0
+  fi
+  docker compose -f "${COMPOSE_FILE}" --profile rocketmq ps -q rocketmq-broker 2>/dev/null | head -n 1 | tr -d '\r[:space:]' || true
+}
+
+extract_campaign_id() {
+  if [ -z "${META_FILE}" ] || [ ! -f "${META_FILE}" ]; then
+    printf ''
+    return 0
+  fi
+  if command -v jq >/dev/null 2>&1; then
+    jq -r '.campaign_id // empty' "${META_FILE}" 2>/dev/null | tr -d '\r[:space:]' || true
+    return 0
+  fi
+  if [ -n "${PYTHON_BIN}" ]; then
+    "${PYTHON_BIN}" -c '
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    cid = data.get("campaign_id")
+    if cid is not None:
+        print(int(cid))
+except Exception:
+    pass
+' "${META_FILE}" 2>/dev/null | tr -d '\r[:space:]' || true
+  fi
+}
+
+query_campaign_total_clicks() {
+  local campaign_id="$1"
+  if [ -z "${campaign_id}" ] || ! command -v curl >/dev/null 2>&1; then
+    printf ''
+    return 0
+  fi
+  local base="${BASE_URL%/}"
+  local payload
+  payload="$(curl -fsS --connect-timeout 2 --max-time 5 "${base}/api/campaigns/${campaign_id}/stats" 2>/dev/null || true)"
+  if [ -z "${payload}" ]; then
+    printf ''
+    return 0
+  fi
+  if command -v jq >/dev/null 2>&1; then
+    printf '%s' "${payload}" | jq -r '.totalClicks // empty' 2>/dev/null | tr -d '\r[:space:]' || true
+    return 0
+  fi
+  if [ -n "${PYTHON_BIN}" ]; then
+    "${PYTHON_BIN}" -c '
+import json, sys
+try:
+    data = json.loads(sys.stdin.read())
+    val = data.get("totalClicks")
+    if val is not None:
+        print(int(val))
+except Exception:
+    pass
+' <<< "${payload}" 2>/dev/null | tr -d '\r[:space:]' || true
+  fi
 }
 
 get_redis_commands() {
@@ -629,11 +712,12 @@ compute_fault_schedule() {
   printf '%s|%s|%s|%s' "${eff_delay}" "${eff_fault}" "${eff_recovery}" "${clamped}"
 }
 
-run_redis_fault_injector() {
-  local redis_cid="$1"
+run_container_fault_injector() {
+  local target_cid="$1"
   local delay_sec="$2"
   local fault_sec="$3"
   local log_file="$4"
+  local scenario_label="${5:-redis-outage}"
   local sleep_pid=""
   local is_paused="false"
 
@@ -643,8 +727,8 @@ run_redis_fault_injector() {
       kill "${sleep_pid}" 2>/dev/null || true
     fi
     if [ "${is_paused}" = "true" ]; then
-      docker unpause "${redis_cid}" >/dev/null 2>&1 || true
-      _trap_paused="$(inspect_container_paused "${redis_cid}")"
+      docker unpause "${target_cid}" >/dev/null 2>&1 || true
+      _trap_paused="$(inspect_container_paused "${target_cid}")"
       printf "UNPAUSE_UTC=%s\nUNPAUSE_EPOCH=%s\nUNPAUSE_STATUS=trap_recovered (paused=%s)\n" \
         "$(date -u "+%Y-%m-%d %H:%M:%S UTC")" "$(date -u "+%s")" "${_trap_paused:-unknown}" >> "${log_file}"
     fi
@@ -663,23 +747,23 @@ run_redis_fault_injector() {
   local pause_utc pause_epoch paused_state
   pause_utc="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
   pause_epoch="$(date -u '+%s')"
-  if docker pause "${redis_cid}" >/dev/null 2>&1; then
-    paused_state="$(inspect_container_paused "${redis_cid}")"
+  if docker pause "${target_cid}" >/dev/null 2>&1; then
+    paused_state="$(inspect_container_paused "${target_cid}")"
     if [ "${paused_state}" = "true" ]; then
       is_paused="true"
       printf 'PAUSE_UTC=%s\nPAUSE_EPOCH=%s\nPAUSE_STATUS=ok (paused=true)\n' "${pause_utc}" "${pause_epoch}" >> "${log_file}"
-      echo "[redis-outage] Fault injected at ${pause_utc}: docker pause ${redis_cid} verified (State.Paused=true; holding for ${fault_sec}s)..."
+      echo "[${scenario_label}] Fault injected at ${pause_utc}: docker pause ${target_cid} verified (State.Paused=true; holding for ${fault_sec}s)..."
     else
       printf 'PAUSE_UTC=%s\nPAUSE_EPOCH=%s\nPAUSE_STATUS=failed (state_paused=%s)\n' "${pause_utc}" "${pause_epoch}" "${paused_state:-unknown}" >> "${log_file}"
-      echo "[redis-outage] Error: docker pause ${redis_cid} exited 0 but State.Paused='${paused_state:-unknown}' (expected true) at ${pause_utc}." >&2
+      echo "[${scenario_label}] Error: docker pause ${target_cid} exited 0 but State.Paused='${paused_state:-unknown}' (expected true) at ${pause_utc}." >&2
       if [ -z "${paused_state}" ]; then
-        docker unpause "${redis_cid}" >/dev/null 2>&1 || true
+        docker unpause "${target_cid}" >/dev/null 2>&1 || true
       fi
       exit 1
     fi
   else
     printf 'PAUSE_UTC=%s\nPAUSE_EPOCH=%s\nPAUSE_STATUS=failed (pause_cmd_error)\n' "${pause_utc}" "${pause_epoch}" >> "${log_file}"
-    echo "[redis-outage] Error: docker pause ${redis_cid} failed at ${pause_utc}." >&2
+    echo "[${scenario_label}] Error: docker pause ${target_cid} failed at ${pause_utc}." >&2
     exit 1
   fi
 
@@ -691,9 +775,9 @@ run_redis_fault_injector() {
     sleep_pid=""
     if [ "${wait_rc}" -ne 0 ]; then
       if [ "${is_paused}" = "true" ]; then
-        docker unpause "${redis_cid}" >/dev/null 2>&1 || true
+        docker unpause "${target_cid}" >/dev/null 2>&1 || true
         is_paused="false"
-        paused_state="$(inspect_container_paused "${redis_cid}")"
+        paused_state="$(inspect_container_paused "${target_cid}")"
         printf 'UNPAUSE_UTC=%s\nUNPAUSE_EPOCH=%s\nUNPAUSE_STATUS=interrupted_recovered (paused=%s)\n' \
           "$(date -u '+%Y-%m-%d %H:%M:%S UTC')" "$(date -u '+%s')" "${paused_state:-unknown}" >> "${log_file}"
       fi
@@ -704,21 +788,21 @@ run_redis_fault_injector() {
   local unpause_utc unpause_epoch
   unpause_utc="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
   unpause_epoch="$(date -u '+%s')"
-  if docker unpause "${redis_cid}" >/dev/null 2>&1; then
-    paused_state="$(inspect_container_paused "${redis_cid}")"
+  if docker unpause "${target_cid}" >/dev/null 2>&1; then
+    paused_state="$(inspect_container_paused "${target_cid}")"
     if [ "${paused_state}" = "false" ]; then
       is_paused="false"
       printf 'UNPAUSE_UTC=%s\nUNPAUSE_EPOCH=%s\nUNPAUSE_STATUS=ok (paused=false)\n' "${unpause_utc}" "${unpause_epoch}" >> "${log_file}"
-      echo "[redis-outage] Fault cleared at ${unpause_utc}: docker unpause ${redis_cid} verified (State.Paused=false)."
+      echo "[${scenario_label}] Fault cleared at ${unpause_utc}: docker unpause ${target_cid} verified (State.Paused=false)."
       exit 0
     else
       printf 'UNPAUSE_UTC=%s\nUNPAUSE_EPOCH=%s\nUNPAUSE_STATUS=failed (state_paused=%s)\n' "${unpause_utc}" "${unpause_epoch}" "${paused_state:-unknown}" >> "${log_file}"
-      echo "[redis-outage] Error: docker unpause ${redis_cid} exited 0 but State.Paused='${paused_state:-unknown}' (expected false) at ${unpause_utc}." >&2
+      echo "[${scenario_label}] Error: docker unpause ${target_cid} exited 0 but State.Paused='${paused_state:-unknown}' (expected false) at ${unpause_utc}." >&2
       exit 1
     fi
   else
     printf 'UNPAUSE_UTC=%s\nUNPAUSE_EPOCH=%s\nUNPAUSE_STATUS=failed (unpause_cmd_error)\n' "${unpause_utc}" "${unpause_epoch}" >> "${log_file}"
-    echo "[redis-outage] Error: docker unpause ${redis_cid} returned non-zero at ${unpause_utc}." >&2
+    echo "[${scenario_label}] Error: docker unpause ${target_cid} returned non-zero at ${unpause_utc}." >&2
     exit 1
   fi
 }
@@ -869,6 +953,127 @@ capture_resilience_metrics() {
     "${db_acq}" "${db_rej}" "${db_intr}" "${db_bypass}"
 }
 
+capture_stats_pipeline_metrics() {
+  local ev_enq ev_qfull ev_shed ev_shut
+  local fl_ok fl_fail q_size
+  local deg_level deg_to_l1 deg_to_l2 deg_to_l0
+  local l1_samp l1_unsamp
+  local mq_prod_ok mq_prod_fail
+  local mq_cons_app mq_cons_dup mq_cons_emp mq_cons_ret mq_cons_mal
+  local bp_app bp_dup bp_emp bp_clicks
+
+  ev_enq="$(query_actuator_metric "campaignlink.stats.async.events" "result:enqueued")"
+  ev_qfull="$(query_actuator_metric "campaignlink.stats.async.events" "result:dropped_queue_full")"
+  ev_shed="$(query_actuator_metric "campaignlink.stats.async.events" "result:dropped_degraded")"
+  ev_shut="$(query_actuator_metric "campaignlink.stats.async.events" "result:dropped_shutdown")"
+
+  fl_ok="$(query_actuator_metric "campaignlink.stats.async.flushes" "result:success")"
+  fl_fail="$(query_actuator_metric "campaignlink.stats.async.flushes" "result:failed")"
+  q_size="$(query_actuator_metric "campaignlink.stats.async.queue.size")"
+
+  deg_level="$(query_actuator_metric "campaignlink.stats.degradation.level")"
+  deg_to_l1="$(query_actuator_metric "campaignlink.stats.degradation.transitions" "to:level_1")"
+  deg_to_l2="$(query_actuator_metric "campaignlink.stats.degradation.transitions" "to:level_2")"
+  deg_to_l0="$(query_actuator_metric "campaignlink.stats.degradation.transitions" "to:level_0")"
+
+  l1_samp="$(query_actuator_metric "campaignlink.stats.degradation.level1.events" "channel_mode:sampled")"
+  l1_unsamp="$(query_actuator_metric "campaignlink.stats.degradation.level1.events" "channel_mode:unsampled")"
+
+  mq_prod_ok="$(query_actuator_metric "campaignlink.stats.mq.produce" "result:success")"
+  mq_prod_fail="$(query_actuator_metric "campaignlink.stats.mq.produce" "result:failed")"
+
+  mq_cons_app="$(query_actuator_metric "campaignlink.stats.mq.consume" "result:applied")"
+  mq_cons_dup="$(query_actuator_metric "campaignlink.stats.mq.consume" "result:duplicate")"
+  mq_cons_emp="$(query_actuator_metric "campaignlink.stats.mq.consume" "result:empty")"
+  mq_cons_ret="$(query_actuator_metric "campaignlink.stats.mq.consume" "result:retry")"
+  mq_cons_mal="$(query_actuator_metric "campaignlink.stats.mq.consume" "result:malformed")"
+
+  bp_app="$(query_actuator_metric "campaignlink.stats.batch.persist" "result:applied")"
+  bp_dup="$(query_actuator_metric "campaignlink.stats.batch.persist" "result:duplicate")"
+  bp_emp="$(query_actuator_metric "campaignlink.stats.batch.persist" "result:empty")"
+  bp_clicks="$(query_actuator_metric "campaignlink.stats.batch.clicks.persisted")"
+
+  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
+    "${ev_enq}" "${ev_qfull}" "${ev_shed}" "${ev_shut}" \
+    "${fl_ok}" "${fl_fail}" "${q_size}" \
+    "${deg_level}" "${deg_to_l1}" "${deg_to_l2}" "${deg_to_l0}" \
+    "${l1_samp}" "${l1_unsamp}" \
+    "${mq_prod_ok}" "${mq_prod_fail}" \
+    "${mq_cons_app}" "${mq_cons_dup}" "${mq_cons_emp}" "${mq_cons_ret}" "${mq_cons_mal}" \
+    "${bp_app}" "${bp_dup}" "${bp_emp}" "${bp_clicks}"
+}
+
+wait_for_stats_pipeline_settle() {
+  local max_wait_sec="${1:-10}"
+  local min_wait_sec="${2:-2}"
+  local campaign_id="${3:-}"
+  local before_cons_app="${4:-}"
+  local before_clicks="${5:-}"
+  local attempts=$(( max_wait_sec * 2 ))
+  local min_attempts=$(( min_wait_sec * 2 ))
+  local prev_clicks=""
+  local stable_hits=0
+  local i
+
+  for i in $(seq 1 "${attempts}"); do
+    sleep 0.5
+    if [ "${i}" -lt "${min_attempts}" ]; then
+      continue
+    fi
+    local deg_raw q_raw cons_raw cur_clicks
+    deg_raw="$(query_actuator_metric "campaignlink.stats.degradation.level")"
+    q_raw="$(query_actuator_metric "campaignlink.stats.async.queue.size")"
+    cons_raw="$(query_actuator_metric "campaignlink.stats.mq.consume" "result:applied")"
+    cur_clicks=""
+    if [ -n "${campaign_id}" ]; then
+      cur_clicks="$(query_campaign_total_clicks "${campaign_id}")"
+    fi
+
+    local deg_ok="true"
+    if is_number "${deg_raw}"; then
+      local deg_int
+      deg_int="$(awk -v v="${deg_raw}" 'BEGIN { printf "%.0f", v }')"
+      [ "${deg_int}" -eq 0 ] || deg_ok="false"
+    fi
+
+    local q_ok="true"
+    if is_number "${q_raw}"; then
+      local q_int
+      q_int="$(awk -v v="${q_raw}" 'BEGIN { printf "%.0f", v }')"
+      [ "${q_int}" -eq 0 ] || q_ok="false"
+    fi
+
+    local cons_ok="true"
+    if [ -n "${before_cons_app}" ] && is_number "${before_cons_app}" && is_number "${cons_raw}"; then
+      local d_cons
+      d_cons="$(calc_delta "${before_cons_app}" "${cons_raw}")"
+      [ "${d_cons}" != "N/A" ] && [ "${d_cons}" -gt 0 ] || cons_ok="false"
+    fi
+
+    local clicks_ok="true"
+    if [ -n "${before_clicks}" ] && is_number "${before_clicks}" && is_number "${cur_clicks}"; then
+      local d_clicks
+      d_clicks="$(calc_delta "${before_clicks}" "${cur_clicks}")"
+      [ "${d_clicks}" != "N/A" ] && [ "${d_clicks}" -gt 0 ] || clicks_ok="false"
+    fi
+
+    if [ "${deg_ok}" = "true" ] && [ "${q_ok}" = "true" ] && [ "${cons_ok}" = "true" ] && [ "${clicks_ok}" = "true" ]; then
+      if [ "${cur_clicks}" = "${prev_clicks}" ]; then
+        stable_hits=$(( stable_hits + 1 ))
+      else
+        stable_hits=0
+      fi
+      if [ "${stable_hits}" -ge 1 ]; then
+        return 0
+      fi
+    else
+      stable_hits=0
+    fi
+    prev_clicks="${cur_clicks}"
+  done
+  return 0
+}
+
 run_breakdown_invalidator() {
   local mode="$1"
   local interval="$2"
@@ -947,8 +1152,8 @@ capture_docker_stats_snapshot() {
   local cids=()
   local map_lines=()
   local svc cid
-  for svc in app mysql redis; do
-    cid="$(docker compose -f "${COMPOSE_FILE}" ps -q "${svc}" 2>/dev/null | head -n 1 | tr -d '\r[:space:]' || true)"
+  for svc in app mysql redis rocketmq-namesrv rocketmq-broker; do
+    cid="$(docker compose -f "${COMPOSE_FILE}" --profile rocketmq ps -q "${svc}" 2>/dev/null | head -n 1 | tr -d '\r[:space:]' || true)"
     if [ -n "${cid}" ]; then
       cids+=("${cid}")
       map_lines+=("${cid:0:12}|${svc}")
@@ -1069,6 +1274,22 @@ format_cb_state() {
   esac
 }
 
+format_degradation_level() {
+  local raw="$1"
+  if ! is_number "${raw}"; then
+    printf 'N/A'
+    return 0
+  fi
+  local code
+  code="$(awk -v v="${raw}" 'BEGIN { printf "%.0f", v }')"
+  case "${code}" in
+    0) printf 'LEVEL_0 (0)' ;;
+    1) printf 'LEVEL_1 (1)' ;;
+    2) printf 'LEVEL_2 (2)' ;;
+    *) printf 'UNKNOWN (%s)' "${code}" ;;
+  esac
+}
+
 format_tuple() {
   local all_na="true"
   local val
@@ -1119,13 +1340,18 @@ SUMMARY_FILE="${OUTPUT_DIR}/summary.md"
 STATS_SECTION_FILE="${OUTPUT_DIR}/.stats_section.md"
 TELEMETRY_SECTION_FILE="${OUTPUT_DIR}/.telemetry_section.md"
 RESILIENCE_SECTION_FILE="${OUTPUT_DIR}/.resilience_section.md"
+STATS_PIPELINE_SECTION_FILE="${OUTPUT_DIR}/.stats_pipeline_section.md"
 FAULT_TIMELINE_SECTION_FILE="${OUTPUT_DIR}/.fault_timeline_section.md"
+MQ_FAULT_TIMELINE_SECTION_FILE="${OUTPUT_DIR}/.mq_fault_timeline_section.md"
 RUN_TIMESTAMP_UTC="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+CAMPAIGN_ID="$(extract_campaign_id)"
 
 : > "${STATS_SECTION_FILE}"
 : > "${TELEMETRY_SECTION_FILE}"
 : > "${RESILIENCE_SECTION_FILE}"
+: > "${STATS_PIPELINE_SECTION_FILE}"
 : > "${FAULT_TIMELINE_SECTION_FILE}"
+: > "${MQ_FAULT_TIMELINE_SECTION_FILE}"
 
 {
   printf '# Benchmark Summary\n\n'
@@ -1139,7 +1365,7 @@ RUN_TIMESTAMP_UTC="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
   else
     printf -- '- **Seeded Short Codes**: `%s` (`HOT_COUNT=%s`)\n' "${CODE_COUNT}" "${HOT_COUNT}"
   fi
-  if [ "${HAS_REDIS_OUTAGE}" = "true" ]; then
+  if [ "${HAS_REDIS_OUTAGE}" = "true" ] || [ "${HAS_MQ_OUTAGE}" = "true" ]; then
     printf -- '- **wrk Profile**: threads=`%s`, connections=`%s`, warmup=`%ss`, duration=`%ss`, breakdown_interval=`%ss`, fault_delay=`%ss`, fault_duration=`%ss`\n' \
       "${THREADS}" "${CONNECTIONS}" "${WARMUP}" "${DURATION}" "${BREAKDOWN_INTERVAL}" "${FAULT_DELAY}" "${FAULT_DURATION}"
   else
@@ -1172,6 +1398,8 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
 
   REDIS_CID_FOR_OUTAGE=""
   REDIS_CNAME_FOR_OUTAGE=""
+  MQ_CID_FOR_OUTAGE=""
+  MQ_CNAME_FOR_OUTAGE=""
   EFF_FAULT_DELAY="${FAULT_DELAY}"
   EFF_FAULT_DURATION="${FAULT_DURATION}"
   EFF_FAULT_RECOVERY="0"
@@ -1193,6 +1421,23 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
       echo "[redis-outage] Warning: --duration (${DURATION}s) is shorter than --fault-delay (${FAULT_DELAY}s) + --fault-duration (${FAULT_DURATION}s) + recovery; clamped to delay=${EFF_FAULT_DELAY}s, pause=${EFF_FAULT_DURATION}s, recovery=${EFF_FAULT_RECOVERY}s (recommended --duration >= 35s)." >&2
     elif [ "${DURATION}" -lt 35 ]; then
       echo "[redis-outage] Note: --duration=${DURATION}s (delay=${EFF_FAULT_DELAY}s, pause=${EFF_FAULT_DURATION}s, recovery=${EFF_FAULT_RECOVERY}s); >=35s is recommended to observe full circuit-breaker self-healing."
+    fi
+  elif [ "${SCENARIO}" = "mq-outage" ]; then
+    MQ_CID_FOR_OUTAGE="$(get_rocketmq_broker_container_id)"
+    if [ -z "${MQ_CID_FOR_OUTAGE}" ]; then
+      echo "Error: cannot locate running 'rocketmq-broker' container via docker compose (${COMPOSE_FILE} --profile rocketmq) for mq-outage scenario." >&2
+      exit 1
+    fi
+    MQ_CNAME_FOR_OUTAGE="$(docker inspect -f '{{.Name}}' "${MQ_CID_FOR_OUTAGE}" 2>/dev/null | sed 's#^/##' | tr -d '\r[:space:]' || true)"
+    MQ_CNAME_FOR_OUTAGE="${MQ_CNAME_FOR_OUTAGE:-${MQ_CID_FOR_OUTAGE}}"
+
+    IFS='|' read -r EFF_FAULT_DELAY EFF_FAULT_DURATION EFF_FAULT_RECOVERY FAULT_CLAMPED \
+      <<< "$(compute_fault_schedule "${DURATION}" "${FAULT_DELAY}" "${FAULT_DURATION}")"
+
+    if [ "${FAULT_CLAMPED}" = "true" ]; then
+      echo "[mq-outage] Warning: --duration (${DURATION}s) is shorter than --fault-delay (${FAULT_DELAY}s) + --fault-duration (${FAULT_DURATION}s) + recovery; clamped to delay=${EFF_FAULT_DELAY}s, pause=${EFF_FAULT_DURATION}s, recovery=${EFF_FAULT_RECOVERY}s (recommended --duration >= 40s)." >&2
+    elif [ "${DURATION}" -lt 35 ]; then
+      echo "[mq-outage] Note: --duration=${DURATION}s (delay=${EFF_FAULT_DELAY}s, pause=${EFF_FAULT_DURATION}s, recovery=${EFF_FAULT_RECOVERY}s); >=40s is recommended to observe full LEVEL_2 trip and LEVEL_0 self-healing."
     fi
   fi
 
@@ -1231,6 +1476,10 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
         wrk -t"${THREADS}" -c"${CONNECTIONS}" -d"${WARMUP}s" -s "${LUA_SCRIPT}" "${BASE_URL}" \
         > "${WARMUP_LOG}" 2>&1
     fi
+    if [ "${SCENARIO}" = "mq-outage" ]; then
+      echo "[${SCENARIO}] Settling warmup stats pipeline before baseline snapshot..."
+      wait_for_stats_pipeline_settle 3 1 "${CAMPAIGN_ID}" "" ""
+    fi
   else
     echo "[${SCENARIO}] Warmup skipped (--warmup 0)."
   fi
@@ -1239,7 +1488,9 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   REDIS_BEFORE="$(get_redis_commands)"
   METRICS_BEFORE="$(capture_cache_metrics)"
   RESILIENCE_BEFORE="$(capture_resilience_metrics)"
-  echo "[${SCENARIO}] Pre-run counters: MySQL Questions=${MYSQL_Q_BEFORE:-N/A}, Com_select=${MYSQL_SELECT_BEFORE:-N/A}, Com_insert=${MYSQL_INSERT_BEFORE:-N/A}, Redis commands=${REDIS_BEFORE:-N/A}"
+  STATS_PIPELINE_BEFORE="$(capture_stats_pipeline_metrics)"
+  CAMPAIGN_CLICKS_BEFORE="$(query_campaign_total_clicks "${CAMPAIGN_ID}")"
+  echo "[${SCENARIO}] Pre-run counters: MySQL Questions=${MYSQL_Q_BEFORE:-N/A}, Com_select=${MYSQL_SELECT_BEFORE:-N/A}, Com_insert=${MYSQL_INSERT_BEFORE:-N/A}, Redis commands=${REDIS_BEFORE:-N/A}, Campaign clicks=${CAMPAIGN_CLICKS_BEFORE:-N/A}"
 
   STATS_DELAY=$(( DURATION > 2 ? DURATION / 2 : 1 ))
   capture_docker_stats_snapshot "${STATS_FILE}" "${STATS_DELAY}" &
@@ -1263,7 +1514,13 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
     FAULT_LOG_FILE="${OUTPUT_DIR}/.${SCENARIO}_fault.tmp"
     REDIS_OUTAGE_TARGET_CONTAINER="${REDIS_CID_FOR_OUTAGE}"
     echo "[${SCENARIO}] Scheduling Redis fault injection on ${REDIS_CNAME_FOR_OUTAGE} (${REDIS_CID_FOR_OUTAGE}): delay=${EFF_FAULT_DELAY}s, pause=${EFF_FAULT_DURATION}s, recovery=${EFF_FAULT_RECOVERY}s..."
-    run_redis_fault_injector "${REDIS_CID_FOR_OUTAGE}" "${EFF_FAULT_DELAY}" "${EFF_FAULT_DURATION}" "${FAULT_LOG_FILE}" &
+    run_container_fault_injector "${REDIS_CID_FOR_OUTAGE}" "${EFF_FAULT_DELAY}" "${EFF_FAULT_DURATION}" "${FAULT_LOG_FILE}" "redis-outage" &
+    FAULT_INJECTOR_PID=$!
+  elif [ "${SCENARIO}" = "mq-outage" ]; then
+    FAULT_LOG_FILE="${OUTPUT_DIR}/.${SCENARIO}_fault.tmp"
+    MQ_OUTAGE_TARGET_CONTAINER="${MQ_CID_FOR_OUTAGE}"
+    echo "[${SCENARIO}] Scheduling RocketMQ Broker fault injection on ${MQ_CNAME_FOR_OUTAGE} (${MQ_CID_FOR_OUTAGE}): delay=${EFF_FAULT_DELAY}s, pause=${EFF_FAULT_DURATION}s, recovery=${EFF_FAULT_RECOVERY}s..."
+    run_container_fault_injector "${MQ_CID_FOR_OUTAGE}" "${EFF_FAULT_DELAY}" "${EFF_FAULT_DURATION}" "${FAULT_LOG_FILE}" "mq-outage" &
     FAULT_INJECTOR_PID=$!
   fi
 
@@ -1281,6 +1538,14 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
 
   stop_breakdown_invalidator
 
+  MQ_PAUSE_UTC=""
+  MQ_PAUSE_EPOCH=""
+  MQ_PAUSE_STATUS=""
+  MQ_UNPAUSE_UTC=""
+  MQ_UNPAUSE_EPOCH=""
+  MQ_UNPAUSE_STATUS=""
+  MQ_FAULT_INJECTOR_EXIT=0
+
   if [ "${SCENARIO}" = "redis-outage" ]; then
     FAULT_INJECTOR_EXIT=0
     if [ "${WRK_EXIT}" -eq 0 ] && [ -n "${FAULT_INJECTOR_PID}" ]; then
@@ -1295,7 +1560,7 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
       stop_fault_injector
       FAULT_INJECTOR_EXIT=1
     fi
-    ensure_redis_unpaused "${REDIS_OUTAGE_TARGET_CONTAINER}"
+    ensure_container_unpaused "${REDIS_OUTAGE_TARGET_CONTAINER}"
     REDIS_OUTAGE_TARGET_CONTAINER=""
 
     PAUSE_UTC="$(parse_kv_file "${FAULT_LOG_FILE}" "PAUSE_UTC")"
@@ -1350,6 +1615,30 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
         "${MEASURE_END_UTC}" \
         "${DRILL_VALIDATION}"
     } >> "${FAULT_TIMELINE_SECTION_FILE}"
+  elif [ "${SCENARIO}" = "mq-outage" ]; then
+    if [ "${WRK_EXIT}" -eq 0 ] && [ -n "${FAULT_INJECTOR_PID}" ]; then
+      if kill -0 "${FAULT_INJECTOR_PID}" 2>/dev/null; then
+        stop_fault_injector
+        MQ_FAULT_INJECTOR_EXIT=1
+      else
+        wait "${FAULT_INJECTOR_PID}" 2>/dev/null || MQ_FAULT_INJECTOR_EXIT=$?
+        FAULT_INJECTOR_PID=""
+      fi
+    else
+      stop_fault_injector
+      MQ_FAULT_INJECTOR_EXIT=1
+    fi
+    ensure_container_unpaused "${MQ_OUTAGE_TARGET_CONTAINER}"
+    MQ_OUTAGE_TARGET_CONTAINER=""
+
+    MQ_PAUSE_UTC="$(parse_kv_file "${FAULT_LOG_FILE}" "PAUSE_UTC")"
+    MQ_PAUSE_EPOCH="$(parse_kv_file "${FAULT_LOG_FILE}" "PAUSE_EPOCH")"
+    MQ_PAUSE_STATUS="$(parse_kv_file "${FAULT_LOG_FILE}" "PAUSE_STATUS")"
+    MQ_UNPAUSE_UTC="$(parse_kv_file "${FAULT_LOG_FILE}" "UNPAUSE_UTC")"
+    MQ_UNPAUSE_EPOCH="$(parse_kv_file "${FAULT_LOG_FILE}" "UNPAUSE_EPOCH")"
+    MQ_UNPAUSE_STATUS="$(parse_kv_file "${FAULT_LOG_FILE}" "UNPAUSE_STATUS")"
+    rm -f "${FAULT_LOG_FILE}"
+    FAULT_LOG_FILE=""
   fi
 
   wait "${STATS_PID}" 2>/dev/null || true
@@ -1389,11 +1678,27 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
     exit "${WRK_EXIT}"
   fi
 
+  IFS='|' read -r \
+    B_EV_ENQ B_EV_QFULL B_EV_SHED B_EV_SHUT \
+    B_FL_OK B_FL_FAIL _B_Q_SIZE \
+    _B_DEG_LEVEL B_DEG_TO_L1 B_DEG_TO_L2 B_DEG_TO_L0 \
+    B_L1_SAMP B_L1_UNSAMP \
+    B_MQ_PROD_OK B_MQ_PROD_FAIL \
+    B_MQ_CONS_APP B_MQ_CONS_DUP B_MQ_CONS_EMP B_MQ_CONS_RET B_MQ_CONS_MAL \
+    B_BP_APP B_BP_DUP B_BP_EMP B_BP_CLICKS <<< "${STATS_PIPELINE_BEFORE}"
+
+  if [ "${SCENARIO}" = "mq-outage" ]; then
+    echo "[${SCENARIO}] Waiting up to 10s for RocketMQ consumer catch-up and LEVEL_0 recovery..."
+    wait_for_stats_pipeline_settle 10 2 "${CAMPAIGN_ID}" "${B_MQ_CONS_APP}" "${CAMPAIGN_CLICKS_BEFORE}"
+  fi
+
   IFS='|' read -r MYSQL_Q_AFTER MYSQL_SELECT_AFTER MYSQL_INSERT_AFTER <<< "$(get_mysql_counters)"
   REDIS_AFTER="$(get_redis_commands)"
   METRICS_AFTER="$(capture_cache_metrics)"
   RESILIENCE_AFTER="$(capture_resilience_metrics)"
-  echo "[${SCENARIO}] Post-run counters: MySQL Questions=${MYSQL_Q_AFTER:-N/A}, Com_select=${MYSQL_SELECT_AFTER:-N/A}, Com_insert=${MYSQL_INSERT_AFTER:-N/A}, Redis commands=${REDIS_AFTER:-N/A}"
+  STATS_PIPELINE_AFTER="$(capture_stats_pipeline_metrics)"
+  CAMPAIGN_CLICKS_AFTER="$(query_campaign_total_clicks "${CAMPAIGN_ID}")"
+  echo "[${SCENARIO}] Post-run counters: MySQL Questions=${MYSQL_Q_AFTER:-N/A}, Com_select=${MYSQL_SELECT_AFTER:-N/A}, Com_insert=${MYSQL_INSERT_AFTER:-N/A}, Redis commands=${REDIS_AFTER:-N/A}, Campaign clicks=${CAMPAIGN_CLICKS_AFTER:-N/A}"
 
   MYSQL_QPS="$(calc_rate "${MYSQL_Q_BEFORE}" "${MYSQL_Q_AFTER}" "${DURATION}")"
   MYSQL_SELECT_PS="$(calc_rate "${MYSQL_SELECT_BEFORE}" "${MYSQL_SELECT_AFTER}" "${DURATION}")"
@@ -1473,6 +1778,48 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   D_DB_REJ="$(calc_delta "${B_DB_REJ}" "${A_DB_REJ}")"
   D_DB_INTR="$(calc_delta "${B_DB_INTR}" "${A_DB_INTR}")"
   D_DB_BYPASS="$(calc_delta "${B_DB_BYPASS}" "${A_DB_BYPASS}")"
+
+  IFS='|' read -r \
+    A_EV_ENQ A_EV_QFULL A_EV_SHED A_EV_SHUT \
+    A_FL_OK A_FL_FAIL _A_Q_SIZE \
+    A_DEG_LEVEL A_DEG_TO_L1 A_DEG_TO_L2 A_DEG_TO_L0 \
+    A_L1_SAMP A_L1_UNSAMP \
+    A_MQ_PROD_OK A_MQ_PROD_FAIL \
+    A_MQ_CONS_APP A_MQ_CONS_DUP A_MQ_CONS_EMP A_MQ_CONS_RET A_MQ_CONS_MAL \
+    A_BP_APP A_BP_DUP A_BP_EMP A_BP_CLICKS <<< "${STATS_PIPELINE_AFTER}"
+
+  D_EV_ENQ="$(calc_delta "${B_EV_ENQ}" "${A_EV_ENQ}")"
+  D_EV_QFULL="$(calc_delta "${B_EV_QFULL}" "${A_EV_QFULL}")"
+  D_EV_SHED="$(calc_delta "${B_EV_SHED}" "${A_EV_SHED}")"
+  D_EV_SHUT="$(calc_delta "${B_EV_SHUT}" "${A_EV_SHUT}")"
+  D_FL_OK="$(calc_delta "${B_FL_OK}" "${A_FL_OK}")"
+  D_FL_FAIL="$(calc_delta "${B_FL_FAIL}" "${A_FL_FAIL}")"
+  D_DEG_TO_L1="$(calc_delta "${B_DEG_TO_L1}" "${A_DEG_TO_L1}")"
+  D_DEG_TO_L2="$(calc_delta "${B_DEG_TO_L2}" "${A_DEG_TO_L2}")"
+  D_DEG_TO_L0="$(calc_delta "${B_DEG_TO_L0}" "${A_DEG_TO_L0}")"
+  DEG_END_STATE="$(format_degradation_level "${A_DEG_LEVEL}")"
+  D_L1_SAMP="$(calc_delta "${B_L1_SAMP}" "${A_L1_SAMP}")"
+  D_L1_UNSAMP="$(calc_delta "${B_L1_UNSAMP}" "${A_L1_UNSAMP}")"
+  D_MQ_PROD_OK="$(calc_delta "${B_MQ_PROD_OK}" "${A_MQ_PROD_OK}")"
+  D_MQ_PROD_FAIL="$(calc_delta "${B_MQ_PROD_FAIL}" "${A_MQ_PROD_FAIL}")"
+  D_MQ_CONS_APP="$(calc_delta "${B_MQ_CONS_APP}" "${A_MQ_CONS_APP}")"
+  D_MQ_CONS_DUP="$(calc_delta "${B_MQ_CONS_DUP}" "${A_MQ_CONS_DUP}")"
+  D_MQ_CONS_EMP="$(calc_delta "${B_MQ_CONS_EMP}" "${A_MQ_CONS_EMP}")"
+  D_MQ_CONS_RET="$(calc_delta "${B_MQ_CONS_RET}" "${A_MQ_CONS_RET}")"
+  D_MQ_CONS_MAL="$(calc_delta "${B_MQ_CONS_MAL}" "${A_MQ_CONS_MAL}")"
+  D_BP_APP="$(calc_delta "${B_BP_APP}" "${A_BP_APP}")"
+  D_BP_DUP="$(calc_delta "${B_BP_DUP}" "${A_BP_DUP}")"
+  D_BP_EMP="$(calc_delta "${B_BP_EMP}" "${A_BP_EMP}")"
+  D_BP_CLICKS="$(calc_delta "${B_BP_CLICKS}" "${A_BP_CLICKS}")"
+  D_CAMPAIGN_CLICKS="$(calc_delta "${CAMPAIGN_CLICKS_BEFORE}" "${CAMPAIGN_CLICKS_AFTER}")"
+
+  ASYNC_EVENTS_SUMMARY="$(format_tuple "${D_EV_ENQ}" "${D_EV_QFULL}" "${D_EV_SHED}" "${D_EV_SHUT}")"
+  FLUSHES_SUMMARY="$(format_tuple "${D_FL_OK}" "${D_FL_FAIL}")"
+  DEGRADATION_SUMMARY="$(format_tuple "${D_DEG_TO_L1}" "${D_DEG_TO_L2}" "${D_DEG_TO_L0}" "${DEG_END_STATE}")"
+  L1_SAMPLED_SUMMARY="$(format_tuple "${D_L1_SAMP}" "${D_L1_UNSAMP}")"
+  MQ_PRODUCE_SUMMARY="$(format_tuple "${D_MQ_PROD_OK}" "${D_MQ_PROD_FAIL}")"
+  MQ_CONSUME_SUMMARY="$(format_tuple "${D_MQ_CONS_APP}" "${D_MQ_CONS_DUP}" "${D_MQ_CONS_EMP}" "${D_MQ_CONS_RET}" "${D_MQ_CONS_MAL}")"
+  BATCH_PERSIST_SUMMARY="$(format_tuple "${D_BP_APP}" "${D_BP_DUP}" "${D_BP_EMP}")"
 
   L1_HIT_RATE="$(calc_l1_hit_rate "${D_L1_HIT}" "${D_L1_STALE}" "${D_L1_MISS}")"
   L2_HIT_RATE="$(calc_hit_rate "${D_L2_HIT}" "${D_L2_MISS}" "${D_L2_ERR}")"
@@ -1589,6 +1936,90 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
     "${CB_END_STATE}" \
     "${DB_LIMITER_SUMMARY}" >> "${RESILIENCE_SECTION_FILE}"
 
+  printf '| `%s` | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n' \
+    "${SCENARIO}" \
+    "${ASYNC_EVENTS_SUMMARY}" \
+    "${FLUSHES_SUMMARY}" \
+    "${DEGRADATION_SUMMARY}" \
+    "${L1_SAMPLED_SUMMARY}" \
+    "${MQ_PRODUCE_SUMMARY}" \
+    "${MQ_CONSUME_SUMMARY}" \
+    "${BATCH_PERSIST_SUMMARY}" \
+    "${D_BP_CLICKS}" \
+    "${D_CAMPAIGN_CLICKS}" >> "${STATS_PIPELINE_SECTION_FILE}"
+
+  if [ "${SCENARIO}" = "mq-outage" ]; then
+    MQ_DRILL_FAIL_REASONS=()
+    if [ "${MQ_PAUSE_STATUS}" != "ok (paused=true)" ]; then
+      MQ_DRILL_FAIL_REASONS+=("pause=${MQ_PAUSE_STATUS:-not_executed}")
+    fi
+    if [ "${MQ_UNPAUSE_STATUS}" != "ok (paused=false)" ]; then
+      MQ_DRILL_FAIL_REASONS+=("unpause=${MQ_UNPAUSE_STATUS:-not_executed}")
+    fi
+    if ! is_uint "${MQ_PAUSE_EPOCH}" || [ "${MQ_PAUSE_EPOCH}" -lt "${MEASURE_START_EPOCH}" ] || [ "${MQ_PAUSE_EPOCH}" -gt "${MEASURE_END_EPOCH}" ]; then
+      MQ_DRILL_FAIL_REASONS+=("pause_outside_measurement_window")
+    fi
+    if ! is_uint "${MQ_UNPAUSE_EPOCH}" || [ "${MQ_UNPAUSE_EPOCH}" -lt "${MEASURE_START_EPOCH}" ] || [ "${MQ_UNPAUSE_EPOCH}" -gt "${MEASURE_END_EPOCH}" ]; then
+      MQ_DRILL_FAIL_REASONS+=("unpause_outside_measurement_window")
+    fi
+    if is_uint "${MQ_PAUSE_EPOCH}" && is_uint "${MQ_UNPAUSE_EPOCH}" && [ "${MQ_UNPAUSE_EPOCH}" -lt "${MQ_PAUSE_EPOCH}" ]; then
+      MQ_DRILL_FAIL_REASONS+=("unpause_preceded_pause")
+    fi
+    if [ "${MQ_FAULT_INJECTOR_EXIT}" -ne 0 ] && [ "${#MQ_DRILL_FAIL_REASONS[@]}" -eq 0 ]; then
+      MQ_DRILL_FAIL_REASONS+=("injector_exit=${MQ_FAULT_INJECTOR_EXIT}")
+    fi
+    if [ "${UNEXPECTED_ERR}" -ne 0 ]; then
+      MQ_DRILL_FAIL_REASONS+=("unexpected_errors=${UNEXPECTED_ERR}")
+    fi
+    if ! is_uint "${D_MQ_PROD_FAIL}" || [ "${D_MQ_PROD_FAIL}" -lt 3 ]; then
+      MQ_DRILL_FAIL_REASONS+=("mq_produce_failed=${D_MQ_PROD_FAIL} (<3)")
+    fi
+    if ! is_uint "${D_DEG_TO_L2}" || [ "${D_DEG_TO_L2}" -lt 1 ]; then
+      MQ_DRILL_FAIL_REASONS+=("degradation_to_level2=${D_DEG_TO_L2} (<1)")
+    fi
+    if ! is_uint "${D_EV_SHED}" || [ "${D_EV_SHED}" -le 0 ]; then
+      MQ_DRILL_FAIL_REASONS+=("dropped_degraded=${D_EV_SHED} (<=0)")
+    fi
+    DEG_END_CODE=""
+    if is_number "${A_DEG_LEVEL}"; then
+      DEG_END_CODE="$(awk -v v="${A_DEG_LEVEL}" 'BEGIN { printf "%.0f", v }')"
+    fi
+    if [ "${DEG_END_CODE}" != "0" ]; then
+      MQ_DRILL_FAIL_REASONS+=("degradation_level_end=${DEG_END_STATE} (!=LEVEL_0)")
+    fi
+    if ! is_uint "${D_MQ_CONS_APP}" || [ "${D_MQ_CONS_APP}" -le 0 ]; then
+      MQ_DRILL_FAIL_REASONS+=("mq_consume_applied=${D_MQ_CONS_APP} (<=0)")
+    fi
+    if ! is_uint "${D_CAMPAIGN_CLICKS}" || [ "${D_CAMPAIGN_CLICKS}" -le 0 ]; then
+      MQ_DRILL_FAIL_REASONS+=("campaign_stats_delta=${D_CAMPAIGN_CLICKS} (<=0)")
+    fi
+
+    if [ "${#MQ_DRILL_FAIL_REASONS[@]}" -eq 0 ]; then
+      MQ_DRILL_VALIDATION="PASSED"
+      echo "[${SCENARIO}] Drill Validation: PASSED (produce_failed=${D_MQ_PROD_FAIL}, to_level2=${D_DEG_TO_L2}, dropped_degraded=${D_EV_SHED}, end_level=${DEG_END_STATE}, consume_applied=${D_MQ_CONS_APP}, campaign_stats_delta=${D_CAMPAIGN_CLICKS})"
+    else
+      MQ_DRILL_REASON_TEXT="$(IFS='; '; printf '%s' "${MQ_DRILL_FAIL_REASONS[*]}")"
+      MQ_DRILL_VALIDATION="FAILED (${MQ_DRILL_REASON_TEXT})"
+      FAILED_DRILLS+=("mq-outage fault drill validation failed: ${MQ_DRILL_REASON_TEXT}")
+      BENCH_EXIT_CODE=1
+      echo "[${SCENARIO}] Error: Drill Validation: FAILED (${MQ_DRILL_REASON_TEXT}). Diagnostic summary and artifacts will still be written before exiting non-zero." >&2
+    fi
+
+    {
+      printf '| `%s` (`%s`) | %ss (req: %ss) | %ss (req: %ss) | %ss | %s | %s (%s) | %s (%s) | %s | %s |\n' \
+        "${MQ_CNAME_FOR_OUTAGE}" \
+        "${MQ_CID_FOR_OUTAGE:0:12}" \
+        "${EFF_FAULT_DELAY}" "${FAULT_DELAY}" \
+        "${EFF_FAULT_DURATION}" "${FAULT_DURATION}" \
+        "${EFF_FAULT_RECOVERY}" \
+        "${MEASURE_START_UTC}" \
+        "${MQ_PAUSE_UTC:-N/A}" "${MQ_PAUSE_STATUS:-not_executed}" \
+        "${MQ_UNPAUSE_UTC:-N/A}" "${MQ_UNPAUSE_STATUS:-not_executed}" \
+        "${MEASURE_END_UTC}" \
+        "${MQ_DRILL_VALIDATION}"
+    } >> "${MQ_FAULT_TIMELINE_SECTION_FILE}"
+  fi
+
   {
     printf '### `%s`\n\n' "${SCENARIO}"
     if [ -s "${STATS_FILE}" ]; then
@@ -1615,6 +2046,11 @@ done
   printf '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n'
   cat "${RESILIENCE_SECTION_FILE}"
 
+  printf '\n## v0.4.0 Async Stats & RocketMQ Pipeline Telemetry\n\n'
+  printf '| Scenario | Async Events (enq / qfull / shed / shut) | Flushes (ok / fail) | Degradation (toL1 / toL2 / toL0 / end) | L1 Sampled (samp / unsamp) | MQ Produce (ok / fail) | MQ Consume (app / dup / emp / ret / mal) | Batch Persist (app / dup / emp) | Clicks Persisted | Campaign Stats Delta |\n'
+  printf '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n'
+  cat "${STATS_PIPELINE_SECTION_FILE}"
+
   if [ -s "${FAULT_TIMELINE_SECTION_FILE}" ]; then
     printf '\n## Fault Injection Timeline (`redis-outage`)\n\n'
     printf '| Redis Container | Fault Delay | Fault Duration | Recovery Window | Measurement Start | Redis Paused | Redis Unpaused | Measurement End | Drill Validation |\n'
@@ -1622,25 +2058,35 @@ done
     cat "${FAULT_TIMELINE_SECTION_FILE}"
   fi
 
+  if [ -s "${MQ_FAULT_TIMELINE_SECTION_FILE}" ]; then
+    printf '\n## Fault Injection Timeline (`mq-outage`)\n\n'
+    printf '| RocketMQ Broker Container | Fault Delay | Fault Duration | Recovery Window | Measurement Start | Broker Paused | Broker Unpaused | Measurement End | Drill Validation |\n'
+    printf '| --- | ---: | ---: | ---: | --- | --- | --- | --- | --- |\n'
+    cat "${MQ_FAULT_TIMELINE_SECTION_FILE}"
+  fi
+
   printf '\n## Container Resource Snapshots (`docker stats --no-stream`)\n\n'
   cat "${STATS_SECTION_FILE}"
 
   printf '## Notes\n\n'
-  printf -- '- For `uniform`, `hotkey`, and `breakdown`, expected HTTP status is `302`; `Unexpected Errors = 404 + 410 + 503 + 5xx(non-503) + other + socket_errors`.\n'
+  printf -- '- For `uniform`, `hotkey`, `breakdown`, and `mq-outage`, expected HTTP status is `302`; `Unexpected Errors = 404 + 410 + 503 + 5xx(non-503) + other + socket_errors`.\n'
   printf -- '- For `penetration`, expected HTTP statuses are `VALID_302` (90%% valid codes) and `MISSING_404` (10%% synthetic missing codes); `Unexpected Errors = VALID_404 + MISSING_302 + 410 + 503 + 5xx(non-503) + other + socket_errors`.\n'
   printf -- '- For `redis-outage`, warmup hits only the top `HOT_COUNT` codes (default `50`) so cold tail codes remain uncached in L1; `VALID_302` (warmed hot set & valid cold links), `MISSING_404` (synthetic missing codes), and `VALID_503`/`MISSING_503` (controlled DB backsource load shedding) are tracked separately from `Unexpected Errors = VALID_404 + MISSING_302 + 410 + 5xx(non-503) + other + socket_errors`.\n'
+  printf -- '- For `mq-outage`, `rocketmq-broker` is paused mid-run (`docker pause`) and unpaused after `--fault-duration` seconds; Drill Validation requires `Unexpected Errors == 0`, `mq_produce_failed >= 3`, `degradation_to_level2 >= 1`, `dropped_degraded > 0`, `degradation_level_end == LEVEL_0`, `mq_consume_applied > 0`, and `campaign_stats_delta > 0` after up to 10s post-run catch-up.\n'
   printf -- '- During `breakdown`, warmup runs cleanly without invalidation; during measurement only, top `HOT_COUNT` hotspot links are invalidated every `--breakdown-interval` seconds via `PATCH /api/tracking-links/{id}/status` (`{"status":"ACTIVE"}`, evicting both L2 Redis and L1 Caffeine via `AFTER_COMMIT`) when `--meta-file` provides full `hotLinks` coverage for all `HOT_COUNT` codes, or via `redis-cli DEL cl:route:{code}` fallback when `--meta-file` is omitted. Invalidation waves are recorded as `full / partial` (plus `failed` when non-zero).\n'
   printf -- '- `L1 Hit Rate` counts `(fresh + stale) / (fresh + stale + miss)` on `v0.3.0+` images (falling back cleanly to `fresh / (fresh + miss)` when `result:stale_hit` is unavailable on older `v0.2.0` images).\n'
   printf -- '- `MySQL QPS`, `MySQL SELECT/s`, and `MySQL INSERT/s` are computed from `SHOW GLOBAL STATUS` deltas (`Questions`, `Com_select`, `Com_insert`) divided by `--duration`.\n'
   printf -- '- `Redis OPS` is computed from `INFO stats` (`total_commands_processed`) delta divided by `--duration`.\n'
-  printf -- '- `Cache & Coalescing Telemetry` and `v0.3.0 Resilience & Protection Telemetry` report Micrometer counter deltas (plus end-of-scenario `campaignlink.cache.redis.circuit_breaker.state` gauge) from `/actuator/metrics/*`; older images without a meter or tag gracefully display `N/A`.\n'
+  printf -- '- `Cache & Coalescing Telemetry`, `v0.3.0 Resilience & Protection Telemetry`, and `v0.4.0 Async Stats & RocketMQ Pipeline Telemetry` report Micrometer counter deltas (plus end-of-scenario gauges and `GET /api/campaigns/{id}/stats` click delta) from `/actuator/metrics/*`; older images without a meter or tag gracefully display `N/A`.\n'
 } >> "${SUMMARY_FILE}"
 
-rm -f "${STATS_SECTION_FILE}" "${TELEMETRY_SECTION_FILE}" "${RESILIENCE_SECTION_FILE}" "${FAULT_TIMELINE_SECTION_FILE}"
+rm -f "${STATS_SECTION_FILE}" "${TELEMETRY_SECTION_FILE}" "${RESILIENCE_SECTION_FILE}" "${STATS_PIPELINE_SECTION_FILE}" "${FAULT_TIMELINE_SECTION_FILE}" "${MQ_FAULT_TIMELINE_SECTION_FILE}"
 STATS_SECTION_FILE=""
 TELEMETRY_SECTION_FILE=""
 RESILIENCE_SECTION_FILE=""
+STATS_PIPELINE_SECTION_FILE=""
 FAULT_TIMELINE_SECTION_FILE=""
+MQ_FAULT_TIMELINE_SECTION_FILE=""
 
 echo ""
 echo "=== Benchmark Summary (${SUMMARY_FILE}) ==="

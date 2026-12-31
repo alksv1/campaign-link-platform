@@ -8,8 +8,12 @@ import com.alksv1.campaignlink.stats.dto.ClickEventRecordCommand;
 import com.alksv1.campaignlink.stats.service.ClickBatchDispatcher;
 import com.alksv1.campaignlink.stats.service.ClickEventRecorder;
 import com.alksv1.campaignlink.stats.service.impl.AsyncAggregatingClickEventRecorder;
+import com.alksv1.campaignlink.stats.service.impl.ClickStatsRocketMqConsumer;
 import com.alksv1.campaignlink.stats.service.impl.DatabaseClickEventRecorder;
 import com.alksv1.campaignlink.stats.service.impl.DirectClickBatchDispatcher;
+import com.alksv1.campaignlink.stats.service.impl.RocketMqClickBatchDispatcher;
+import com.alksv1.campaignlink.stats.support.RocketMqConsumerClient;
+import com.alksv1.campaignlink.stats.support.RocketMqProducerClient;
 import com.alksv1.campaignlink.trackinglink.entity.TrackingLink;
 import com.alksv1.campaignlink.trackinglink.mapper.TrackingLinkMapper;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -24,6 +28,7 @@ import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -74,6 +79,8 @@ class AsyncStatsConfigTest {
             assertThat(((AsyncAggregatingClickEventRecorder) clickEventRecorder).isRunning()).isTrue();
             assertThat(applicationContext.getBeansOfType(DatabaseClickEventRecorder.class)).isEmpty();
             assertThat(clickBatchDispatcher).isInstanceOf(DirectClickBatchDispatcher.class);
+            assertThat(applicationContext.getBeansOfType(RocketMqClickBatchDispatcher.class)).isEmpty();
+            assertThat(applicationContext.getBeansOfType(ClickStatsRocketMqConsumer.class)).isEmpty();
 
             assertThat(meterRegistry.find(AsyncAggregatingClickEventRecorder.EVENTS_METRIC)
                     .tag(AsyncAggregatingClickEventRecorder.RESULT_TAG, "enqueued").counter()).isNotNull();
@@ -132,6 +139,87 @@ class AsyncStatsConfigTest {
             assertThat(clickEventRecorder).isInstanceOf(DatabaseClickEventRecorder.class);
             assertThat(applicationContext.getBeansOfType(AsyncAggregatingClickEventRecorder.class)).isEmpty();
             assertThat(meterRegistry.find(DatabaseClickEventRecorder.CLICK_RECORD_FAILED_METRIC).counter()).isNotNull();
+        }
+    }
+
+    @Nested
+    @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE, properties = {
+            "spring.datasource.url=jdbc:h2:mem:async_stats_rocketmq_enabled_test;MODE=MySQL",
+            "spring.datasource.driver-class-name=org.h2.Driver",
+            "spring.datasource.username=sa",
+            "spring.datasource.password=",
+            "campaign-link.cache.bloom.warmup-on-startup=false",
+            "STATS_ROCKETMQ_ENABLED=true"
+    })
+    class RocketMqEnabledWiring {
+
+        @MockitoBean
+        private RocketMqProducerClient producerClient;
+
+        @MockitoBean
+        private RocketMqConsumerClient consumerClient;
+
+        @Autowired
+        private AsyncAggregatingClickEventRecorder recorder;
+
+        @Autowired
+        private ClickBatchDispatcher clickBatchDispatcher;
+
+        @Autowired
+        private ClickStatsRocketMqConsumer consumer;
+
+        @Autowired
+        private ApplicationContext applicationContext;
+
+        @Test
+        void activatesRocketMqProducerAndConsumerWithStrictLifecyclePhaseOrdering() {
+            assertThat(clickBatchDispatcher).isInstanceOf(RocketMqClickBatchDispatcher.class);
+            assertThat(applicationContext.getBeansOfType(ClickBatchDispatcher.class)).hasSize(1);
+            assertThat(applicationContext.getBeansOfType(DirectClickBatchDispatcher.class)).isEmpty();
+            assertThat(consumer).isNotNull();
+
+            RocketMqClickBatchDispatcher producer = (RocketMqClickBatchDispatcher) clickBatchDispatcher;
+            assertThat(recorder.isRunning()).isTrue();
+            assertThat(producer.isRunning()).isTrue();
+            assertThat(consumer.isRunning()).isTrue();
+
+            assertThat(recorder.getPhase()).isEqualTo(0);
+            assertThat(producer.getPhase()).isEqualTo(-100);
+            assertThat(consumer.getPhase()).isEqualTo(-200);
+            assertThat(recorder.getPhase())
+                    .isGreaterThan(producer.getPhase())
+                    .isGreaterThan(consumer.getPhase());
+            assertThat(producer.getPhase()).isGreaterThan(consumer.getPhase());
+        }
+    }
+
+    @Nested
+    @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE, properties = {
+            "spring.datasource.url=jdbc:h2:mem:async_stats_rocketmq_producer_only_test;MODE=MySQL",
+            "spring.datasource.driver-class-name=org.h2.Driver",
+            "spring.datasource.username=sa",
+            "spring.datasource.password=",
+            "campaign-link.cache.bloom.warmup-on-startup=false",
+            "STATS_ROCKETMQ_ENABLED=true",
+            "STATS_ROCKETMQ_CONSUMER_ENABLED=false"
+    })
+    class RocketMqProducerOnlyWiring {
+
+        @MockitoBean
+        private RocketMqProducerClient producerClient;
+
+        @Autowired
+        private ClickBatchDispatcher clickBatchDispatcher;
+
+        @Autowired
+        private ApplicationContext applicationContext;
+
+        @Test
+        void activatesProducerOnlyWhenConsumerIsDisabled() {
+            assertThat(clickBatchDispatcher).isInstanceOf(RocketMqClickBatchDispatcher.class);
+            assertThat(applicationContext.getBeansOfType(DirectClickBatchDispatcher.class)).isEmpty();
+            assertThat(applicationContext.getBeansOfType(ClickStatsRocketMqConsumer.class)).isEmpty();
+            assertThat(applicationContext.getBeansOfType(RocketMqConsumerClient.class)).isEmpty();
         }
     }
 

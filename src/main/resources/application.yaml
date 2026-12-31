@@ -122,3 +122,18 @@ campaign-link:
       consecutive-failures-to-level2: ${STATS_DEGRADATION_CONSECUTIVE_FAILURES_TO_LEVEL2:3}
       failure-cooldown: ${STATS_DEGRADATION_FAILURE_COOLDOWN:15s}
       recovery-cooldown: ${STATS_DEGRADATION_RECOVERY_COOLDOWN:5s}
+    rocketmq:
+      enabled: ${STATS_ROCKETMQ_ENABLED:false}
+      namesrv-addr: ${STATS_ROCKETMQ_NAMESRV_ADDR:127.0.0.1:9876}
+      topic: ${STATS_ROCKETMQ_TOPIC:campaign-link-click-stats}
+      tag: ${STATS_ROCKETMQ_TAG:batch}
+      producer-group: ${STATS_ROCKETMQ_PRODUCER_GROUP:campaign-link-stats-producer}
+      consumer-group: ${STATS_ROCKETMQ_CONSUMER_GROUP:campaign-link-stats-consumer}
+      consumer-enabled: ${STATS_ROCKETMQ_CONSUMER_ENABLED:true}
+      send-timeout: ${STATS_ROCKETMQ_SEND_TIMEOUT:1500ms}
+      retry-times-when-send-failed: ${STATS_ROCKETMQ_SEND_RETRY_TIMES:0}
+      consume-thread-min: ${STATS_ROCKETMQ_CONSUME_THREAD_MIN:2}
+      consume-thread-max: ${STATS_ROCKETMQ_CONSUME_THREAD_MAX:4}
+      consume-batch-max-size: ${STATS_ROCKETMQ_CONSUME_BATCH_MAX_SIZE:16}
+      max-reconsume-times: ${STATS_ROCKETMQ_MAX_RECONSUME_TIMES:5}
+      vip-channel-enabled: ${STATS_ROCKETMQ_VIP_CHANNEL_ENABLED:false}
