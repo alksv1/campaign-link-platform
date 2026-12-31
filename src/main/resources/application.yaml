@@ -156,3 +156,6 @@ campaign-link:
   risk:
     ban-sync-on-startup: ${RISK_BAN_SYNC_ON_STARTUP:true}
     redis-key-prefix: ${RISK_BAN_REDIS_KEY_PREFIX:cl:ban:campaign:}
+    ban:
+      local-recheck-interval-ms: ${RISK_BAN_LOCAL_RECHECK_INTERVAL_MS:5000}
+      short-code-index-max-size: ${RISK_BAN_SHORT_CODE_INDEX_MAX_SIZE:100000}
