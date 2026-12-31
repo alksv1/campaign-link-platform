@@ -32,9 +32,6 @@ jobs:
           java-version: "21"
           cache: maven
 
-      - name: Make Maven Wrapper executable
-        run: chmod +x ./mvnw
-
       - name: Build and verify
         run: ./mvnw -B verify
 
@@ -215,6 +212,7 @@ jobs:
           STATS_ROCKETMQ_ENABLED: "true"
           STATS_ROCKETMQ_NAMESRV_ADDR: "127.0.0.1:9876"
           MANAGEMENT_ENDPOINTS_INCLUDE: "health,metrics"
+          MANAGEMENT_HEALTH_SHOW_DETAILS: "always"
         run: bash ./scripts/smoke.sh
 
       - name: Dump RocketMQ logs on failure
