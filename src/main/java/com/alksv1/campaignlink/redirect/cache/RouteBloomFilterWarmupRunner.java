@@ -2,17 +2,23 @@ package com.alksv1.campaignlink.redirect.cache;
 
 import com.alksv1.campaignlink.trackinglink.entity.TrackingLink;
 import com.alksv1.campaignlink.trackinglink.mapper.TrackingLinkMapper;
+import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 /**
- * 应用启动布隆过滤器预热器。
+ * 应用启动及运行时故障恢复共用的布隆过滤器预热器。
  * <p>
  * 启动时按主键游标分页（{@code WHERE id > afterId ORDER BY id ASC LIMIT batchSize}，每页 O(1) 索引扫描，避免深分页
  * {@code OFFSET} 退化）从数据库批量读取存量短码并写入 Redis BitMap；全部加载成功（或空库且确认 Redis 连通）后才调用
@@ -27,6 +33,8 @@ public class RouteBloomFilterWarmupRunner implements ApplicationRunner {
     private final TrackingLinkMapper trackingLinkMapper;
     private final RouteBloomFilter routeBloomFilter;
     private final BloomFilterProperties properties;
+    private final ScheduledExecutorService recoveryExecutor = Executors.newSingleThreadScheduledExecutor(
+            Thread.ofPlatform().daemon().name("route-bloom-recovery").factory());
 
     public RouteBloomFilterWarmupRunner(
             TrackingLinkMapper trackingLinkMapper,
@@ -40,19 +48,44 @@ public class RouteBloomFilterWarmupRunner implements ApplicationRunner {
 
     @Override
     public void run(ApplicationArguments args) {
-        if (!properties.enabled() || !properties.warmupOnStartup()) {
+        if (properties.enabled() && properties.warmupOnStartup()) {
+            warmup();
+        }
+    }
+
+    @EventListener(ApplicationReadyEvent.class)
+    void startRecovery() {
+        if (properties.enabled()) {
+            long interval = properties.recoveryIntervalMs();
+            recoveryExecutor.scheduleWithFixedDelay(this::recover, interval, interval, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    @PreDestroy
+    void stopRecovery() {
+        recoveryExecutor.shutdownNow();
+    }
+
+    void recover() {
+        if (!properties.enabled() || (routeBloomFilter.isReady() && !routeBloomFilter.isDirty())) {
             return;
         }
+        warmup();
+    }
 
+    private void warmup() {
         int batchSize = properties.warmupBatchSize();
         long afterId = 0L;
         long loadedCount = 0L;
         int batchCount = 0;
 
         try {
-            while (true) {
+            if (!routeBloomFilter.beginWarmup()) {
+                return;
+            }
+            while (!Thread.currentThread().isInterrupted()) {
                 List<TrackingLink> page = trackingLinkMapper.selectShortCodePageAfterId(afterId, batchSize);
-                if (page == null || page.isEmpty()) {
+                if (page.isEmpty()) {
                     break;
                 }
 
@@ -62,7 +95,7 @@ public class RouteBloomFilterWarmupRunner implements ApplicationRunner {
                         .toList();
                 if (!shortCodes.isEmpty() && !routeBloomFilter.addAll(shortCodes)) {
                     log.warn(
-                            "启动预热 Redis 布隆过滤器中断（Redis 写入失败），保持 fail-open（not_ready）状态: key={}, loadedCount={}, lastAfterId={}",
+                            "预热 Redis 布隆过滤器中断（Redis 写入失败），保持 fail-open（not_ready）状态: key={}, loadedCount={}, lastAfterId={}",
                             properties.key(),
                             loadedCount,
                             afterId
@@ -75,7 +108,8 @@ public class RouteBloomFilterWarmupRunner implements ApplicationRunner {
 
                 Long lastId = page.getLast().getId();
                 if (lastId == null || lastId <= afterId) {
-                    break;
+                    log.warn("布隆过滤器预热游标未推进，取消发布: key={}, afterId={}", properties.key(), afterId);
+                    return;
                 }
                 afterId = lastId;
                 if (page.size() < batchSize) {
@@ -83,24 +117,20 @@ public class RouteBloomFilterWarmupRunner implements ApplicationRunner {
                 }
             }
 
-            if (loadedCount == 0L && !routeBloomFilter.checkConnectivity()) {
-                log.warn(
-                        "启动预热 Redis 布隆过滤器时数据库无存量短码且 Redis 不可达，保持 fail-open（not_ready）状态: key={}",
-                        properties.key()
-                );
+            if (Thread.currentThread().isInterrupted()) {
                 return;
             }
 
             if (!routeBloomFilter.markReady()) {
                 log.warn(
-                        "启动预热 Redis 布隆过滤器写入就绪哨兵键失败，保持 fail-open（not_ready）状态: key={}, loadedCount={}",
+                        "预热 Redis 布隆过滤器未发布就绪状态，保持 fail-open（not_ready）状态: key={}, loadedCount={}",
                         properties.key(),
                         loadedCount
                 );
                 return;
             }
             log.info(
-                    "启动预热 Redis 布隆过滤器完成: key={}, loadedCount={}, batches={}, bitSize={}, hashFunctions={}",
+                    "预热 Redis 布隆过滤器完成: key={}, loadedCount={}, batches={}, bitSize={}, hashFunctions={}",
                     properties.key(),
                     loadedCount,
                     batchCount,
@@ -109,7 +139,7 @@ public class RouteBloomFilterWarmupRunner implements ApplicationRunner {
             );
         } catch (RuntimeException exception) {
             log.warn(
-                    "启动预热 Redis 布隆过滤器失败，保持 fail-open（not_ready）状态以保障应用正常启动: key={}, loadedCount={}",
+                    "预热 Redis 布隆过滤器失败，保持 fail-open（not_ready）状态: key={}, loadedCount={}",
                     properties.key(),
                     loadedCount,
                     exception
