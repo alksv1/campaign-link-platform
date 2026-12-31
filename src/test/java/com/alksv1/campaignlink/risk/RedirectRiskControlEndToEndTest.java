@@ -27,6 +27,7 @@ import com.alksv1.campaignlink.redirect.service.RedirectService;
 import com.alksv1.campaignlink.redirect.service.impl.RedirectServiceImpl;
 import com.alksv1.campaignlink.risk.config.RiskControlProperties;
 import com.alksv1.campaignlink.risk.exception.CampaignBlockedException;
+import com.alksv1.campaignlink.risk.model.BanState;
 import com.alksv1.campaignlink.risk.service.CampaignBanRegistry;
 import com.alksv1.campaignlink.risk.service.impl.DefaultCampaignBanRegistry;
 import com.alksv1.campaignlink.trackinglink.entity.TrackingLink;
@@ -38,7 +39,9 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -59,13 +62,16 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -493,6 +499,205 @@ class RedirectRiskControlEndToEndTest {
         campaignService.unblock(campaignId, new CampaignUnblockRequest("ACTIVE"));
         assertThat(campaignBanRegistry.isBlockedLocally(campaignId)).isFalse();
         assertThat(campaignBanRegistry.currentBanVersion(campaignId)).isEqualTo(2L);
+    }
+
+    /**
+     * Multi-instance unblock convergence:
+     * Peer node holds local BLOCKED v1 + short-code fast index -> returns 410 with 0 Redis calls within recheck
+     * interval, retains fail-safe 410 during Redis outage without hammering Redis, and converges to 302 once
+     * Redis exposes newer unblocked v2 after recheck interval elapses.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void peerInstanceConvergesRemoteUnblockAfterRecheckIntervalAndKeepsFailSafe410OnOutage() throws Exception {
+        SimpleMeterRegistry isolatedRegistry = new SimpleMeterRegistry();
+        AtomicReference<Instant> nowRef = new AtomicReference<>(FIXED_NOW.atZone(ZONE).toInstant());
+        Clock mutableClock = new Clock() {
+            @Override
+            public ZoneId getZone() {
+                return ZONE;
+            }
+
+            @Override
+            public Clock withZone(ZoneId zone) {
+                return this;
+            }
+
+            @Override
+            public Instant instant() {
+                return nowRef.get();
+            }
+        };
+
+        LocalRouteCache realL1 = new LocalRouteCache(
+                new L1RouteCacheProperties(true, 100, 30, true, 300, 0, 4, 256),
+                isolatedRegistry
+        );
+        RedisCircuitBreaker realBreaker = new RedisCircuitBreaker(
+                new RedisCircuitBreakerProperties(true, 5, Duration.ofSeconds(10), 2),
+                isolatedRegistry
+        );
+        StringRedisTemplate mockedRedis = mock(StringRedisTemplate.class);
+        ValueOperations<String, String> mockedOps = mock(ValueOperations.class);
+        when(mockedRedis.opsForValue()).thenReturn(mockedOps);
+        JsonMapper mapper = JsonMapper.builder().build();
+
+        DefaultCampaignBanRegistry peerBanRegistry = new DefaultCampaignBanRegistry(
+                mockedRedis,
+                mapper,
+                realBreaker,
+                new RiskControlProperties(true, RiskControlProperties.DEFAULT_REDIS_KEY_PREFIX, new RiskControlProperties.Ban(5_000L, 100_000L)),
+                isolatedRegistry,
+                mutableClock
+        );
+        peerBanRegistry.applyLocalState(new BanState(105L, true, 1L, "peer-block", nowRef.get()));
+        peerBanRegistry.registerBlockedShortCodes(105L, List.of("PeerR001"));
+
+        RouteBloomFilter mockedBloom = mock(RouteBloomFilter.class);
+        when(mockedBloom.mightContain("PeerR001")).thenReturn(true);
+        RedisRouteCache mockedL2 = mock(RedisRouteCache.class);
+        when(mockedL2.isEnabled()).thenReturn(false);
+        when(mockedL2.get("PeerR001")).thenReturn(Optional.empty());
+        RouteSnapshotMapper mockedMapper = mock(RouteSnapshotMapper.class);
+        RouteSnapshot freshDbActive = new RouteSnapshot(
+                105L, 205L, "PeerR001", "wechat", "https://example.com/peer-recovered",
+                "ACTIVE", "ACTIVE", null, null, 2L
+        );
+        when(mockedMapper.selectByShortCode("PeerR001")).thenReturn(freshDbActive);
+
+        RedirectService service = new RedirectServiceImpl(
+                mockedMapper,
+                realL1,
+                mockedBloom,
+                mockedL2,
+                new RouteSingleflight(new SingleflightProperties(true), isolatedRegistry),
+                mock(RouteDistributedLock.class),
+                new RouteDbBacksourceLimiter(new DbBacksourceLimiterProperties(true, 10, Duration.ofMillis(20), 1), isolatedRegistry),
+                realBreaker,
+                Runnable::run,
+                mock(HotkeyDetector.class),
+                new DefaultHotkeyPromotionManager(HotkeyProperties.defaults(), isolatedRegistry, mutableClock),
+                HotkeyProperties.defaults(),
+                peerBanRegistry,
+                isolatedRegistry,
+                mutableClock,
+                ms -> {}
+        );
+
+        // Within recheck interval (+3s): 410 Gone with 0 Redis and 0 DB calls
+        nowRef.set(nowRef.get().plusSeconds(3));
+        assertThatThrownBy(() -> service.resolve("PeerR001"))
+                .isInstanceOf(CampaignBlockedException.class);
+        verify(mockedOps, never()).get(anyString());
+        verify(mockedMapper, never()).selectByShortCode(anyString());
+
+        // Interval elapsed (+5s total) while Redis is down: fail-safe 410 and timestamp bumped
+        when(mockedOps.get("cl:ban:campaign:105"))
+                .thenThrow(new RedisConnectionFailureException("temporary outage"));
+        nowRef.set(nowRef.get().plusSeconds(2));
+        assertThatThrownBy(() -> service.resolve("PeerR001"))
+                .isInstanceOf(CampaignBlockedException.class);
+        // Next request 2s later does not hammer Redis
+        nowRef.set(nowRef.get().plusSeconds(2));
+        assertThatThrownBy(() -> service.resolve("PeerR001"))
+                .isInstanceOf(CampaignBlockedException.class);
+        verify(mockedOps, times(1)).get("cl:ban:campaign:105");
+
+        // Next interval (+5s from outage check): Redis recovered with unblocked v2 -> 302 recovery
+        BanState remoteUnblocked = new BanState(105L, false, 2L, null, nowRef.get());
+        doReturn(mapper.writeValueAsString(remoteUnblocked))
+                .when(mockedOps).get("cl:ban:campaign:105");
+        nowRef.set(nowRef.get().plusSeconds(3));
+        assertThat(service.resolve("PeerR001").targetUrl()).isEqualTo("https://example.com/peer-recovered");
+        assertThat(peerBanRegistry.isBlockedLocally(105L)).isFalse();
+        assertThat(peerBanRegistry.blockedShortCodeIndexSize()).isZero();
+        verify(mockedOps, times(2)).get("cl:ban:campaign:105");
+    }
+
+    /**
+     * Stale L2 eviction on blocked L2 hit:
+     * When L2 still holds a stale ACTIVE (or older banVersion) snapshot while the campaign is BLOCKED in Redis,
+     * handleL2CacheHit MUST evict that stale L2 snapshot in addition to returning 410 and evicting L1/hotkeys.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void evictsStaleActiveAndStaleVersionL2SnapshotsOnBlockedL2Hit() throws Exception {
+        SimpleMeterRegistry isolatedRegistry = new SimpleMeterRegistry();
+        LocalRouteCache realL1 = new LocalRouteCache(
+                new L1RouteCacheProperties(true, 100, 30, true, 300, 0, 4, 256),
+                isolatedRegistry
+        );
+        RedisCircuitBreaker realBreaker = new RedisCircuitBreaker(
+                new RedisCircuitBreakerProperties(true, 5, Duration.ofSeconds(10), 2),
+                isolatedRegistry
+        );
+        StringRedisTemplate mockedRedis = mock(StringRedisTemplate.class);
+        ValueOperations<String, String> mockedOps = mock(ValueOperations.class);
+        when(mockedRedis.opsForValue()).thenReturn(mockedOps);
+        JsonMapper mapper = JsonMapper.builder().build();
+
+        DefaultCampaignBanRegistry isolatedBanRegistry = new DefaultCampaignBanRegistry(
+                mockedRedis,
+                mapper,
+                realBreaker,
+                RiskControlProperties.defaults(),
+                isolatedRegistry,
+                FIXED_CLOCK
+        );
+
+        when(mockedOps.get("cl:ban:campaign:110"))
+                .thenReturn(mapper.writeValueAsString(new BanState(110L, true, 1L, "blocked-v1", FIXED_CLOCK.instant())));
+        when(mockedOps.get("cl:ban:campaign:111"))
+                .thenReturn(mapper.writeValueAsString(new BanState(111L, true, 2L, "reblocked-v2", FIXED_CLOCK.instant())));
+
+        RouteSnapshot staleActiveL2 = new RouteSnapshot(
+                110L, 210L, "StaleA01", "douyin", "https://example.com/stale-active",
+                "ACTIVE", "ACTIVE", null, null, 0L
+        );
+        RouteSnapshot staleVersionBlockedL2 = new RouteSnapshot(
+                111L, 211L, "StaleV01", "douyin", "https://example.com/stale-blocked-v1",
+                "ACTIVE", "BLOCKED", null, null, 1L
+        );
+
+        RouteBloomFilter mockedBloom = mock(RouteBloomFilter.class);
+        when(mockedBloom.mightContain("StaleA01")).thenReturn(true);
+        when(mockedBloom.mightContain("StaleV01")).thenReturn(true);
+        RedisRouteCache mockedL2 = mock(RedisRouteCache.class);
+        when(mockedL2.get("StaleA01")).thenReturn(Optional.of(staleActiveL2));
+        when(mockedL2.get("StaleV01")).thenReturn(Optional.of(staleVersionBlockedL2));
+        RouteSnapshotMapper mockedMapper = mock(RouteSnapshotMapper.class);
+
+        RedirectService service = new RedirectServiceImpl(
+                mockedMapper,
+                realL1,
+                mockedBloom,
+                mockedL2,
+                new RouteSingleflight(new SingleflightProperties(true), isolatedRegistry),
+                mock(RouteDistributedLock.class),
+                new RouteDbBacksourceLimiter(new DbBacksourceLimiterProperties(true, 10, Duration.ofMillis(20), 1), isolatedRegistry),
+                realBreaker,
+                Runnable::run,
+                mock(HotkeyDetector.class),
+                new DefaultHotkeyPromotionManager(HotkeyProperties.defaults(), isolatedRegistry, FIXED_CLOCK),
+                HotkeyProperties.defaults(),
+                isolatedBanRegistry,
+                isolatedRegistry,
+                FIXED_CLOCK,
+                ms -> {}
+        );
+
+        // Case 1: L2 returns stale ACTIVE snapshot while Redis ban key is BLOCKED v1 -> 410 + L2 evicted
+        assertThatThrownBy(() -> service.resolve("StaleA01"))
+                .isInstanceOf(CampaignBlockedException.class);
+        verify(mockedL2).evict("StaleA01");
+        assertThat(isolatedBanRegistry.findBlockedStateByShortCode("StaleA01")).isPresent();
+        verify(mockedMapper, never()).selectByShortCode(anyString());
+
+        // Case 2: L2 returns stale BLOCKED v1 snapshot while Redis ban key is BLOCKED v2 -> 410 + L2 evicted
+        assertThatThrownBy(() -> service.resolve("StaleV01"))
+                .isInstanceOf(CampaignBlockedException.class);
+        verify(mockedL2).evict("StaleV01");
+        assertThat(isolatedBanRegistry.findBlockedStateByShortCode("StaleV01")).isPresent();
     }
 
     private long insertCampaign(String name, String status) {

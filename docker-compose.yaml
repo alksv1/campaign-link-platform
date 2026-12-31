@@ -51,7 +51,8 @@ services:
       rocketmq-broker:
         condition: service_healthy
     environment:
-      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/${MYSQL_DATABASE:-campaign_link}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
+      TZ: Asia/Shanghai
+      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/${MYSQL_DATABASE:-campaign_link}?useUnicode=true&characterEncoding=utf8&allowPublicKeyRetrieval=true&useSSL=false
       SPRING_DATASOURCE_USERNAME: ${MYSQL_USER:-campaign}
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:-campaign_pass}
       SPRING_DATA_REDIS_HOST: redis
@@ -144,6 +145,7 @@ services:
       RISK_BAN_SYNC_ON_STARTUP: ${RISK_BAN_SYNC_ON_STARTUP:-true}
       RISK_BAN_REDIS_KEY_PREFIX: ${RISK_BAN_REDIS_KEY_PREFIX:-cl:ban:campaign:}
       MANAGEMENT_ENDPOINTS_INCLUDE: ${MANAGEMENT_ENDPOINTS_INCLUDE:-health}
+      MANAGEMENT_HEALTH_SHOW_DETAILS: ${MANAGEMENT_HEALTH_SHOW_DETAILS:-always}
       SPRINGDOC_ENABLED: ${SPRINGDOC_ENABLED:-true}
       SCALAR_ENABLED: ${SCALAR_ENABLED:-true}
       FORWARD_HEADERS_STRATEGY: ${FORWARD_HEADERS_STRATEGY:-none}

@@ -4,14 +4,17 @@ import com.alksv1.campaignlink.redirect.cache.BloomFilterProperties;
 import com.alksv1.campaignlink.redirect.cache.RouteBloomFilter;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.junit.jupiter.api.Test;
-import org.mockito.Answers;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.data.redis.core.script.RedisScript;
+import org.springframework.test.context.bean.override.convention.TestBean;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.Mockito.verify;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE, properties = {
         "spring.datasource.url=jdbc:h2:mem:bloom_filter_config_test;MODE=MySQL",
@@ -21,8 +24,19 @@ import static org.mockito.Mockito.verify;
 })
 class BloomFilterConfigTest {
 
-    @MockitoBean(answers = Answers.RETURNS_DEEP_STUBS)
+    @TestBean
     private StringRedisTemplate stringRedisTemplate;
+
+    @SuppressWarnings("unchecked")
+    static StringRedisTemplate stringRedisTemplate() {
+        StringRedisTemplate redis = mock(StringRedisTemplate.class);
+        when(redis.execute(any(RedisScript.class), anyList(), any(Object[].class)))
+                .thenAnswer(invocation -> {
+                    RedisScript<?> script = invocation.getArgument(0);
+                    return script.getResultType() == String.class ? "token" : 1L;
+                });
+        return redis;
+    }
 
     @Autowired
     private BloomFilterProperties properties;
@@ -41,13 +55,13 @@ class BloomFilterConfigTest {
         assertThat(properties.fpp()).isEqualTo(0.01);
         assertThat(properties.warmupOnStartup()).isTrue();
         assertThat(properties.warmupBatchSize()).isEqualTo(1000);
+        assertThat(properties.recoveryIntervalMs()).isEqualTo(30_000L);
 
         assertThat(routeBloomFilter).isNotNull();
         assertThat(routeBloomFilter.readySentinelKey()).isEqualTo("cl:bloom:route:ready");
         assertThat(routeBloomFilter.bitSize()).isEqualTo(9_585_059L);
         assertThat(routeBloomFilter.hashFunctions()).isEqualTo(7);
         assertThat(routeBloomFilter.isReady()).isTrue();
-        verify(stringRedisTemplate.opsForValue()).set("cl:bloom:route:ready", "1");
 
         assertThat(meterRegistry.find(RouteBloomFilter.REQUESTS_METRIC)
                 .tag(RouteBloomFilter.RESULT_TAG, "passed").counter()).isNotNull();

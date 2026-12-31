@@ -21,6 +21,9 @@ RUN ./mvnw -B -DskipTests package \
 FROM eclipse-temurin:21-jre-alpine AS runtime
 WORKDIR /app
 
+ENV TZ=Asia/Shanghai
+RUN apk add --no-cache tzdata
+
 # Create a non-root system user and group
 RUN addgroup -S app && adduser -S -G app -h /app -H app
 

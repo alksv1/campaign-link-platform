@@ -592,6 +592,9 @@ public class RedirectServiceImpl implements RedirectService {
             if (campaignBanRegistry != null && snapshot.campaignId() != null) {
                 campaignBanRegistry.registerBlockedShortCodes(snapshot.campaignId(), List.of(snapshot.shortCode()));
             }
+            if (!STATUS_BLOCKED.equals(snapshot.campaignStatus()) || isStaleBanVersionSnapshot(snapshot)) {
+                redisRouteCache.evict(snapshot.shortCode());
+            }
             evictBlockedArtifacts(snapshot.shortCode());
             return new RouteLoadResult(snapshot, false);
         }
