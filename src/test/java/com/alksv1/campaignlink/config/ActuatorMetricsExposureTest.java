@@ -1,5 +1,6 @@
 package com.alksv1.campaignlink.config;
 
+import com.alksv1.campaignlink.hotkey.service.impl.HeavyKeeperHotkeyDetector;
 import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RedisCircuitBreaker;
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
@@ -102,7 +103,12 @@ class ActuatorMetricsExposureTest {
                             StatsDegradationController.TRANSITIONS_METRIC,
                             StatsDegradationController.LEVEL1_EVENTS_METRIC,
                             ClickStatsBatchServiceImpl.BATCH_PERSIST_METRIC,
-                            ClickStatsBatchServiceImpl.BATCH_CLICKS_PERSISTED_METRIC
+                            ClickStatsBatchServiceImpl.BATCH_CLICKS_PERSISTED_METRIC,
+                            HeavyKeeperHotkeyDetector.SAMPLES_METRIC,
+                            HeavyKeeperHotkeyDetector.DECAYS_METRIC,
+                            HeavyKeeperHotkeyDetector.QUEUE_SIZE_METRIC,
+                            HeavyKeeperHotkeyDetector.TRACKED_COUNT_METRIC,
+                            HeavyKeeperHotkeyDetector.TOP1_COUNT_METRIC
                     )));
 
             mvc.perform(get("/actuator/metrics/{metric}", LocalRouteCache.REQUESTS_METRIC))
@@ -182,6 +188,28 @@ class ActuatorMetricsExposureTest {
             mvc.perform(get("/actuator/metrics/{metric}", ClickStatsBatchServiceImpl.BATCH_CLICKS_PERSISTED_METRIC))
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$.name").value(ClickStatsBatchServiceImpl.BATCH_CLICKS_PERSISTED_METRIC));
+
+            mvc.perform(get("/actuator/metrics/{metric}", HeavyKeeperHotkeyDetector.SAMPLES_METRIC))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value(HeavyKeeperHotkeyDetector.SAMPLES_METRIC))
+                    .andExpect(jsonPath("$.availableTags[?(@.tag=='result')].values[*]",
+                            hasItems("enqueued", "dropped_queue_full", "dropped_shutdown", "skipped_sampling")));
+
+            mvc.perform(get("/actuator/metrics/{metric}", HeavyKeeperHotkeyDetector.DECAYS_METRIC))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value(HeavyKeeperHotkeyDetector.DECAYS_METRIC));
+
+            mvc.perform(get("/actuator/metrics/{metric}", HeavyKeeperHotkeyDetector.QUEUE_SIZE_METRIC))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value(HeavyKeeperHotkeyDetector.QUEUE_SIZE_METRIC));
+
+            mvc.perform(get("/actuator/metrics/{metric}", HeavyKeeperHotkeyDetector.TRACKED_COUNT_METRIC))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value(HeavyKeeperHotkeyDetector.TRACKED_COUNT_METRIC));
+
+            mvc.perform(get("/actuator/metrics/{metric}", HeavyKeeperHotkeyDetector.TOP1_COUNT_METRIC))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.name").value(HeavyKeeperHotkeyDetector.TOP1_COUNT_METRIC));
         }
     }
 

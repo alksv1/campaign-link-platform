@@ -137,3 +137,13 @@ campaign-link:
       consume-batch-max-size: ${STATS_ROCKETMQ_CONSUME_BATCH_MAX_SIZE:16}
       max-reconsume-times: ${STATS_ROCKETMQ_MAX_RECONSUME_TIMES:5}
       vip-channel-enabled: ${STATS_ROCKETMQ_VIP_CHANNEL_ENABLED:false}
+  hotkey:
+    enabled: ${HOTKEY_ENABLED:true}
+    depth: ${HOTKEY_DEPTH:4}
+    width: ${HOTKEY_WIDTH:1024}
+    top-k: ${HOTKEY_TOP_K:50}
+    decay-base: ${HOTKEY_DECAY_BASE:1.08}
+    half-life-interval: ${HOTKEY_HALF_LIFE_INTERVAL:10s}
+    sample-queue-capacity: ${HOTKEY_SAMPLE_QUEUE_CAPACITY:16384}
+    sample-rate: ${HOTKEY_SAMPLE_RATE:1}
+    shutdown-timeout: ${HOTKEY_SHUTDOWN_TIMEOUT:2s}
