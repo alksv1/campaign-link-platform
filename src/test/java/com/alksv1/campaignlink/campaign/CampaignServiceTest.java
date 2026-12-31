@@ -14,11 +14,14 @@ import com.alksv1.campaignlink.risk.exception.CampaignStateConflictException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.context.ApplicationEventPublisher;
 
 import java.time.Clock;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 
@@ -138,5 +141,26 @@ class CampaignServiceTest {
         verify(eventPublisher).publishEvent(new CampaignRiskControlEvent(
                 30L, false, 2L, null, FIXED_CLOCK.instant()
         ));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "Asia/Shanghai, 2026-06-16T00:00:00.123",
+            "UTC,           2026-06-15T16:00:00.123"
+    })
+    void writesBlockAndUnblockTimestampsInClockZoneAtMillisecondPrecision(String zone, LocalDateTime expected) {
+        Clock clock = Clock.fixed(Instant.parse("2026-06-15T16:00:00.123987Z"), ZoneId.of(zone));
+        CampaignServiceImpl service = new CampaignServiceImpl(campaignMapper, eventPublisher, clock);
+        Campaign campaign = new Campaign();
+        campaign.setId(30L);
+        when(campaignMapper.selectById(30L)).thenReturn(campaign);
+        when(campaignMapper.blockById(eq(30L), eq("risk"), any())).thenReturn(1);
+        when(campaignMapper.unblockById(eq(30L), eq("PAUSED"), any())).thenReturn(1);
+
+        service.block(30L, new CampaignBlockRequest("risk"));
+        service.unblock(30L, new CampaignUnblockRequest(null));
+
+        verify(campaignMapper).blockById(30L, "risk", expected);
+        verify(campaignMapper).unblockById(30L, "PAUSED", expected);
     }
 }
