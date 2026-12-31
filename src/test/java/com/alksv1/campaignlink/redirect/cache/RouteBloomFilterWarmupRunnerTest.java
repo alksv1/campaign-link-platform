@@ -15,6 +15,8 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -28,7 +30,6 @@ import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -201,20 +202,24 @@ class RouteBloomFilterWarmupRunnerTest {
     }
 
     @Test
-    void backgroundTaskRetriesFailedStartupScan() {
+    void backgroundTaskRetriesFailedStartupScan() throws InterruptedException {
         BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1000, 0.01, true, 2, 20);
         RouteBloomFilterWarmupRunner runner = new RouteBloomFilterWarmupRunner(trackingLinkMapper, routeBloomFilter, props);
         when(routeBloomFilter.beginWarmup()).thenReturn(true);
         when(trackingLinkMapper.selectShortCodePageAfterId(0L, 2))
                 .thenThrow(new DataAccessResourceFailureException("DB unavailable at startup"))
                 .thenReturn(List.of());
-        when(routeBloomFilter.markReady()).thenReturn(true);
+        CountDownLatch published = new CountDownLatch(1);
+        when(routeBloomFilter.markReady()).thenAnswer(invocation -> {
+            published.countDown();
+            return true;
+        });
 
         runner.run(new DefaultApplicationArguments());
         verify(routeBloomFilter, never()).markReady();
         try {
             runner.startRecovery();
-            verify(routeBloomFilter, timeout(5000).atLeastOnce()).markReady();
+            assertThat(published.await(5, TimeUnit.SECONDS)).isTrue();
         } finally {
             runner.stopRecovery();
         }
