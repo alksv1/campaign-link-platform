@@ -61,7 +61,7 @@ Options:
   --cache-profile <name>       Cache/stats profile label recorded in summary report (default: default)
   --scenarios <list>           Comma-separated scenarios: uniform,hotkey,zipf,penetration,breakdown,redis-outage,mq-outage,ban-purge
                                (default: uniform,hotkey)
-  --threads <n>                wrk threads (default: 4)
+  --threads <n>                wrk threads (default: 4; penetration and redis-outage use one per connection)
   --connections <n>            wrk concurrent connections (default: 100)
   --warmup <sec>               Warmup duration in seconds (default: 10)
   --duration <sec>             Formal sampling duration in seconds (default: 30; >=35s recommended for outage drills)
@@ -1189,6 +1189,7 @@ except Exception:
     ban_status_code = 0
 ban_ms = int(round((time.monotonic() - t0) * 1000))
 ban_epoch = int(time.time())
+ban_utc = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(ban_epoch))
 
 probe_total = 100
 probe_410 = 0
@@ -1234,18 +1235,16 @@ try:
 except Exception:
     pass
 
-print(f"{ban_status_code}|{ban_ver}|{ban_st}|{ban_ms}|{ban_epoch}|{probe_total}|{probe_410}|{probe_302}|{probe_other}")
+print(f"{ban_status_code}|{ban_ver}|{ban_st}|{ban_ms}|{ban_epoch}|{ban_utc}|{probe_total}|{probe_410}|{probe_302}|{probe_other}")
 ' "${base}" "${campaign_id}" "${hot_codes[@]}" 2>/dev/null || true)"
-    IFS='|' read -r ban_http_status ban_version ban_status ban_latency_ms ban_completed_epoch probe_total probe_410 probe_302_leaks probe_other <<< "${py_result:-0|0|UNKNOWN|0|0|0|0|0|0}"
-    ban_completed_utc="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+    IFS='|' read -r ban_http_status ban_version ban_status ban_latency_ms ban_completed_epoch ban_completed_utc probe_total probe_410 probe_302_leaks probe_other <<< "${py_result:-0|0|UNKNOWN|0|0|N/A|0|0|0|0}"
   else
     local tmp_body="${log_file}.body"
     ban_http_status="$(curl -sS -o "${tmp_body}" -w '%{http_code}' --connect-timeout 3 --max-time 10 \
       -X POST -H "Content-Type: application/json" \
       -d '{"reason":"bench-experiment-5-ban-purge"}' \
       "${base}/api/campaigns/${campaign_id}/block" 2>/dev/null || printf '0')"
-    ban_completed_utc="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
-    ban_completed_epoch="$(date -u '+%s')"
+    IFS='|' read -r ban_completed_epoch ban_completed_utc <<< "$(date -u '+%s|%Y-%m-%d %H:%M:%S UTC')"
     if [ -f "${tmp_body}" ] && command -v jq >/dev/null 2>&1; then
       ban_version="$(jq -r '.banVersion // 0' "${tmp_body}" 2>/dev/null || printf '0')"
       ban_status="$(jq -r '.status // "UNKNOWN"' "${tmp_body}" 2>/dev/null || printf 'UNKNOWN')"
@@ -1724,6 +1723,9 @@ CAMPAIGN_ID="$(extract_campaign_id)"
     printf -- '- **wrk Profile**: threads=`%s`, connections=`%s`, warmup=`%ss`, duration=`%ss`, breakdown_interval=`%ss`\n' \
       "${THREADS}" "${CONNECTIONS}" "${WARMUP}" "${DURATION}" "${BREAKDOWN_INTERVAL}"
   fi
+  if [[ ",${SCENARIOS//[[:space:]]/}," =~ ,(penetration|redis-outage), ]]; then
+    printf -- '- **Mixed traffic**: `penetration` and `redis-outage` use `%s` wrk threads (one per connection) for exact response attribution.\n' "${CONNECTIONS}"
+  fi
   printf -- '- **Scenarios**: `%s`\n\n' "${SCENARIOS}"
 
   printf '## Throughput, Latency & Storage Load\n\n'
@@ -1737,6 +1739,13 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   WARMUP_LOG="${OUTPUT_DIR}/${SCENARIO}_warmup.log"
   WRK_LOG="${OUTPUT_DIR}/${SCENARIO}_wrk.log"
   STATS_FILE="${OUTPUT_DIR}/${SCENARIO}_docker_stats.txt"
+
+  # wrk shares Lua callbacks across all connections on a thread. Keep one
+  # outstanding request per Lua state when classifying valid vs missing codes.
+  SCENARIO_THREADS="${THREADS}"
+  if [ "${SCENARIO}" = "penetration" ] || [ "${SCENARIO}" = "redis-outage" ]; then
+    SCENARIO_THREADS="${CONNECTIONS}"
+  fi
 
   SCENARIO_HOT_COUNT="${HOT_COUNT}"
   if [ "${SCENARIO}" = "redis-outage" ] && [ "${HOT_COUNT_EXPLICIT}" != "true" ]; then
@@ -1840,9 +1849,9 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
       echo "[${SCENARIO}] Targeted hot-set warmup (top ${SCENARIO_HOT_COUNT} hot codes only, Redis healthy)..."
       warm_hot_codes_only "${SCENARIO_HOT_COUNT}" "${WARMUP_LOG}"
     else
-      echo "[${SCENARIO}] Warmup (${WARMUP}s, -t${THREADS} -c${CONNECTIONS})..."
+      echo "[${SCENARIO}] Warmup (${WARMUP}s, -t${SCENARIO_THREADS} -c${CONNECTIONS})..."
       SHORT_CODES_FILE="${CODES_FILE}" HOT_COUNT="${SCENARIO_HOT_COUNT}" \
-        wrk -t"${THREADS}" -c"${CONNECTIONS}" -d"${WARMUP}s" -s "${LUA_SCRIPT}" "${BASE_URL}" \
+        wrk -t"${SCENARIO_THREADS}" -c"${CONNECTIONS}" -d"${WARMUP}s" -s "${LUA_SCRIPT}" "${BASE_URL}" \
         > "${WARMUP_LOG}" 2>&1
     fi
     if [ "${SCENARIO}" = "mq-outage" ]; then
@@ -1900,11 +1909,11 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
     BAN_PURGE_DRILL_PID=$!
   fi
 
-  echo "[${SCENARIO}] Measuring (${DURATION}s, -t${THREADS} -c${CONNECTIONS})..."
+  echo "[${SCENARIO}] Measuring (${DURATION}s, -t${SCENARIO_THREADS} -c${CONNECTIONS})..."
   WRK_EXIT=0
   SHORT_CODES_FILE="${CODES_FILE}" CODES_FILE="${CODES_FILE}" \
     HOT_COUNT="${SCENARIO_HOT_COUNT}" HOT_RATIO="${HOT_RATIO}" MISS_RATIO="${MISS_RATIO}" \
-    wrk -t"${THREADS}" -c"${CONNECTIONS}" -d"${DURATION}s" --latency -s "${LUA_SCRIPT}" "${BASE_URL}" \
+    wrk -t"${SCENARIO_THREADS}" -c"${CONNECTIONS}" -d"${DURATION}s" --latency -s "${LUA_SCRIPT}" "${BASE_URL}" \
     > "${WRK_LOG}" 2>&1 &
   WRK_PID=$!
   wait "${WRK_PID}" || WRK_EXIT=$?
@@ -2470,6 +2479,10 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
     } >> "${MQ_FAULT_TIMELINE_SECTION_FILE}"
   elif [ "${SCENARIO}" = "ban-purge" ]; then
     BP_END_HOT="$(count_codes_still_hot "${BAN_PURGE_HOT_CODES[@]}")"
+    BP_FIRST_302="$(parse_status_count "${WRK_LOG}" "FIRST_302_EPOCH")"
+    BP_LAST_302="$(parse_status_count "${WRK_LOG}" "LAST_302_EPOCH")"
+    BP_LAST_410="$(parse_status_count "${WRK_LOG}" "LAST_410_EPOCH")"
+    BP_CUTOFF="N/A"
     BP_FAIL_REASONS=()
     if [ "${BAN_PURGE_DRILL_EXIT:-0}" -ne 0 ]; then
       BP_FAIL_REASONS+=("drill_exit=${BAN_PURGE_DRILL_EXIT}")
@@ -2489,11 +2502,32 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
     if ! is_uint "${CNT_410}" || [ "${CNT_410}" -le 0 ]; then
       BP_FAIL_REASONS+=("wrk_http_410=${CNT_410} (<=0)")
     fi
+    if ! is_uint "${BP_BAN_COMPLETED_EPOCH}" || [ "${BP_BAN_COMPLETED_EPOCH}" -le 0 ]; then
+      BP_FAIL_REASONS+=("invalid_ban_completed_epoch=${BP_BAN_COMPLETED_EPOCH:-N/A}")
+    else
+      # os.time() has second precision. Allow the completion second and one
+      # full second for in-flight responses, then require live 410 coverage.
+      BP_CUTOFF=$(( BP_BAN_COMPLETED_EPOCH + 2 ))
+      if ! is_uint "${BP_FIRST_302}" || [ "${BP_FIRST_302}" -le 0 ] || [ "${BP_FIRST_302}" -ge "${BP_BAN_COMPLETED_EPOCH}" ]; then
+        BP_FAIL_REASONS+=("no_pre_ban_wrk_302")
+      fi
+      if ! is_uint "${BP_LAST_302}" || [ "${BP_LAST_302}" -le 0 ]; then
+        BP_FAIL_REASONS+=("invalid_last_wrk_302=${BP_LAST_302:-N/A}")
+      elif [ "${BP_LAST_302}" -ge "${BP_CUTOFF}" ]; then
+        BP_FAIL_REASONS+=("post_ban_wrk_302_leak=${BP_LAST_302} (cutoff=${BP_CUTOFF})")
+      fi
+      if ! is_uint "${BP_LAST_410}" || [ "${BP_LAST_410}" -lt "${BP_CUTOFF}" ]; then
+        BP_FAIL_REASONS+=("no_wrk_410_after_cutoff=${BP_CUTOFF}")
+      fi
+    fi
     if [ "${UNEXPECTED_ERR}" -ne 0 ]; then
       BP_FAIL_REASONS+=("unexpected_errors=${UNEXPECTED_ERR}")
     fi
     if ! is_uint "${D_RISK_REDIR_BLOCKED}" || [ "${D_RISK_REDIR_BLOCKED}" -le 0 ]; then
       BP_FAIL_REASONS+=("risk_redirect_blocked=${D_RISK_REDIR_BLOCKED} (<=0)")
+    fi
+    if ! is_uint "${BP_PRE_BAN_HOT}" || [ "${BP_PRE_BAN_HOT}" -le 0 ]; then
+      BP_FAIL_REASONS+=("pre_ban_hot_codes=${BP_PRE_BAN_HOT:-N/A} (<=0)")
     fi
     if ! is_uint "${BP_POST_BAN_HOT}" || [ "${BP_POST_BAN_HOT}" -ne 0 ]; then
       BP_FAIL_REASONS+=("post_ban_codes_still_hot=${BP_POST_BAN_HOT:-N/A} (!=0)")
@@ -2514,13 +2548,14 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
     fi
 
     {
-      printf '| `%s` | %ss | HTTP %s / v%s / %sms | %s | %s / %s / %s | %s / %s | %s / %s / %s / %s | %s -> %s (end: %s) | %s |\n' \
+      printf '| `%s` | %ss | HTTP %s / v%s / %sms | %s | %s / %s / %s | %s / %s | %s / %s / %s | %s / %s / %s / %s | %s -> %s (end: %s) | %s |\n' \
         "${CAMPAIGN_ID}" \
         "${EFF_BAN_DELAY}" \
         "${BP_BAN_HTTP_STATUS:-0}" "${BP_BAN_VERSION:-0}" "${BP_BAN_LATENCY_MS:-0}" \
         "${BP_BAN_COMPLETED_UTC:-N/A}" \
         "${BP_PROBE_410:-0}" "${BP_PROBE_302_LEAKS:-0}" "${BP_PROBE_TOTAL:-0}" \
         "${CNT_302}" "${CNT_410}" \
+        "${BP_LAST_302:-N/A}" "${BP_CUTOFF}" "${BP_LAST_410:-N/A}" \
         "${D_RISK_BLOCK}" "${D_RISK_REDIR_BLOCKED}" "${D_RISK_STALE_REJ}" "${RISK_ACTIVE_END}" \
         "${BP_PRE_BAN_HOT:-N/A}" "${BP_POST_BAN_HOT:-N/A}" "${BP_END_HOT:-N/A}" \
         "${BP_DRILL_VALIDATION}"
@@ -2587,8 +2622,8 @@ done
 
   if [ -s "${BAN_PURGE_SECTION_FILE}" ]; then
     printf '\n## Risk-Control Ban & Purge Timeline (`ban-purge`)\n\n'
-    printf '| Campaign ID | Ban Delay | Block API (HTTP / Version / Latency) | Ban Completed | Post-Ban Probe (410 / 302 Leaks / Total) | wrk Live (302 / 410) | Risk Metrics (block / blocked_410 / stale_rej / active_end) | Hotkeys (pre -> post / end) | Drill Validation |\n'
-    printf '| --- | ---: | --- | --- | ---: | ---: | ---: | ---: | --- |\n'
+    printf '| Campaign ID | Ban Delay | Block API (HTTP / Version / Latency) | Ban Completed | Post-Ban Probe (410 / 302 Leaks / Total) | wrk Live (302 / 410) | Epoch seconds (last 302 / cutoff / last 410) | Risk Metrics (block / blocked_410 / stale_rej / active_end) | Hotkeys (pre -> post / end) | Drill Validation |\n'
+    printf '| --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |\n'
     cat "${BAN_PURGE_SECTION_FILE}"
   fi
 
@@ -2600,7 +2635,8 @@ done
   printf -- '- For `penetration`, expected HTTP statuses are `VALID_302` (90%% valid codes) and `MISSING_404` (10%% synthetic missing codes); `Unexpected Errors = VALID_404 + MISSING_302 + 410 + 503 + 5xx(non-503) + other + socket_errors`.\n'
   printf -- '- For `redis-outage`, warmup hits only the top `HOT_COUNT` codes (default `50`) so cold tail codes remain uncached in L1; `VALID_302` (warmed hot set & valid cold links), `MISSING_404` (synthetic missing codes), and `VALID_503`/`MISSING_503` (controlled DB backsource load shedding) are tracked separately from `Unexpected Errors = VALID_404 + MISSING_302 + 410 + 5xx(non-503) + other + socket_errors`.\n'
   printf -- '- For `mq-outage`, `rocketmq-broker` is paused mid-run (`docker pause`) and unpaused after `--fault-duration` seconds; Drill Validation requires `Unexpected Errors == 0`, `mq_produce_failed >= 3`, `degradation_to_level2 >= 1`, `dropped_degraded > 0`, `degradation_level_end == LEVEL_0`, `mq_consume_applied > 0`, and `campaign_stats_delta > 0` after up to 10s post-run catch-up.\n'
-  printf -- '- For `ban-purge`, warmup promotes the seeded campaign hot codes into `HOT_L1` (120s extended logical TTL); at `--fault-delay` seconds into measurement, `POST /api/campaigns/{id}/block` executes live mid-load followed immediately by a 100-request post-ban zero-leak audit probe; Drill Validation requires `ban_http_status == 200`, `ban_version >= 1`, `post_ban_probe_410 == 100/100`, `post_ban_probe_302_leaks == 0`, `wrk_http_302 > 0`, `wrk_http_410 > 0`, `Unexpected Errors == 0`, `risk_redirect_blocked > 0`, and `banned_codes_still_hot == 0`.\n'
+  printf -- '- For `ban-purge`, at least one target must be hot before the block and zero after the probe and at the end. The block must return HTTP 200 with `banVersion >= 1`, all 100 immediate probes must return the expected 410, `risk_redirect_blocked` must increase, and unexpected errors must be zero.\n'
+  printf -- '- Live `ban-purge` traffic must include a 302 before the block completion second. The completion second and the next full second allow in-flight responses. From the cutoff (completion epoch + 2) onward, wrk must see at least one 410 and zero 302s.\n'
   printf -- '- During `breakdown`, warmup runs cleanly without invalidation; during measurement only, top `HOT_COUNT` hotspot links are invalidated every `--breakdown-interval` seconds via `PATCH /api/tracking-links/{id}/status` (`{"status":"ACTIVE"}`, evicting both L2 Redis and L1 Caffeine via `AFTER_COMMIT`) when `--meta-file` provides full `hotLinks` coverage for all `HOT_COUNT` codes, or via `redis-cli DEL cl:route:{code}` fallback when `--meta-file` is omitted. Invalidation waves are recorded as `full / partial` (plus `failed` when non-zero).\n'
   printf -- '- `L1 Hit Rate` counts `(fresh + stale) / (fresh + stale + miss)` on `v0.3.0+` images (falling back cleanly to `fresh / (fresh + miss)` when `result:stale_hit` is unavailable on older `v0.2.0` images).\n'
   printf -- '- `MySQL QPS`, `MySQL SELECT/s`, and `MySQL INSERT/s` are computed from `SHOW GLOBAL STATUS` deltas (`Questions`, `Com_select`, `Com_insert`) divided by `--duration`.\n'

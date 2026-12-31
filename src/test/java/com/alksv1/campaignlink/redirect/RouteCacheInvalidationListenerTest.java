@@ -1,7 +1,10 @@
 package com.alksv1.campaignlink.redirect;
 
 import com.alksv1.campaignlink.campaign.event.CampaignUpdatedEvent;
+import com.alksv1.campaignlink.hotkey.config.HotkeyProperties;
+import com.alksv1.campaignlink.hotkey.model.HotkeyEntry;
 import com.alksv1.campaignlink.hotkey.service.HotkeyPromotionManager;
+import com.alksv1.campaignlink.hotkey.service.impl.DefaultHotkeyPromotionManager;
 import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RouteCacheInvalidationListener;
@@ -9,6 +12,7 @@ import com.alksv1.campaignlink.risk.event.CampaignRiskControlEvent;
 import com.alksv1.campaignlink.risk.service.CampaignBanRegistry;
 import com.alksv1.campaignlink.trackinglink.event.TrackingLinkStatusUpdatedEvent;
 import com.alksv1.campaignlink.trackinglink.service.TrackingLinkService;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -16,10 +20,13 @@ import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.verify;
@@ -141,8 +148,7 @@ class RouteCacheInvalidationListenerTest {
         blockOrder.verify(banRegistry).registerBlockedShortCodes(55L, shortCodes);
         blockOrder.verify(redisRouteCache).evictAll(shortCodes);
         blockOrder.verify(localRouteCache).evictAll(shortCodes);
-        blockOrder.verify(promotionManager).suppressAll(shortCodes);
-        blockOrder.verify(promotionManager).evictAll(shortCodes);
+        blockOrder.verify(promotionManager).suppressAll(shortCodes, 1L);
 
         riskListener.onCampaignRiskControl(new CampaignRiskControlEvent(55L, false, 2L, null, now.plusSeconds(10)));
 
@@ -150,8 +156,41 @@ class RouteCacheInvalidationListenerTest {
         unblockOrder.verify(banRegistry).recordUnblock(55L, 2L, now.plusSeconds(10));
         unblockOrder.verify(trackingLinkService).listShortCodesByCampaignId(55L);
         unblockOrder.verify(banRegistry).clearBlockedShortCodes(shortCodes);
-        unblockOrder.verify(promotionManager).unsuppressAll(shortCodes);
+        unblockOrder.verify(promotionManager).unsuppressAll(shortCodes, 2L);
         unblockOrder.verify(redisRouteCache).evictAll(shortCodes);
         unblockOrder.verify(localRouteCache).evictAll(shortCodes);
+    }
+
+    @Test
+    void delayedBlockCannotEvictOrSuppressHotkeyPromotedAfterUnblock() {
+        DefaultHotkeyPromotionManager manager = new DefaultHotkeyPromotionManager(
+                HotkeyProperties.defaults(), new SimpleMeterRegistry(), Clock.systemUTC()
+        );
+        RouteCacheInvalidationListener riskListener = new RouteCacheInvalidationListener(
+                trackingLinkService, redisRouteCache, localRouteCache,
+                org.mockito.Mockito.mock(CampaignBanRegistry.class), manager
+        );
+        Instant now = Instant.parse("2026-06-15T04:00:00Z");
+        List<String> codes = List.of("Risk0001");
+        List<HotkeyEntry> hot = List.of(new HotkeyEntry("Risk0001", 400L));
+        when(trackingLinkService.listShortCodesByCampaignId(55L)).thenReturn(codes);
+
+        // 在 v1 清理 L1 后、抑制热点前，让 v2 解封并完成一次热点晋升。
+        doAnswer(invocation -> {
+            riskListener.onCampaignRiskControl(new CampaignRiskControlEvent(55L, false, 2L, null, now.plusSeconds(1)));
+            manager.reconcile(hot);
+            assertThat(manager.isHot("Risk0001")).isTrue();
+            return null;
+        }).doNothing().when(localRouteCache).evictAll(codes);
+
+        riskListener.onCampaignRiskControl(new CampaignRiskControlEvent(55L, true, 1L, "fraud", now));
+        assertThat(manager.isHot("Risk0001")).isTrue();
+        manager.reconcile(hot);
+        assertThat(manager.isHot("Risk0001")).isTrue();
+
+        riskListener.onCampaignRiskControl(new CampaignRiskControlEvent(55L, true, 3L, "fraud", now.plusSeconds(2)));
+        assertThat(manager.isHot("Risk0001")).isFalse();
+        manager.reconcile(hot);
+        assertThat(manager.isHot("Risk0001")).isFalse();
     }
 }

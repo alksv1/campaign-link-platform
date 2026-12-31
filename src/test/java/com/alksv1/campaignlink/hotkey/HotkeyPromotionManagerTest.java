@@ -16,6 +16,7 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -293,6 +294,58 @@ class HotkeyPromotionManagerTest {
         ));
         assertThat(manager.isHot("HotBan01")).isTrue();
         assertThat(manager.activeHotCount()).isEqualTo(2);
+    }
+
+    @Test
+    void guardsSuppressionAndEvictionByVersionForEachShortCode() {
+        DefaultHotkeyPromotionManager manager = new DefaultHotkeyPromotionManager(
+                HotkeyProperties.defaults(), new SimpleMeterRegistry(), new MutableClock(T0)
+        );
+        List<String> codes = List.of("HotBan01");
+        List<HotkeyEntry> hot = List.of(new HotkeyEntry("HotBan01", 400L), new HotkeyEntry("HotBan02", 400L));
+
+        manager.unsuppressAll(codes, 2L);
+        manager.reconcile(hot);
+        manager.suppressAll(List.of("HotBan01", "HotBan02"), 1L);
+        assertThat(manager.isHot("HotBan01")).isTrue();
+        assertThat(manager.statusOf("HotBan02")).isEmpty();
+        manager.reconcile(hot);
+        assertThat(manager.isHot("HotBan01")).isTrue();
+        assertThat(manager.isHot("HotBan02")).isFalse();
+
+        manager.suppressAll(codes, 3L);
+        assertThat(manager.statusOf("HotBan01")).isEmpty();
+        manager.unsuppressAll(codes, 2L);
+        manager.reconcile(hot);
+        assertThat(manager.isHot("HotBan01")).isFalse();
+
+        manager.unsuppressAll(codes, 3L);
+        manager.reconcile(hot);
+        assertThat(manager.isHot("HotBan01")).isTrue();
+    }
+
+    @Test
+    void prunesOldestUnblockMarkersWithoutDisplacingActiveSuppression() {
+        DefaultHotkeyPromotionManager manager = new DefaultHotkeyPromotionManager(
+                HotkeyProperties.defaults(), new SimpleMeterRegistry(), new MutableClock(T0)
+        );
+        manager.suppressAll(List.of("Blocked"), 1L);
+        manager.unsuppressAll(List.of("Oldest", "Retained"), 2L);
+        List<String> moreCodes = IntStream.range(1, DefaultHotkeyPromotionManager.MAX_VERSIONS_PER_STATE)
+                .mapToObj(i -> "Code" + i)
+                .toList();
+        manager.unsuppressAll(moreCodes, 2L);
+
+        // 超出容量一条后，只有最早的解封标记已被淘汰。
+        manager.suppressAll(List.of("Oldest", "Retained"), 1L);
+        manager.reconcile(List.of(
+                new HotkeyEntry("Oldest", 400L),
+                new HotkeyEntry("Retained", 400L),
+                new HotkeyEntry("Blocked", 400L)
+        ));
+        assertThat(manager.isHot("Oldest")).isFalse();
+        assertThat(manager.isHot("Retained")).isTrue();
+        assertThat(manager.isHot("Blocked")).isFalse();
     }
 
     private static double transitionCount(SimpleMeterRegistry registry, HotkeyState from, HotkeyState to) {

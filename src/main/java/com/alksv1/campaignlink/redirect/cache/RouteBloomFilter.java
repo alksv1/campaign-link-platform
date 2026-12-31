@@ -15,6 +15,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -24,7 +25,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * <ol>
  *   <li><b>1 次 RTT + 多实例共享一致性</b>：所有应用实例共用同一个 Redis BitMap Key 与伴生就绪哨兵键
  *       （{@code <key>:ready}），写入端通过 {@code ADD_BITS_SCRIPT} 在单次 {@code EVAL} 中批量执行 {@code SETBIT}
- *       （永不写入就绪哨兵键），查询端通过 {@code CHECK_BITS_SCRIPT} 在单次 {@code EVAL} 中原子校验就绪哨兵键存在性
+ *       （永不写入就绪哨兵键），查询端通过 {@code CHECK_BITS_SCRIPT} 在单次 {@code EVAL} 中原子校验位图与就绪哨兵键
  *       （缺失立即返回 {@code -1}）并完成全部 {@code k} 个位偏移的 {@code GETBIT} 检查（遇 0 立即短路返回 0），
  *       无需引入 Redisson 或 RedisBloom 模块即可在标准 {@code redis:7.4-alpine} 上运行；</li>
  *   <li><b>标准参数推导与 SHA-256 双重哈希</b>：根据预期元素数 {@code n} 与目标误判率 {@code p} 自动计算位数组大小
@@ -53,20 +54,44 @@ public class RouteBloomFilter {
     static final long MAX_BIT_SIZE = Integer.MAX_VALUE;
     static final int ADD_BATCH_MAX_OFFSETS = 2000;
     static final String READY_SENTINEL_SUFFIX = ":ready";
-    static final String READY_SENTINEL_VALUE = "1";
-    static final long CHECK_RESULT_NOT_READY = -1L;
+    static final long RESULT_NOT_READY = -1L;
 
     private static final long GOLDEN_RATIO_GAMMA = 0x9e3779b97f4a7c15L;
 
+    // 同一轮并发预热共用一个令牌。删除令牌可阻止任何实例发布失效前开始的扫描结果。
+    static final DefaultRedisScript<String> BEGIN_WARMUP_SCRIPT = new DefaultRedisScript<>("""
+            if ARGV[1] == 'dirty' or redis.call('EXISTS', KEYS[1]) == 0 then
+                redis.call('DEL', KEYS[2], KEYS[3])
+            end
+            redis.call('SET', KEYS[1], '', 'NX')
+            redis.call('SET', KEYS[3], ARGV[2], 'NX')
+            return redis.call('GET', KEYS[3])
+            """, String.class);
+
+    static final DefaultRedisScript<Long> MARK_READY_SCRIPT = createLongScript("""
+            if redis.call('GET', KEYS[3]) ~= ARGV[1] or redis.call('EXISTS', KEYS[1]) == 0 then
+                return 0
+            end
+            redis.call('SET', KEYS[2], '1')
+            return 1
+            """);
+
     static final String ADD_BITS_LUA_SCRIPT = """
+            local missing = redis.call('EXISTS', KEYS[1]) == 0
+            if missing then
+                redis.call('DEL', KEYS[2], KEYS[3])
+            end
             for i = 1, #ARGV do
                 redis.call('SETBIT', KEYS[1], tonumber(ARGV[i]), 1)
+            end
+            if missing then
+                return -1
             end
             return 1
             """;
 
     static final String CHECK_BITS_LUA_SCRIPT = """
-            if redis.call('EXISTS', KEYS[2]) == 0 then
+            if redis.call('GET', KEYS[2]) ~= '1' or redis.call('EXISTS', KEYS[1]) == 0 then
                 return -1
             end
             for i = 1, #ARGV do
@@ -86,9 +111,13 @@ public class RouteBloomFilter {
     private final BloomFilterProperties properties;
     private final RedisCircuitBreaker circuitBreaker;
     private final String readySentinelKey;
+    private final String generationKey;
+    private final List<String> writeKeys;
     private final long bitSize;
     private final int hashFunctions;
     private final AtomicBoolean ready;
+    private volatile boolean dirty;
+    private String warmupToken;
 
     private final Counter passedCounter;
     private final Counter rejectedCounter;
@@ -110,6 +139,8 @@ public class RouteBloomFilter {
         Objects.requireNonNull(meterRegistry, "meterRegistry must not be null");
 
         this.readySentinelKey = properties.key() + READY_SENTINEL_SUFFIX;
+        this.generationKey = properties.key() + ":generation";
+        this.writeKeys = List.of(properties.key(), readySentinelKey, generationKey);
         this.bitSize = optimalBitSize(properties.expectedInsertions(), properties.fpp());
         this.hashFunctions = optimalHashFunctions(properties.expectedInsertions(), this.bitSize);
         // warmupOnStartup=false 时允许首次 Lua 查询原子校验 KEYS[2] 哨兵键；若哨兵键缺失将返回 -1 并自动翻转为 false（fail-open）
@@ -164,10 +195,10 @@ public class RouteBloomFilter {
             );
             // 无论位图命中（1）、判定不存在（0）还是就绪哨兵缺失（-1），均代表 Redis 正常响应，记录熔断器成功
             circuitBreaker.onSuccess(permission);
-            if (Long.valueOf(CHECK_RESULT_NOT_READY).equals(result)) {
+            if (Long.valueOf(RESULT_NOT_READY).equals(result)) {
                 if (ready.compareAndSet(true, false)) {
                     log.warn(
-                            "Redis 布隆过滤器就绪哨兵键缺失（可能发生 Redis 重启/清空或尚未完成预热），已降级为 not_ready 并 fail-open 放行: key={}, sentinelKey={}, shortCode={}",
+                            "Redis 布隆过滤器位图或就绪哨兵键缺失，已降级为 not_ready 并 fail-open 放行: key={}, sentinelKey={}, shortCode={}",
                             properties.key(),
                             readySentinelKey,
                             shortCode
@@ -224,7 +255,7 @@ public class RouteBloomFilter {
         RedisCircuitBreaker.Permission permission = circuitBreaker.tryAcquirePermission();
         if (!permission.permitted()) {
             writeFailedCounter.increment();
-            ready.set(false);
+            markDirty();
             log.debug(
                     "Redis 熔断器已打开，短路跳过写入 Redis 布隆过滤器并降级为 not_ready（fail-open）: shortCode={}, key={}",
                     shortCode,
@@ -235,13 +266,14 @@ public class RouteBloomFilter {
         long[] offsets = computeBitOffsets(shortCode);
         Object[] args = toStringArgs(offsets);
         try {
-            stringRedisTemplate.execute(ADD_BITS_SCRIPT, List.of(properties.key()), args);
+            writeBits(args);
             circuitBreaker.onSuccess(permission);
             return true;
         } catch (RuntimeException exception) {
+            markDirty();
+            invalidateSharedReadiness();
             circuitBreaker.onFailure(permission);
             writeFailedCounter.increment();
-            ready.set(false);
             log.warn(
                     "写入 Redis 布隆过滤器失败，已降级为 not_ready（fail-open）以避免新短码出现假阴性: shortCode={}, key={}",
                     shortCode,
@@ -252,8 +284,32 @@ public class RouteBloomFilter {
         }
     }
 
+    private void writeBits(Object[] args) {
+        Long result = stringRedisTemplate.execute(ADD_BITS_SCRIPT, writeKeys, args);
+        if (Long.valueOf(RESULT_NOT_READY).equals(result)) {
+            // 本次置位成功，但只重建了局部位图，须重新预热。
+            markNotReady();
+        } else if (!Long.valueOf(1L).equals(result)) {
+            throw new IllegalStateException("Redis did not confirm Bloom bitmap write");
+        }
+    }
+
+    private synchronized void markDirty() {
+        ready.set(false);
+        dirty = true;
+        warmupToken = null;
+    }
+
+    private void invalidateSharedReadiness() {
+        try {
+            stringRedisTemplate.delete(List.of(readySentinelKey, generationKey));
+        } catch (RuntimeException exception) {
+            log.warn("Redis 布隆过滤器失效通知失败，将在恢复预热前重试: key={}", properties.key(), exception);
+        }
+    }
+
     /**
-     * 批量将多个短码写入 Redis BitMap 布隆过滤器（用于启动预热）。
+     * 批量将多个短码写入 Redis BitMap 布隆过滤器（用于预热）。
      * <p>
      * 自动过滤空值并去重，将位偏移展平后按每批最多 {@value #ADD_BATCH_MAX_OFFSETS} 个位偏移分块执行单次 Lua
      * {@code EVAL}，大幅减少启动预热网络往返次数；任一分块写入失败时记录指标、置位 {@code ready = false} 并返回
@@ -294,25 +350,25 @@ public class RouteBloomFilter {
         return true;
     }
 
-    /**
-     * 校验 Redis 连通性（用于启动预热发现数据库存量为空时确认 Redis 可用，避免在无 Redis 环境中误将过滤器置为 ready）。
-     */
-    public boolean checkConnectivity() {
+    boolean isDirty() {
+        return dirty;
+    }
+
+    // 扫描前先确认 Redis 可用。SET NX 创建零长度位图，使空库也能正常拦截，且不会覆盖并发写入。
+    synchronized boolean beginWarmup() {
+        warmupToken = null;
         if (!properties.enabled()) {
-            return true;
+            return false;
         }
         RedisCircuitBreaker.Permission permission = circuitBreaker.tryAcquirePermission();
         if (!permission.permitted()) {
-            log.debug(
-                    "Redis 熔断器已打开，短路跳过 Redis 布隆过滤器连通性校验，保持 fail-open（not_ready）状态: key={}",
-                    properties.key()
-            );
             return false;
         }
         try {
-            stringRedisTemplate.hasKey(properties.key());
+            warmupToken = stringRedisTemplate.execute(BEGIN_WARMUP_SCRIPT, writeKeys,
+                    dirty ? "dirty" : "clean", UUID.randomUUID().toString());
             circuitBreaker.onSuccess(permission);
-            return true;
+            return warmupToken != null;
         } catch (RuntimeException exception) {
             circuitBreaker.onFailure(permission);
             log.warn(
@@ -336,16 +392,11 @@ public class RouteBloomFilter {
         return readySentinelKey;
     }
 
-    /**
-     * 向 Redis 写入就绪哨兵键（{@code SET <sentinelKey> "1"}），仅在写入成功后才将本地 JVM {@code ready} 置为 {@code true}。
-     * <p>
-     * 若功能开关关闭、Redis 熔断器已打开或写入期间发生 Redis 异常，则保持 {@code ready = false} 并维持 fail-open 状态。
-     *
-     * @return {@code true} 表示就绪哨兵键写入成功且本地已标记就绪；{@code false} 表示未就绪
-     */
-    public boolean markReady() {
-        if (!properties.enabled()) {
-            ready.set(false);
+    // 与本地写失败互斥；跨实例通过 Lua 校验同一代位图后才发布就绪状态。
+    synchronized boolean markReady() {
+        String token = warmupToken;
+        warmupToken = null;
+        if (token == null) {
             return false;
         }
         RedisCircuitBreaker.Permission permission = circuitBreaker.tryAcquirePermission();
@@ -359,8 +410,13 @@ public class RouteBloomFilter {
             return false;
         }
         try {
-            stringRedisTemplate.opsForValue().set(readySentinelKey, READY_SENTINEL_VALUE);
+            Long published = stringRedisTemplate.execute(MARK_READY_SCRIPT, writeKeys, token);
             circuitBreaker.onSuccess(permission);
+            if (!Long.valueOf(1L).equals(published)) {
+                ready.set(false);
+                return false;
+            }
+            dirty = false;
             ready.set(true);
             return true;
         } catch (RuntimeException exception) {
@@ -435,7 +491,7 @@ public class RouteBloomFilter {
         }
         Object[] args = offsetBatch.toArray(Object[]::new);
         try {
-            stringRedisTemplate.execute(ADD_BITS_SCRIPT, List.of(properties.key()), args);
+            writeBits(args);
             circuitBreaker.onSuccess(permission);
             return true;
         } catch (RuntimeException exception) {
