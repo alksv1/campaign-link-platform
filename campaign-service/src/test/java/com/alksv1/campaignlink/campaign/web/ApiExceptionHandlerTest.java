@@ -4,6 +4,7 @@ import com.alksv1.campaignlink.common.auth.JwtTokenCodec;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
+import org.springframework.context.annotation.Import;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -34,6 +35,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @WebMvcTest(ApiExceptionHandlerTest.TestErrorController.class)
+@Import(ApiExceptionHandlerTest.TestErrorController.class)
 class ApiExceptionHandlerTest {
     @RestController
     @RequestMapping("/test/errors")
