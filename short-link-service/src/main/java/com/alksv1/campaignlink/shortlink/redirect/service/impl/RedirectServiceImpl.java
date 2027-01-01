@@ -132,7 +132,7 @@ public class RedirectServiceImpl implements RedirectService {
                     if (!routeBloomFilter.mightContain(shortCode)) {
                         throw new ShortLinkNotFoundException(shortCode);
                     }
-                    yield routeSingleflight.execute(shortCode, () -> loadFromL2OrDatabase(shortCode));
+                    yield loadRoute(shortCode);
                 }
             };
         } catch (ShortLinkNotFoundException exception) {
@@ -173,7 +173,7 @@ public class RedirectServiceImpl implements RedirectService {
                 refreshSkippedCircuitOpenCounter.increment();
                 return;
             }
-            routeSingleflight.execute(shortCode, () -> loadFromL2OrDatabase(shortCode));
+            loadRoute(shortCode);
             refreshSuccessCounter.increment();
         } catch (ShortLinkNotFoundException notFoundException) {
             localRouteCache.evict(shortCode);
@@ -193,9 +193,12 @@ public class RedirectServiceImpl implements RedirectService {
         }
     }
 
-    private RouteSnapshot loadFromL2OrDatabase(String shortCode) {
-        long localGeneration = localRouteCache.currentInvalidationGeneration(shortCode);
+    private RouteSnapshot loadRoute(String shortCode) {
+        long generation = localRouteCache.currentInvalidationGeneration(shortCode);
+        return routeSingleflight.execute(shortCode, generation, () -> loadFromL2OrDatabase(shortCode, generation));
+    }
 
+    private RouteSnapshot loadFromL2OrDatabase(String shortCode, long localGeneration) {
         Optional<RouteSnapshot> cached = redisRouteCache.get(shortCode);
         if (cached.isPresent()) {
             RouteSnapshot snapshot = cached.get();

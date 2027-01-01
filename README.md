@@ -72,7 +72,7 @@ docker compose --profile monitoring down
 
 ## 请求处理与一致性
 
-- **跳转读路径**。先校验 8 位 Base62 短码，再查 Caffeine L1。未命中时，共享 Redis Bloom 过滤器排除确定不存在的短码。Singleflight 在单个实例内合并同码请求，依次查询 Redis L2 和 MySQL。Resilience4j 熔断器限制异常时的 Redis 调用，信号量限制数据库回源并发。
+- **跳转读路径**。先校验 8 位 Base62 短码，再查 Caffeine L1。未命中时，共享 Redis Bloom 过滤器排除确定不存在的短码。Singleflight 在单个实例内按短码和本地失效代次合并回源，依次查询 Redis L2 和 MySQL。本机处理失效后，新请求可以独立回源，已在等待的请求仍可能收到旧结果。关闭 L1 时也会跟踪失效代次。Resilience4j 熔断器限制异常时的 Redis 调用，信号量限制数据库回源并发。
 - **缓存失效**。L1 用 256 个分片的失效代数校验回填，L2 用带 `{shortCode}` 哈希标签的同槽键和 Lua 原子校验失效版本。写入提交后通过 Redis Pub/Sub 通知其他实例清理 L1。广播尽力而为，漏收的实例依靠后台刷新与 L1 TTL 收敛，期间可能返回旧地址或旧策略。
 - **短链创建**。客户端重试时复用 `Idempotency-Key`，活动服务将其作为 `requestId`。省略时每次生成新 ID。内部 RPC 在本地加锁事务之前执行，短链创建和活动绑定按请求 ID 幂等处理。
 - **活动策略**。活动变更与 Outbox 事件在同一事务提交。投递采用至少一次语义，失败后退避重试，耗尽后进入 `DEAD`，需监控 `campaign.outbox.dead` 并人工处理。短链服务按单调递增的 `sync_version` 应用策略，跨库状态最终一致。活动解封后进入 `PAUSED`，短链仍返回 410。需通过 `PUT /api/v1/campaigns/{id}` 将 `status` 设为 `ACTIVE` 才能恢复跳转。独立的 `status` 和 `policy_status` 保证活动重新启用后，手动停用的短链仍然停用。

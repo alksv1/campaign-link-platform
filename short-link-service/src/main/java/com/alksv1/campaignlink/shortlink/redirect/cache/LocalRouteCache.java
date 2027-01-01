@@ -117,7 +117,7 @@ public class LocalRouteCache {
     }
 
     public long currentInvalidationGeneration(String shortCode) {
-        if (!properties.enabled() || shortCode == null || shortCode.isBlank()) {
+        if (shortCode == null || shortCode.isBlank()) {
             return 0L;
         }
         int stripe = stripeIndex(shortCode);
@@ -160,26 +160,14 @@ public class LocalRouteCache {
     }
 
     public void evict(String shortCode) {
-        if (!properties.enabled()) {
-            evictBypassCounter.increment();
-            return;
-        }
         if (shortCode == null || shortCode.isBlank()) {
             return;
         }
-        int stripe = stripeIndex(shortCode);
-        synchronized (stripeLocks[stripe]) {
-            stripeGenerations[stripe]++;
-            cache.invalidate(shortCode);
-        }
-        evictSuccessCounter.increment();
+        invalidate(shortCode);
+        recordEviction();
     }
 
     public void evictAll(Collection<String> shortCodes) {
-        if (!properties.enabled()) {
-            evictBypassCounter.increment();
-            return;
-        }
         if (shortCodes == null || shortCodes.isEmpty()) {
             return;
         }
@@ -190,14 +178,27 @@ public class LocalRouteCache {
         if (validCodes.isEmpty()) {
             return;
         }
-        for (String shortCode : validCodes) {
-            int stripe = stripeIndex(shortCode);
-            synchronized (stripeLocks[stripe]) {
-                stripeGenerations[stripe]++;
+        validCodes.forEach(this::invalidate);
+        recordEviction();
+    }
+
+    private void invalidate(String shortCode) {
+        int stripe = stripeIndex(shortCode);
+        synchronized (stripeLocks[stripe]) {
+            // Singleflight also uses this generation when L1 storage is disabled.
+            stripeGenerations[stripe]++;
+            if (properties.enabled()) {
                 cache.invalidate(shortCode);
             }
         }
-        evictSuccessCounter.increment();
+    }
+
+    private void recordEviction() {
+        if (properties.enabled()) {
+            evictSuccessCounter.increment();
+        } else {
+            evictBypassCounter.increment();
+        }
     }
 
     static int stripeIndex(String shortCode) {
