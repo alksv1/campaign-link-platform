@@ -5,7 +5,11 @@ import com.alksv1.campaignlink.common.api.ApiResponse;
 import com.alksv1.campaignlink.common.api.InternalHeaders;
 import com.alksv1.campaignlink.common.contract.shortlink.*;
 import org.slf4j.MDC;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.cloud.client.loadbalancer.LoadBalancerClient;
+import org.springframework.cloud.client.loadbalancer.LoadBalancerInterceptor;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
@@ -18,21 +22,50 @@ import java.time.Duration;
 @Component
 public class ShortLinkInternalClient {
     private static final String LINKS = "/internal/v1/links";
+    private static final String LB_PREFIX = "lb://";
     private final RestClient client;
 
+    public ShortLinkInternalClient(String baseUrl, String token) {
+        this(baseUrl, token, (LoadBalancerClient) null);
+    }
+
+    @Autowired
     public ShortLinkInternalClient(@Value("${campaign.short-link.base-url}") String baseUrl,
-                                   @Value("${campaign.short-link.token}") String token) {
+                                   @Value("${campaign.short-link.token}") String token,
+                                   ObjectProvider<LoadBalancerClient> loadBalancerClientProvider) {
+        this(baseUrl, token, loadBalancerClientProvider != null
+                ? loadBalancerClientProvider.getIfAvailable()
+                : null);
+    }
+
+    ShortLinkInternalClient(String baseUrl, String token, LoadBalancerClient loadBalancerClient) {
         var http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(1)).build();
         var factory = new JdkClientHttpRequestFactory(http);
         factory.setReadTimeout(Duration.ofSeconds(2));
-        client = RestClient.builder().baseUrl(baseUrl).requestFactory(factory)
+        var builder = RestClient.builder().requestFactory(factory)
                 .defaultHeader(InternalHeaders.INTERNAL_TOKEN, token)
                 .defaultRequest(request -> {
                     String requestId = MDC.get(RequestIdFilter.MDC_KEY);
                     if (requestId != null) {
                         request.header(InternalHeaders.REQUEST_ID, requestId);
                     }
-                }).build();
+                });
+        String resolvedBaseUrl = baseUrl;
+        if (baseUrl != null && baseUrl.regionMatches(true, 0, LB_PREFIX, 0, LB_PREFIX.length())) {
+            if (loadBalancerClient == null) {
+                throw new IllegalStateException("LoadBalancerClient is required for lb:// short-link base-url");
+            }
+            resolvedBaseUrl = "http://" + baseUrl.substring(LB_PREFIX.length());
+            var interceptor = new LoadBalancerInterceptor(loadBalancerClient);
+            builder.requestInterceptor((request, body, execution) -> {
+                try {
+                    return interceptor.intercept(request, body, execution);
+                } catch (IllegalStateException noInstances) {
+                    throw new RestClientException("No available short-link-service instance", noInstances);
+                }
+            });
+        }
+        client = builder.baseUrl(resolvedBaseUrl).build();
     }
 
     public ShortLinkResponse create(CreateShortLinkRequest request) {

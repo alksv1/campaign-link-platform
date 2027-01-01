@@ -6,6 +6,15 @@ spring:
   lifecycle:
     timeout-per-shutdown-phase: ${SHUTDOWN_TIMEOUT:15s}
 
+  cloud:
+    nacos:
+      discovery:
+        enabled: ${NACOS_DISCOVERY_ENABLED:false}
+        server-addr: ${NACOS_SERVER_ADDR:127.0.0.1:8848}
+        namespace: ${NACOS_NAMESPACE:}
+        group: ${NACOS_GROUP:DEFAULT_GROUP}
+        ip: ${NACOS_REGISTER_IP:}
+
   datasource:
     url: jdbc:mysql://localhost:3306/${MYSQL_DATABASE:short_link_db}?useUnicode=true&characterEncoding=utf8
     username: ${MYSQL_USER:shortlink}

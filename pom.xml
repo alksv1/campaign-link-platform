@@ -20,6 +20,7 @@
         <module>campaign-link-common</module>
         <module>short-link-service</module>
         <module>campaign-service</module>
+        <module>gateway</module>
     </modules>
 
     <properties>
@@ -28,11 +29,27 @@
         <resilience4j.version>2.3.0</resilience4j.version>
         <rocketmq.version>5.3.2</rocketmq.version>
         <springdoc.version>3.3.0</springdoc.version>
+        <spring-cloud.version>2025.1.6</spring-cloud.version>
+        <spring-cloud-alibaba.version>2025.1.0.0</spring-cloud-alibaba.version>
         <jacoco.version>0.8.13</jacoco.version>
     </properties>
 
     <dependencyManagement>
         <dependencies>
+            <dependency>
+                <groupId>org.springframework.cloud</groupId>
+                <artifactId>spring-cloud-dependencies</artifactId>
+                <version>${spring-cloud.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <dependency>
+                <groupId>com.alibaba.cloud</groupId>
+                <artifactId>spring-cloud-alibaba-dependencies</artifactId>
+                <version>${spring-cloud-alibaba.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
             <dependency>
                 <groupId>com.alksv1</groupId>
                 <artifactId>campaign-link-common</artifactId>
