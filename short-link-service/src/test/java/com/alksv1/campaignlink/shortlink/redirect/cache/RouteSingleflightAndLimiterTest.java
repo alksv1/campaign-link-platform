@@ -106,5 +106,20 @@ class RouteSingleflightAndLimiterTest {
                 registry
         );
         assertThat(disabled.execute("Code0003", () -> "bypassed")).isEqualTo("bypassed");
+
+        // Interrupted while waiting on exhausted limiter restores interrupt flag and returns empty
+        RouteDbBacksourceLimiter waitLimiter = new RouteDbBacksourceLimiter(
+                new DbBacksourceLimiterProperties(true, 1, Duration.ofSeconds(5), 1),
+                new SimpleMeterRegistry()
+        );
+        try (RouteDbBacksourceLimiter.Permit held = waitLimiter.tryAcquire("Hold0001").orElseThrow()) {
+            Thread.currentThread().interrupt();
+            try {
+                assertThat(waitLimiter.tryAcquire("Wait0001")).isEmpty();
+                assertThat(Thread.currentThread().isInterrupted()).isTrue();
+            } finally {
+                Thread.interrupted();
+            }
+        }
     }
 }

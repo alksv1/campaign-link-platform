@@ -75,15 +75,33 @@ class RocketMqClickStatsBatchDispatcherTest {
             assertThatThrownBy(() -> dispatcher.dispatch(batch)).isInstanceOf(IllegalStateException.class);
 
             // Transport error fails
-            when(producerClient.send(any(Message.class), anyLong())).thenThrow(new MQClientException("err", null));
+            org.mockito.Mockito.doThrow(new MQClientException("err", null))
+                    .when(producerClient).send(any(Message.class), anyLong());
             assertThatThrownBy(() -> dispatcher.dispatch(batch)).isInstanceOf(IllegalStateException.class);
+
+            // InterruptedException restores interrupt flag
+            org.mockito.Mockito.doThrow(new InterruptedException("interrupted"))
+                    .when(producerClient).send(any(Message.class), anyLong());
+            assertThatThrownBy(() -> dispatcher.dispatch(batch)).isInstanceOf(IllegalStateException.class);
+            assertThat(Thread.interrupted()).isTrue();
+
+            // Null batch rejected
+            assertThatThrownBy(() -> dispatcher.dispatch(null)).isInstanceOf(IllegalArgumentException.class);
         }
 
         verify(producerClient).shutdown();
         assertThat(registry.get(RocketMqClickStatsBatchDispatcher.PRODUCE_METRIC)
                 .tag("result", "success").counter().count()).isEqualTo(1.0);
         assertThat(registry.get(RocketMqClickStatsBatchDispatcher.PRODUCE_METRIC)
-                .tag("result", "failed").counter().count()).isEqualTo(3.0);
+                .tag("result", "failed").counter().count()).isEqualTo(4.0);
+
+        // Start failure wrapped in IllegalStateException
+        RocketMqProducerClient failingStartClient = mock(RocketMqProducerClient.class);
+        org.mockito.Mockito.doThrow(new MQClientException("start fail", null)).when(failingStartClient).start();
+        RocketMqClickStatsBatchDispatcher failingDispatcher = new RocketMqClickStatsBatchDispatcher(
+                props, codec, failingStartClient, new SimpleMeterRegistry()
+        );
+        assertThatThrownBy(failingDispatcher::start).isInstanceOf(IllegalStateException.class);
     }
 
     @Test

@@ -226,6 +226,34 @@ class RedirectControllerAndServiceTest {
                 .isInstanceOf(RouteBacksourceOverloadedException.class);
         assertThat(registry.get(RedirectServiceImpl.REQUESTS_METRIC).tag("result", "overloaded").counter().count())
                 .isEqualTo(1.0);
+
+        // Background refresh coalescing & failure outcomes
+        java.util.List<Runnable> deferredTasks = new java.util.ArrayList<>();
+        RedirectServiceImpl deferredService = new RedirectServiceImpl(
+                mapper, l1, bloom, l2, sf, limiter, cb, deferredTasks::add, registry, FIXED_CLOCK
+        );
+        l1.put(snapshot("Coal0001", ShortLinkStatus.ACTIVE, ShortLinkPolicyStatus.NORMAL, null, null));
+        nanos.addAndGet(Duration.ofSeconds(15).toNanos());
+        when(cb.isOpen()).thenReturn(false);
+        assertThat(deferredService.resolve("Coal0001").shortCode()).isEqualTo("Coal0001");
+        assertThat(deferredService.resolve("Coal0001").shortCode()).isEqualTo("Coal0001");
+        assertThat(registry.get(RedirectServiceImpl.L1_REFRESH_REQUESTS_METRIC).tag("result", "coalesced").counter().count())
+                .isEqualTo(1.0);
+        // Running queued task hits overloaded limiter -> increments failed and clears inFlight
+        when(l2.get("Coal0001")).thenReturn(Optional.empty());
+        deferredTasks.forEach(Runnable::run);
+        assertThat(registry.get(RedirectServiceImpl.L1_REFRESH_REQUESTS_METRIC).tag("result", "failed").counter().count())
+                .isEqualTo(1.0);
+
+        // Executor throwing non-rejection RuntimeException increments failed
+        RedirectServiceImpl throwingExecService = new RedirectServiceImpl(
+                mapper, l1, bloom, l2, sf, limiter, cb, cmd -> {
+                    throw new IllegalStateException("exec broken");
+                }, registry, FIXED_CLOCK
+        );
+        assertThat(throwingExecService.resolve("Coal0001").shortCode()).isEqualTo("Coal0001");
+        assertThat(registry.get(RedirectServiceImpl.L1_REFRESH_REQUESTS_METRIC).tag("result", "failed").counter().count())
+                .isEqualTo(2.0);
     }
 
     private static RouteSnapshot snapshot(

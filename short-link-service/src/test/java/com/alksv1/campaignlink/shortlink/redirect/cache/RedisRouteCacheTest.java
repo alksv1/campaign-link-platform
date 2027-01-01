@@ -155,6 +155,41 @@ class RedisRouteCacheTest {
         disabled.evictAll(List.of("AbCd1234"));
     }
 
+    @Test
+    void handlesRedisExceptionsAcrossPutConditionalPutEvictAndBatchEvict() {
+        SimpleMeterRegistry localReg = new SimpleMeterRegistry();
+        RedisCircuitBreaker highThresholdCb = new RedisCircuitBreaker(
+                new RedisCircuitBreakerProperties(true, 10, Duration.ofSeconds(10), 1),
+                localReg,
+                Clock.fixed(Instant.parse("2026-06-15T10:00:00Z"), ZoneOffset.UTC)
+        );
+        RedisRouteCache resilientCache = new RedisRouteCache(
+                redisTemplate,
+                objectMapper,
+                new L2RouteCacheProperties(true, "sl:route:", 300, 0),
+                highThresholdCb,
+                localReg
+        );
+        when(redisTemplate.opsForValue()).thenReturn(valueOps);
+        RouteSnapshot snap = snapshot("Err00001", "https://example.com/err");
+
+        org.mockito.Mockito.doThrow(new RedisConnectionFailureException("set fail"))
+                .when(valueOps).set(anyString(), anyString(), any(Duration.class));
+        resilientCache.put(snap);
+
+        when(redisTemplate.execute(eq(RedisRouteCache.PUT_IF_UNCHANGED_SCRIPT), anyList(), anyString(), anyString(), anyString()))
+                .thenThrow(new RedisConnectionFailureException("lua put fail"));
+        assertThat(resilientCache.putIfUnchanged(snap, 0L)).isEqualTo(RedisRouteCache.BackfillStatus.BYPASSED);
+
+        when(redisTemplate.execute(eq(RedisRouteCache.EVICT_SCRIPT), anyList(), anyString()))
+                .thenThrow(new RedisConnectionFailureException("lua evict fail"));
+        resilientCache.evict("Err00001");
+        resilientCache.evictAll(List.of("Err00001", "Err00002"));
+
+        assertThat(localReg.get(RedisRouteCache.WRITE_FAILED_METRIC).counter().count()).isEqualTo(2.0);
+        assertThat(localReg.get(RedisRouteCache.EVICT_FAILED_METRIC).counter().count()).isEqualTo(3.0);
+    }
+
     private static RouteSnapshot snapshot(String code, String url) {
         return new RouteSnapshot(
                 code, url, ShortLinkStatus.ACTIVE, ShortLinkPolicyStatus.NORMAL, null, null, "default", "MARKETING", "camp-1"

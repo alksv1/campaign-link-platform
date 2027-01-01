@@ -193,6 +193,79 @@ class AsyncAggregatingClickPublisherTest {
         assertThat(conv.convert("shedding")).isEqualTo(ClickEventsDegradationLevel.SHEDDING);
     }
 
+    @Test
+    void entersSheddingOnQueueHighWatermarkRecoversAfterCooldownAndFlushesByThresholds() throws Exception {
+        MutableClock clock = new MutableClock(FIXED_INSTANT);
+        CountDownLatch dispatcherEntered = new CountDownLatch(1);
+        CountDownLatch releaseDispatcher = new CountDownLatch(1);
+        List<ClickStatsBatchMessage> dispatched = new CopyOnWriteArrayList<>();
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+
+        ClickEventsProperties props = new ClickEventsProperties(
+                ClickEventsProperties.Mode.ROCKETMQ, 10, Duration.ofMillis(50), 1, 500, Duration.ofSeconds(2)
+        );
+        ClickEventsDegradationController controller = new ClickEventsDegradationController(
+                ClickEventsDegradationProperties.defaults(), registry, clock
+        );
+
+        ClickStatsBatchDispatcher blockingDispatcher = message -> {
+            dispatched.add(message);
+            if (dispatched.size() == 1) {
+                dispatcherEntered.countDown();
+                try {
+                    releaseDispatcher.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+
+        try (AsyncAggregatingClickPublisher publisher = new AsyncAggregatingClickPublisher(
+                props, blockingDispatcher, controller, registry, clock
+        )) {
+            assertThat(publisher.getPhase()).isZero();
+            publisher.flushNow(); // flush when not running is safe no-op
+            publisher.start();
+
+            publisher.recordClick(new ClickEventCommand("default", "MARKETING", "camp-1", "Blk00001", "curl/8.7.1"));
+            assertThat(dispatcherEntered.await(2, TimeUnit.SECONDS)).isTrue();
+
+            for (int i = 0; i < 9; i++) {
+                publisher.recordClick(new ClickEventCommand("default", "MARKETING", "camp-1", "Fil00001", "curl/8.7.1"));
+            }
+            // Queue is 9/10 (>= 0.85) -> enters SHEDDING
+            publisher.recordClick(new ClickEventCommand("default", "MARKETING", "camp-1", "Shd00001", "curl/8.7.1"));
+            publisher.recordClick(new ClickEventCommand("default", "MARKETING", "camp-1", "Shd00002", "curl/8.7.1"));
+            assertThat(controller.currentLevel()).isEqualTo(ClickEventsDegradationLevel.SHEDDING);
+
+            releaseDispatcher.countDown();
+            publisher.flushNow();
+            assertThat(publisher.queueSize()).isZero();
+
+            // Advance past recoveryCooldown -> idle worker tick recovers back to NORMAL
+            clock.advance(Duration.ofSeconds(6));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (controller.currentLevel() != ClickEventsDegradationLevel.NORMAL && System.nanoTime() < deadline) {
+                Thread.sleep(20);
+            }
+            assertThat(controller.currentLevel()).isEqualTo(ClickEventsDegradationLevel.NORMAL);
+
+            // Interval-based flush when below maxBatchEvents
+            CountDownLatch intervalFlushed = new CountDownLatch(1);
+            ClickEventsProperties intervalProps = new ClickEventsProperties(
+                    ClickEventsProperties.Mode.ROCKETMQ, 64, Duration.ofMillis(60), 100, 100, Duration.ofSeconds(2)
+            );
+            try (AsyncAggregatingClickPublisher intervalPub = new AsyncAggregatingClickPublisher(
+                    intervalProps, msg -> intervalFlushed.countDown(), controller, new SimpleMeterRegistry(), clock
+            )) {
+                intervalPub.start();
+                String overlongBizId = "b".repeat(127) + "\uD83D\uDE00tail";
+                intervalPub.recordClick(new ClickEventCommand("default", "MARKETING", overlongBizId, "Int00001", "wrk/4.2.0"));
+                assertThat(intervalFlushed.await(2, TimeUnit.SECONDS)).isTrue();
+            }
+        }
+    }
+
     private static double counter(SimpleMeterRegistry registry, String name, String result) {
         return registry.get(name).tag(AsyncAggregatingClickPublisher.RESULT_TAG, result).counter().count();
     }

@@ -102,6 +102,36 @@ class RouteCacheInvalidationAndPubSubTest {
         }
     }
 
+    @Test
+    void listenerIsolatesFailuresAcrossSingleAndBatchEvictionPaths() {
+        RedisRouteCache redisCache = mock(RedisRouteCache.class);
+        LocalRouteCache localCache = mock(LocalRouteCache.class);
+        RouteCacheInvalidationBroadcaster broadcaster = mock(RouteCacheInvalidationBroadcaster.class);
+        RouteCacheInvalidationListener listener = new RouteCacheInvalidationListener(redisCache, localCache, broadcaster);
+
+        // Null & empty ignored
+        listener.onRouteCacheInvalidation(null);
+        listener.onRouteCacheInvalidation(com.alksv1.campaignlink.shortlink.event.RouteCacheInvalidationEvent.batch(List.of(), "empty"));
+        listener.onRouteCacheInvalidation(com.alksv1.campaignlink.shortlink.event.RouteCacheInvalidationEvent.single(" ", "blank"));
+
+        // Single eviction errors isolated across all 3 steps
+        doThrow(new RuntimeException("l2")).when(redisCache).evict("Code0001");
+        doThrow(new RuntimeException("l1")).when(localCache).evict("Code0001");
+        doThrow(new RuntimeException("pubsub")).when(broadcaster).publish(List.of("Code0001"));
+        assertThatCode(() -> listener.onRouteCacheInvalidation(
+                com.alksv1.campaignlink.shortlink.event.RouteCacheInvalidationEvent.single("Code0001", "update")
+        )).doesNotThrowAnyException();
+
+        // Batch eviction errors isolated across all 3 steps
+        List<String> batch = List.of("Code0001", "Code0002");
+        doThrow(new RuntimeException("l2b")).when(redisCache).evictAll(batch);
+        doThrow(new RuntimeException("l1b")).when(localCache).evictAll(batch);
+        doThrow(new RuntimeException("pubsubb")).when(broadcaster).publish(batch);
+        assertThatCode(() -> listener.onRouteCacheInvalidation(
+                com.alksv1.campaignlink.shortlink.event.RouteCacheInvalidationEvent.batch(batch, "policy_sync")
+        )).doesNotThrowAnyException();
+    }
+
     private static DefaultMessage msg(String text) {
         return new DefaultMessage("sl:route:invalidate".getBytes(StandardCharsets.UTF_8), text.getBytes(StandardCharsets.UTF_8));
     }
