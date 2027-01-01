@@ -24,6 +24,7 @@ import reactor.core.publisher.Mono;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
@@ -130,9 +131,13 @@ class GatewayRoutesAndFiltersIntegrationTest {
 
     @Test
     void blocksInternalEndpointsAtGatewayWith403JsonApiResponse() {
-        for (String path : new String[]{"/internal", "/internal/", "/internal/v1/links", "/INTERNAL/v1/links"}) {
+        for (String path : new String[]{
+                "/internal", "/internal/", "/internal/v1/links", "/INTERNAL/v1/links",
+                "/internal;x=1/v1/links", "/%69nternal/v1/links", "//internal/v1/links",
+                "/r/../internal/v1/links", "/r/%2e%2e/%69nternal;x=1/v1/links"
+        }) {
             webTestClient.get()
-                    .uri(path)
+                    .uri(URI.create("http://127.0.0.1:" + port + path))
                     .header(InternalHeaders.REQUEST_ID, "trace-internal")
                     .header(InternalHeaders.INTERNAL_TOKEN, "valid-token")
                     .exchange()
