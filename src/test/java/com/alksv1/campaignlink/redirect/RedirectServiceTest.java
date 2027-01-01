@@ -163,9 +163,6 @@ class RedirectServiceTest {
         when(mockedMapper.selectByShortCode("AbCd1234")).thenReturn(new RouteSnapshot(
                 10L, 20L, "abcd1234", "wechat", "https://example.com/lower", "ACTIVE", "ACTIVE", null, null
         ));
-        when(mockedMapper.selectByShortCode("Trim0001 ")).thenReturn(new RouteSnapshot(
-                10L, 21L, "Trim0001", "wechat", "https://example.com/trimmed", "ACTIVE", "ACTIVE", null, null
-        ));
 
         RedirectService isolatedService = RedirectServiceTestSupport.builder()
                 .routeSnapshotMapper(mockedMapper)
@@ -186,9 +183,6 @@ class RedirectServiceTest {
         assertThatThrownBy(() -> isolatedService.resolve("AbCd1234"))
                 .isInstanceOf(TrackingLinkNotFoundException.class)
                 .hasMessageContaining("AbCd1234");
-        assertThatThrownBy(() -> isolatedService.resolve("Trim0001 "))
-                .isInstanceOf(TrackingLinkNotFoundException.class)
-                .hasMessageContaining("Trim0001 ");
     }
 
     @ParameterizedTest

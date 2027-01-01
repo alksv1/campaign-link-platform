@@ -24,6 +24,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -122,18 +124,32 @@ class RedirectServiceCacheTest {
         verify(localRouteCache, never()).put(any());
     }
 
-    @Test
-    void rejectsMissingShortCodeImmediatelyAtBloomFilterWithZeroDownstreamCalls() {
-        when(localRouteCache.lookup("MissBl01")).thenReturn(LocalRouteCache.LookupResult.miss());
-        when(routeBloomFilter.mightContain("MissBl01")).thenReturn(false);
+    @ParameterizedTest
+    @NullAndEmptySource
+    @ValueSource(strings = {
+            "        ", "short", "AbCd123", "AbCd12345", "zzMiss000001", "bad!code",
+            "Ab_d1234", "Ab中d1234", "AbCd123４", " AbCd123", "AbCd123 ", "Ab Cd123", "Trim0001 "
+    })
+    void rejectsMalformedShortCodeBeforeAnyLookup(String shortCode) {
+        assertThatThrownBy(() -> redirectService.resolve(shortCode))
+                .isInstanceOf(TrackingLinkNotFoundException.class);
 
-        assertThatThrownBy(() -> redirectService.resolve("MissBl01"))
+        verifyNoInteractions(localRouteCache, routeBloomFilter, redisRouteCache, routeSnapshotMapper);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"MissBl01", "zz000001", "00000000", "AZaz09Zz"})
+    void rejectsMissingShortCodeImmediatelyAtBloomFilterWithZeroDownstreamCalls(String shortCode) {
+        when(localRouteCache.lookup(shortCode)).thenReturn(LocalRouteCache.LookupResult.miss());
+        when(routeBloomFilter.mightContain(shortCode)).thenReturn(false);
+
+        assertThatThrownBy(() -> redirectService.resolve(shortCode))
                 .isInstanceOf(TrackingLinkNotFoundException.class)
-                .hasMessageContaining("MissBl01");
+                .hasMessageContaining(shortCode);
 
         InOrder order = inOrder(localRouteCache, routeBloomFilter);
-        order.verify(localRouteCache).lookup("MissBl01");
-        order.verify(routeBloomFilter).mightContain("MissBl01");
+        order.verify(localRouteCache).lookup(shortCode);
+        order.verify(routeBloomFilter).mightContain(shortCode);
         verifyNoInteractions(redisRouteCache, routeSnapshotMapper);
     }
 

@@ -14,6 +14,7 @@ import com.alksv1.campaignlink.redirect.exception.RouteBacksourceOverloadedExcep
 import com.alksv1.campaignlink.redirect.mapper.RouteSnapshotMapper;
 import com.alksv1.campaignlink.redirect.service.RedirectService;
 import com.alksv1.campaignlink.trackinglink.exception.TrackingLinkNotFoundException;
+import com.alksv1.campaignlink.trackinglink.service.ShortCodeGenerator;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
@@ -101,6 +102,9 @@ public class RedirectServiceImpl implements RedirectService {
 
     @Override
     public RedirectTarget resolve(String shortCode) {
+        if (!ShortCodeGenerator.isValid(shortCode)) {
+            throw new TrackingLinkNotFoundException(shortCode);
+        }
         LocalRouteCache.LookupResult lookupResult = localRouteCache.lookup(shortCode);
         RouteSnapshot snapshot = switch (lookupResult.status()) {
             case FRESH_HIT -> lookupResult.snapshot();
