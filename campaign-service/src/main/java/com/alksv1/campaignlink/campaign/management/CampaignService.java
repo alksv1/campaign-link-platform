@@ -61,7 +61,7 @@ public class CampaignService {
         if (blocked == (previous.status() == Campaign.Status.BLOCKED)) {
             return previous;
         }
-        mapper.status(id, blocked ? Campaign.Status.BLOCKED : Campaign.Status.ACTIVE);
+        mapper.status(id, blocked ? Campaign.Status.BLOCKED : Campaign.Status.PAUSED);
         return syncIfChanged(previous);
     }
 
