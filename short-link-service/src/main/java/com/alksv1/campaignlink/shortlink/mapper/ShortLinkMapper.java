@@ -41,9 +41,8 @@ public interface ShortLinkMapper {
             @Param("bizId") String bizId,
             @Param("syncVersion") long syncVersion,
             @Param("policyStatus") String policyStatus,
-            @Param("validFrom") LocalDateTime validFrom,
-            @Param("validUntil") LocalDateTime validUntil,
-            @Param("updateWindow") boolean updateWindow
+            @Param("policyValidFrom") LocalDateTime policyValidFrom,
+            @Param("policyValidUntil") LocalDateTime policyValidUntil
     );
 
     List<ShortLink> selectShortCodePageAfterId(

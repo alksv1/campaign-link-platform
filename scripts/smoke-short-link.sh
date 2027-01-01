@@ -196,7 +196,7 @@ BLOCK_RESP=$(curl_with_timeout -sS -i \
   -H "X-Internal-Token: ${INTERNAL_TOKEN}" \
   -H "Content-Type: application/json" \
   -X POST "${BASE_URL}/internal/v1/links/batch-sync" \
-  -d '{"appId":"default","bizType":"MARKETING","bizId":"camp-smoke-1","syncVersion":1,"policyStatus":"BLOCKED","updateWindow":false}' | tr -d '\r')
+  -d '{"appId":"default","bizType":"MARKETING","bizId":"camp-smoke-1","syncVersion":1,"policyStatus":"BLOCKED","validFrom":null,"validUntil":null}' | tr -d '\r')
 test "$(extract_status_code "${BLOCK_RESP}")" = "200"
 printf '%s' "$(extract_body "${BLOCK_RESP}")" | jq -e '.data.applied == true and .data.affectedCount == 2' > /dev/null
 
@@ -214,7 +214,7 @@ STALE_RESP=$(curl_with_timeout -sS -i \
   -H "X-Internal-Token: ${INTERNAL_TOKEN}" \
   -H "Content-Type: application/json" \
   -X POST "${BASE_URL}/internal/v1/links/batch-sync" \
-  -d '{"appId":"default","bizType":"MARKETING","bizId":"camp-smoke-1","syncVersion":1,"policyStatus":"NORMAL","updateWindow":false}' | tr -d '\r')
+  -d '{"appId":"default","bizType":"MARKETING","bizId":"camp-smoke-1","syncVersion":1,"policyStatus":"NORMAL","validFrom":null,"validUntil":null}' | tr -d '\r')
 test "$(extract_status_code "${STALE_RESP}")" = "200"
 printf '%s' "$(extract_body "${STALE_RESP}")" | jq -e '.data.applied == false and .data.affectedCount == 0' > /dev/null
 
@@ -228,7 +228,7 @@ UNBLOCK_RESP=$(curl_with_timeout -sS -i \
   -H "X-Internal-Token: ${INTERNAL_TOKEN}" \
   -H "Content-Type: application/json" \
   -X POST "${BASE_URL}/internal/v1/links/batch-sync" \
-  -d '{"appId":"default","bizType":"MARKETING","bizId":"camp-smoke-1","syncVersion":2,"policyStatus":"NORMAL","updateWindow":false}' | tr -d '\r')
+  -d '{"appId":"default","bizType":"MARKETING","bizId":"camp-smoke-1","syncVersion":2,"policyStatus":"NORMAL","validFrom":null,"validUntil":null}' | tr -d '\r')
 test "$(extract_status_code "${UNBLOCK_RESP}")" = "200"
 printf '%s' "$(extract_body "${UNBLOCK_RESP}")" | jq -e '.data.applied == true and .data.affectedCount == 2' > /dev/null
 

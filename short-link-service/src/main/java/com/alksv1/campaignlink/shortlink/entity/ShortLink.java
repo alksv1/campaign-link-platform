@@ -17,6 +17,8 @@ public class ShortLink {
     private String policyStatus;
     private LocalDateTime validFrom;
     private LocalDateTime validUntil;
+    private LocalDateTime policyValidFrom;
+    private LocalDateTime policyValidUntil;
     private String appId;
     private String bizType;
     private String bizId;
@@ -88,6 +90,22 @@ public class ShortLink {
         this.validUntil = validUntil;
     }
 
+    public LocalDateTime getPolicyValidFrom() {
+        return policyValidFrom;
+    }
+
+    public void setPolicyValidFrom(LocalDateTime policyValidFrom) {
+        this.policyValidFrom = policyValidFrom;
+    }
+
+    public LocalDateTime getPolicyValidUntil() {
+        return policyValidUntil;
+    }
+
+    public void setPolicyValidUntil(LocalDateTime policyValidUntil) {
+        this.policyValidUntil = policyValidUntil;
+    }
+
     public String getAppId() {
         return appId;
     }
@@ -146,6 +164,8 @@ public class ShortLink {
                 ShortLinkPolicyStatus.valueOf(policyStatus),
                 validFrom,
                 validUntil,
+                policyValidFrom,
+                policyValidUntil,
                 appId,
                 bizType,
                 bizId,
@@ -156,13 +176,22 @@ public class ShortLink {
     }
 
     public RouteSnapshot toRouteSnapshot() {
+        // Cache the intersection so every redirect checks the same bounds on hits and misses.
+        LocalDateTime effectiveFrom = validFrom;
+        if (policyValidFrom != null && (validFrom == null || policyValidFrom.isAfter(validFrom))) {
+            effectiveFrom = policyValidFrom;
+        }
+        LocalDateTime effectiveUntil = validUntil;
+        if (policyValidUntil != null && (validUntil == null || policyValidUntil.isBefore(validUntil))) {
+            effectiveUntil = policyValidUntil;
+        }
         return new RouteSnapshot(
                 shortCode,
                 targetUrl,
                 ShortLinkStatus.valueOf(status),
                 ShortLinkPolicyStatus.valueOf(policyStatus),
-                validFrom,
-                validUntil,
+                effectiveFrom,
+                effectiveUntil,
                 appId,
                 bizType,
                 bizId

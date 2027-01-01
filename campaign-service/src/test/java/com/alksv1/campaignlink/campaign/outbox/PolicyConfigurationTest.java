@@ -24,7 +24,7 @@ class PolicyConfigurationTest {
         when(producer.send(any(Message.class), eq(2000L))).thenReturn(result);
         var publisher = config.rocketPublisher(producer, JsonMapper.builder().build());
         var message = new BizPolicySyncMessage("key", "default", "MARKETING", "1", 1L,
-                ShortLinkPolicyStatus.BLOCKED, null, null, true, Instant.now());
+                ShortLinkPolicyStatus.BLOCKED, null, null, Instant.now());
         publisher.publish(message);
         verify(producer).send(argThat((Message m) -> m.getTopic().equals("short-link-policy-sync")
                 && m.getKeys().equals("key")), eq(2000L));

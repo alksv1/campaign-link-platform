@@ -14,7 +14,6 @@ public record BizPolicySyncMessage(
         ShortLinkPolicyStatus policyStatus,
         LocalDateTime validFrom,
         LocalDateTime validUntil,
-        boolean updateWindow,
         Instant emittedAt
 ) {
 
@@ -32,7 +31,7 @@ public record BizPolicySyncMessage(
         if (policyStatus == null) {
             throw new IllegalArgumentException("policyStatus must not be null");
         }
-        if (updateWindow && validFrom != null && validUntil != null && validUntil.isBefore(validFrom)) {
+        if (validFrom != null && validUntil != null && validUntil.isBefore(validFrom)) {
             throw new IllegalArgumentException("validUntil must not be before validFrom");
         }
         if (emittedAt == null) {

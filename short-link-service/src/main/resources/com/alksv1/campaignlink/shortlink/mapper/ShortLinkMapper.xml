@@ -11,6 +11,8 @@
         <result column="policy_status" property="policyStatus"/>
         <result column="valid_from" property="validFrom"/>
         <result column="valid_until" property="validUntil"/>
+        <result column="policy_valid_from" property="policyValidFrom"/>
+        <result column="policy_valid_until" property="policyValidUntil"/>
         <result column="app_id" property="appId"/>
         <result column="biz_type" property="bizType"/>
         <result column="biz_id" property="bizId"/>
@@ -21,17 +23,19 @@
 
     <sql id="shortLinkColumns">
         id, request_id, short_code, target_url, status, policy_status,
-        valid_from, valid_until, app_id, biz_type, biz_id, sync_version,
-        created_at, updated_at
+        valid_from, valid_until, policy_valid_from, policy_valid_until,
+        app_id, biz_type, biz_id, sync_version, created_at, updated_at
     </sql>
 
     <insert id="insert" useGeneratedKeys="true" keyProperty="id">
         INSERT INTO short_link (
             request_id, short_code, target_url, status, policy_status,
-            valid_from, valid_until, app_id, biz_type, biz_id, sync_version
+            valid_from, valid_until, policy_valid_from, policy_valid_until,
+            app_id, biz_type, biz_id, sync_version
         ) VALUES (
             #{requestId}, #{shortCode}, #{targetUrl}, #{status}, #{policyStatus},
-            #{validFrom}, #{validUntil}, #{appId}, #{bizType}, #{bizId}, #{syncVersion}
+            #{validFrom}, #{validUntil}, #{policyValidFrom}, #{policyValidUntil},
+            #{appId}, #{bizType}, #{bizId}, #{syncVersion}
         )
     </insert>
 
@@ -79,10 +83,8 @@
     <update id="batchSyncPolicy">
         UPDATE short_link
         SET policy_status = #{policyStatus},
-            <if test="updateWindow">
-            valid_from = #{validFrom},
-            valid_until = #{validUntil},
-            </if>
+            policy_valid_from = #{policyValidFrom},
+            policy_valid_until = #{policyValidUntil},
             sync_version = #{syncVersion},
             updated_at = CURRENT_TIMESTAMP
         WHERE app_id = #{appId}

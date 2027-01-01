@@ -67,19 +67,18 @@ public class CampaignService {
 
     private Campaign syncIfChanged(Campaign previous) {
         Campaign current = find(previous.id());
-        boolean windowChanged = current.windowChanged(previous);
-        if (current.policy() != previous.policy() || windowChanged) {
-            return sync(current, windowChanged);
+        if (current.policy() != previous.policy() || current.windowChanged(previous)) {
+            return sync(current);
         }
         return current;
     }
 
     // The caller holds the campaign row lock until both writes commit.
     @Transactional(propagation = Propagation.MANDATORY)
-    public Campaign sync(Campaign current, boolean updateWindow) {
+    public Campaign sync(Campaign current) {
         mapper.incrementVersion(current.id());
         Campaign versioned = find(current.id());
-        outbox.enqueue(versioned, updateWindow);
+        outbox.enqueue(versioned);
         return versioned;
     }
 }

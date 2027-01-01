@@ -209,10 +209,10 @@ class ShortLinkServiceTest {
     void ignoresDelayedBlockForLinkCreatedAtNewerCampaignVersion() {
         var link = shortLinkService.create(new CreateShortLinkRequest(
                 "req-v2", "default", "MARKETING", "camp-v2", "https://example.com", null, null,
-                ShortLinkStatus.ACTIVE, ShortLinkPolicyStatus.NORMAL, 2L
+                ShortLinkStatus.ACTIVE, ShortLinkPolicyStatus.NORMAL, null, null, 2L
         ));
         var result = shortLinkService.batchSyncPolicy(new BatchSyncPolicyRequest(
-                "default", "MARKETING", "camp-v2", 1L, ShortLinkPolicyStatus.BLOCKED, null, null, false
+                "default", "MARKETING", "camp-v2", 1L, ShortLinkPolicyStatus.BLOCKED, null, null
         ));
 
         assertThat(result.applied()).isFalse();
@@ -227,28 +227,28 @@ class ShortLinkServiceTest {
     void persistsBlockedPolicyImmediatelyOnCreation() {
         var link = shortLinkService.create(new CreateShortLinkRequest(
                 "req-draft", "default", "MARKETING", "camp-draft", "https://example.com", null, null,
-                ShortLinkStatus.ACTIVE, ShortLinkPolicyStatus.BLOCKED, 0L
+                ShortLinkStatus.ACTIVE, ShortLinkPolicyStatus.BLOCKED, null, null, 0L
         ));
         assertThat(shortLinkService.getByShortCode(link.shortCode()).policyStatus())
                 .isEqualTo(ShortLinkPolicyStatus.BLOCKED);
     }
 
     @Test
-    void policyOnlyBlockAndUnblockPreserveShorterLinkWindow() {
+    void blockAndUnblockPreserveShorterLinkWindow() {
         var start = LocalDateTime.of(2026, 7, 1, 0, 0);
         var link = shortLinkService.create(new CreateShortLinkRequest(
                 "req-window", "default", "MARKETING", "camp-window", "https://example.com",
                 start.plusHours(1), start.plusDays(1), ShortLinkStatus.ACTIVE
         ));
         shortLinkService.batchSyncPolicy(new BatchSyncPolicyRequest(
-                "default", "MARKETING", "camp-window", 1L, ShortLinkPolicyStatus.BLOCKED, start, start.plusDays(10), false
+                "default", "MARKETING", "camp-window", 1L, ShortLinkPolicyStatus.BLOCKED, start, start.plusDays(10)
         ));
         var blocked = shortLinkService.getByShortCode(link.shortCode());
         assertThat(blocked.policyStatus()).isEqualTo(ShortLinkPolicyStatus.BLOCKED);
         assertThat(blocked.validUntil()).isEqualTo(link.validUntil());
 
         shortLinkService.batchSyncPolicy(new BatchSyncPolicyRequest(
-                "default", "MARKETING", "camp-window", 2L, ShortLinkPolicyStatus.NORMAL, start, start.plusDays(10), false
+                "default", "MARKETING", "camp-window", 2L, ShortLinkPolicyStatus.NORMAL, start, start.plusDays(10)
         ));
         var unblocked = shortLinkService.getByShortCode(link.shortCode());
         assertThat(unblocked.policyStatus()).isEqualTo(ShortLinkPolicyStatus.NORMAL);
@@ -261,17 +261,17 @@ class ShortLinkServiceTest {
         var mapper = mock(ShortLinkMapper.class);
         var events = mock(ApplicationEventPublisher.class);
         var service = new ShortLinkServiceImpl(mapper, mock(ShortCodeGenerator.class), transactionManager, events);
-        when(mapper.batchSyncPolicy("default", "MARKETING", "camp", 3L, "BLOCKED", null, null, false))
+        when(mapper.batchSyncPolicy("default", "MARKETING", "camp", 3L, "BLOCKED", null, null))
                 .thenReturn(2);
         var codes = List.of("Existing", "Inserted");
         when(mapper.findShortCodesBySyncVersion("default", "MARKETING", "camp", 3L)).thenReturn(codes);
 
         service.batchSyncPolicy(new BatchSyncPolicyRequest(
-                "default", "MARKETING", "camp", 3L, ShortLinkPolicyStatus.BLOCKED, null, null, false
+                "default", "MARKETING", "camp", 3L, ShortLinkPolicyStatus.BLOCKED, null, null
         ));
 
         InOrder order = inOrder(mapper, events);
-        order.verify(mapper).batchSyncPolicy("default", "MARKETING", "camp", 3L, "BLOCKED", null, null, false);
+        order.verify(mapper).batchSyncPolicy("default", "MARKETING", "camp", 3L, "BLOCKED", null, null);
         order.verify(mapper).findShortCodesBySyncVersion("default", "MARKETING", "camp", 3L);
         order.verify(events).publishEvent(RouteCacheInvalidationEvent.batch(codes, "policy_sync:BLOCKED"));
     }
@@ -290,13 +290,13 @@ class ShortLinkServiceTest {
              Connection c2 = dataSource.getConnection();
              Connection c3 = dataSource.getConnection()) {
             BatchSyncPolicyResponse blockResp = shortLinkService.batchSyncPolicy(new BatchSyncPolicyRequest(
-                    "default", "MARKETING", "camp-batch", 1L, ShortLinkPolicyStatus.BLOCKED, null, null, false
+                    "default", "MARKETING", "camp-batch", 1L, ShortLinkPolicyStatus.BLOCKED, null, null
             ));
             assertThat(blockResp.applied()).isTrue();
             assertThat(blockResp.affectedCount()).isEqualTo(2);
 
             BatchSyncPolicyResponse staleResp = shortLinkService.batchSyncPolicy(new BatchSyncPolicyRequest(
-                    "default", "MARKETING", "camp-batch", 1L, ShortLinkPolicyStatus.NORMAL, null, null, false
+                    "default", "MARKETING", "camp-batch", 1L, ShortLinkPolicyStatus.NORMAL, null, null
             ));
             assertThat(staleResp.applied()).isFalse();
             assertThat(staleResp.affectedCount()).isZero();
@@ -304,7 +304,7 @@ class ShortLinkServiceTest {
             LocalDateTime start = LocalDateTime.of(2026, 7, 1, 0, 0, 0);
             LocalDateTime end = LocalDateTime.of(2026, 7, 31, 0, 0, 0);
             BatchSyncPolicyResponse unblockResp = shortLinkService.batchSyncPolicy(new BatchSyncPolicyRequest(
-                    "default", "MARKETING", "camp-batch", 2L, ShortLinkPolicyStatus.NORMAL, start, end, true
+                    "default", "MARKETING", "camp-batch", 2L, ShortLinkPolicyStatus.NORMAL, start, end
             ));
             assertThat(unblockResp.applied()).isTrue();
             assertThat(unblockResp.affectedCount()).isEqualTo(2);
@@ -315,7 +315,7 @@ class ShortLinkServiceTest {
         assertThat(after1.status()).isEqualTo(ShortLinkStatus.ACTIVE);
         assertThat(after1.policyStatus()).isEqualTo(ShortLinkPolicyStatus.NORMAL);
         assertThat(after1.syncVersion()).isEqualTo(2L);
-        assertThat(after1.validFrom()).isEqualTo(LocalDateTime.of(2026, 7, 1, 0, 0, 0));
+        assertThat(after1.policyValidFrom()).isEqualTo(LocalDateTime.of(2026, 7, 1, 0, 0, 0));
 
         // Link #2 MUST remain DISABLED after policy unblock!
         assertThat(after2.status()).isEqualTo(ShortLinkStatus.DISABLED);
@@ -356,7 +356,7 @@ class ShortLinkServiceTest {
     void validatesArgumentsAndGeneratesDeterministicSaltedShortCodes() {
         assertThatThrownBy(() -> shortLinkService.create(null)).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> shortLinkService.create(new CreateShortLinkRequest(
-                "bad-version", null, "MARKETING", "camp", "https://example.com", null, null, null, null, -1L
+                "bad-version", null, "MARKETING", "camp", "https://example.com", null, null, null, null, null, null, -1L
         ))).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> shortLinkService.getByShortCode("bad")).isInstanceOf(ShortLinkNotFoundException.class);
         assertThatThrownBy(() -> shortLinkService.getByShortCode("NoSuch01")).isInstanceOf(ShortLinkNotFoundException.class);

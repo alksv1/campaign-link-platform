@@ -63,6 +63,7 @@ public class ShortLinkServiceImpl implements ShortLinkService {
         String bizId = requireNonBlankTrimmed(request.bizId(), "bizId", 128);
         String normalizedTargetUrl = TargetUrlValidator.normalize(request.targetUrl());
         validateWindow(request.validFrom(), request.validUntil());
+        validateWindow(request.policyValidFrom(), request.policyValidUntil());
         if (request.syncVersion() < 0) {
             throw new IllegalArgumentException("syncVersion must be non-negative");
         }
@@ -86,6 +87,8 @@ public class ShortLinkServiceImpl implements ShortLinkService {
             shortLink.setPolicyStatus(request.policyStatus().name());
             shortLink.setValidFrom(request.validFrom());
             shortLink.setValidUntil(request.validUntil());
+            shortLink.setPolicyValidFrom(request.policyValidFrom());
+            shortLink.setPolicyValidUntil(request.policyValidUntil());
             shortLink.setAppId(appId);
             shortLink.setBizType(bizType);
             shortLink.setBizId(bizId);
@@ -178,9 +181,7 @@ public class ShortLinkServiceImpl implements ShortLinkService {
         if (request.policyStatus() == null) {
             throw new IllegalArgumentException("policyStatus must not be null");
         }
-        if (request.updateWindow()) {
-            validateWindow(request.validFrom(), request.validUntil());
-        }
+        validateWindow(request.validFrom(), request.validUntil());
 
         int affectedCount = shortLinkMapper.batchSyncPolicy(
                 appId,
@@ -189,8 +190,7 @@ public class ShortLinkServiceImpl implements ShortLinkService {
                 request.syncVersion(),
                 request.policyStatus().name(),
                 request.validFrom(),
-                request.validUntil(),
-                request.updateWindow()
+                request.validUntil()
         );
         if (affectedCount <= 0) {
             return new BatchSyncPolicyResponse(0, false);

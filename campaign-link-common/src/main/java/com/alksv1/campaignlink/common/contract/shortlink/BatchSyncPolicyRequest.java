@@ -1,5 +1,6 @@
 package com.alksv1.campaignlink.common.contract.shortlink;
 
+import com.alksv1.campaignlink.common.event.BizPolicySyncMessage;
 import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
@@ -15,15 +16,19 @@ public record BatchSyncPolicyRequest(
         @NotNull @Min(1) Long syncVersion,
         @NotNull ShortLinkPolicyStatus policyStatus,
         LocalDateTime validFrom,
-        LocalDateTime validUntil,
-        boolean updateWindow
+        LocalDateTime validUntil
 ) {
+    public static BatchSyncPolicyRequest from(BizPolicySyncMessage message) {
+        return new BatchSyncPolicyRequest(message.appId(), message.bizType(), message.bizId(),
+                message.syncVersion(), message.policyStatus(), message.validFrom(), message.validUntil());
+    }
+
     public String resolvedAppId() {
         return (appId == null || appId.isBlank()) ? CreateShortLinkRequest.DEFAULT_APP_ID : appId.trim();
     }
 
-    @AssertTrue(message = "validUntil must not be before validFrom when updateWindow is true")
+    @AssertTrue(message = "validUntil must not be before validFrom")
     public boolean isValidWindow() {
-        return !updateWindow || validFrom == null || validUntil == null || !validUntil.isBefore(validFrom);
+        return validFrom == null || validUntil == null || !validUntil.isBefore(validFrom);
     }
 }

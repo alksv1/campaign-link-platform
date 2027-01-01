@@ -29,7 +29,7 @@ class ShortLinkInternalClientTest {
         var paths = new ConcurrentLinkedQueue<String>();
         var json = JsonMapper.builder().build();
         var link = new ShortLinkResponse(1L, "id", "abcd1234", "https://example.com", ShortLinkStatus.ACTIVE,
-                ShortLinkPolicyStatus.NORMAL, null, null, "default", "MARKETING", "1", 0, null, null);
+                ShortLinkPolicyStatus.NORMAL, null, null, null, null, "default", "MARKETING", "1", 0, null, null);
         server.createContext("/internal/v1/links", exchange -> {
             String path = exchange.getRequestURI().getPath();
             var headers = exchange.getRequestHeaders();
@@ -52,7 +52,7 @@ class ShortLinkInternalClientTest {
             client.updateStatus(link.shortCode(), link.status());
             client.updateTarget(link.shortCode(), link.targetUrl());
             client.sync(new BatchSyncPolicyRequest("default", "MARKETING", "1", 1L,
-                    ShortLinkPolicyStatus.NORMAL, null, null, true));
+                    ShortLinkPolicyStatus.NORMAL, null, null));
             assertThat(paths).containsExactly("POST /internal/v1/links secret trace",
                     "PATCH /internal/v1/links/abcd1234/status secret trace",
                     "PUT /internal/v1/links/abcd1234/target-url secret trace",
@@ -69,7 +69,7 @@ class ShortLinkInternalClientTest {
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         var json = JsonMapper.builder().build();
         var link = new ShortLinkResponse(1L, "id", "abcd1234", "https://example.com", ShortLinkStatus.ACTIVE,
-                ShortLinkPolicyStatus.NORMAL, null, null, "default", "MARKETING", "1", 0, null, null);
+                ShortLinkPolicyStatus.NORMAL, null, null, null, null, "default", "MARKETING", "1", 0, null, null);
         server.createContext("/internal/v1/links", exchange -> {
             exchange.getRequestBody().readAllBytes();
             byte[] body = json.writeValueAsBytes(ApiResponse.ok(link));
