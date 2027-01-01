@@ -1,4 +1,4 @@
-package com.alksv1.campaignlink.trackinglink.service;
+package com.alksv1.campaignlink.shortlink.service;
 
 public interface ShortCodeGenerator {
 
@@ -17,7 +17,7 @@ public interface ShortCodeGenerator {
         return true;
     }
 
-    String generate(long campaignId, String targetUrl);
+    String generate(String bizKey, String targetUrl);
 
-    String generate(long campaignId, String targetUrl, String salt);
+    String generate(String bizKey, String targetUrl, String salt);
 }

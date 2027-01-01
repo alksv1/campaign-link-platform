@@ -1,5 +1,6 @@
 package com.alksv1.campaignlink.redirect.cache;
 
+import com.alksv1.campaignlink.shortlink.entity.ShortLinkStatus;
 import com.alksv1.campaignlink.trackinglink.exception.TrackingLinkNotFoundException;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
@@ -418,15 +419,14 @@ class RouteSingleflightTest {
 
     private static RouteSnapshot sampleSnapshot(String shortCode) {
         return new RouteSnapshot(
-                10L,
-                20L,
                 shortCode,
-                "wechat",
                 "https://example.com/landing?utm_source=wechat",
-                "ACTIVE",
-                "ACTIVE",
+                ShortLinkStatus.ACTIVE,
+                null,
                 LocalDateTime.of(2026, 6, 1, 0, 0, 0),
-                LocalDateTime.of(2026, 6, 30, 23, 59, 59)
+                LocalDateTime.of(2026, 6, 30, 23, 59, 59),
+                "MARKETING",
+                "10"
         );
     }
 }

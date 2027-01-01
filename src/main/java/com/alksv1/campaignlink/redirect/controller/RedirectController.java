@@ -2,9 +2,9 @@ package com.alksv1.campaignlink.redirect.controller;
 
 import com.alksv1.campaignlink.redirect.dto.RedirectTarget;
 import com.alksv1.campaignlink.redirect.service.RedirectService;
-import com.alksv1.campaignlink.stats.dto.ClickEventRecordCommand;
-import com.alksv1.campaignlink.stats.service.ClickEventRecorder;
-import com.alksv1.campaignlink.trackinglink.validation.TargetUrlNormalizer;
+import com.alksv1.campaignlink.shortlink.event.ShortLinkClickEvent;
+import com.alksv1.campaignlink.shortlink.service.ShortLinkClickEventPublisher;
+import com.alksv1.campaignlink.shortlink.validation.TargetUrlNormalizer;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.headers.Header;
 import io.swagger.v3.oas.annotations.media.Content;
@@ -27,24 +27,34 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.net.URI;
+import java.time.Clock;
+import java.time.LocalDateTime;
+import java.time.temporal.ChronoUnit;
+import java.util.Objects;
 
-@Tag(name = "Redirect", description = "短链 302 跳转：校验短链与活动状态及时间窗口，返回 302 Found 并记录点击事件")
+@Tag(name = "Redirect", description = "短链 302 跳转：校验短链状态及有效时间窗口，返回 302 Found 并发布点击事件")
 @RestController
 public class RedirectController {
 
     private static final Logger log = LoggerFactory.getLogger(RedirectController.class);
 
     private final RedirectService redirectService;
-    private final ClickEventRecorder clickEventRecorder;
+    private final ShortLinkClickEventPublisher clickEventPublisher;
+    private final Clock clock;
 
-    public RedirectController(RedirectService redirectService, ClickEventRecorder clickEventRecorder) {
-        this.redirectService = redirectService;
-        this.clickEventRecorder = clickEventRecorder;
+    public RedirectController(
+            RedirectService redirectService,
+            ShortLinkClickEventPublisher clickEventPublisher,
+            Clock clock
+    ) {
+        this.redirectService = Objects.requireNonNull(redirectService, "redirectService must not be null");
+        this.clickEventPublisher = Objects.requireNonNull(clickEventPublisher, "clickEventPublisher must not be null");
+        this.clock = Objects.requireNonNull(clock, "clock must not be null");
     }
 
     @Operation(
             summary = "短链 302 跳转",
-            description = "区分大小写匹配短码，校验短链与所属活动均为 ACTIVE 且处于活动有效时间窗口内；校验通过后记录点击事件并返回 302 Found（附带 Location 与 Cache-Control: no-store 响应头）。浏览器端调试器会自动跟随 302 跳转并可能受目标站 CORS 限制，查看原始 302 与 Location / Cache-Control: no-store 头建议使用 `curl -i http://localhost:8080/r/{shortCode}`。"
+            description = "区分大小写匹配短码，校验短链处于 ACTIVE 状态且在有效时间窗口内；校验通过后发布点击事件并返回 302 Found（附带 Location 与 Cache-Control: no-store 响应头）。浏览器端调试器会自动跟随 302 跳转并可能受目标站 CORS 限制，查看原始 302 与 Location / Cache-Control: no-store 头建议使用 `curl -i http://localhost:8080/r/{shortCode}`。"
     )
     @ApiResponses({
             @ApiResponse(
@@ -58,12 +68,12 @@ public class RedirectController {
             ),
             @ApiResponse(
                     responseCode = "404",
-                    description = "短码格式错误（须为 8 位 Base62）、短码或所属活动不存在（code: TRACKING_LINK_NOT_FOUND / CAMPAIGN_NOT_FOUND），不会记录点击",
+                    description = "短码格式错误（须为 8 位 Base62）或短码不存在（code: TRACKING_LINK_NOT_FOUND），不会记录点击",
                     content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class))
             ),
             @ApiResponse(
                     responseCode = "410",
-                    description = "短链或活动不可用（非 ACTIVE、活动未开始或已过期），不会记录点击",
+                    description = "短链不可用（非 ACTIVE、未到生效时间或已过期），不会记录点击",
                     content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class))
             ),
             @ApiResponse(
@@ -84,7 +94,7 @@ public class RedirectController {
         RedirectTarget target = redirectService.resolve(shortCode);
         URI location = resolveRedirectLocation(target);
         if (HttpMethod.GET.matches(request.getMethod())) {
-            recordClickSafely(target, request);
+            publishClickSafely(target, request);
         }
         return ResponseEntity.status(HttpStatus.FOUND)
                 .location(location)
@@ -103,22 +113,22 @@ public class RedirectController {
         }
     }
 
-    private void recordClickSafely(RedirectTarget target, HttpServletRequest request) {
+    private void publishClickSafely(RedirectTarget target, HttpServletRequest request) {
         try {
-            clickEventRecorder.record(new ClickEventRecordCommand(
-                    target.campaignId(),
-                    target.trackingLinkId(),
+            clickEventPublisher.publish(new ShortLinkClickEvent(
                     target.shortCode(),
-                    target.channel(),
-                    request.getHeader(HttpHeaders.REFERER),
+                    target.bizType(),
+                    target.bizId(),
+                    LocalDateTime.now(clock).truncatedTo(ChronoUnit.MILLIS),
+                    extractClientIp(request),
                     request.getHeader(HttpHeaders.USER_AGENT),
-                    extractClientIp(request)
+                    request.getHeader(HttpHeaders.REFERER)
             ));
         } catch (Exception exception) {
             log.warn(
-                    "记录短链点击事件失败，已忽略以保障 302 跳转正常返回: campaignId={}, trackingLinkId={}, shortCode={}",
-                    target.campaignId(),
-                    target.trackingLinkId(),
+                    "发布短链点击事件失败，已忽略以保障 302 跳转正常返回: bizType={}, bizId={}, shortCode={}",
+                    target.bizType(),
+                    target.bizId(),
                     target.shortCode(),
                     exception
             );

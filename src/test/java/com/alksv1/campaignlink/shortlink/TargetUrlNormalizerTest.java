@@ -1,6 +1,6 @@
-package com.alksv1.campaignlink.trackinglink;
+package com.alksv1.campaignlink.shortlink;
 
-import com.alksv1.campaignlink.trackinglink.validation.TargetUrlNormalizer;
+import com.alksv1.campaignlink.shortlink.validation.TargetUrlNormalizer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
@@ -22,7 +22,6 @@ class TargetUrlNormalizerTest {
         assertThat(normalized)
                 .isEqualTo("https://example.com/%E6%B4%BB%E5%8A%A8?tag=%E6%98%A5%E6%8B%9B#%E8%AF%A6%E6%83%85");
         assertThat(TargetUrlNormalizer.isValid(raw)).isTrue();
-        // Idempotent: already percent-encoded URLs must not be double-encoded
         assertThat(TargetUrlNormalizer.normalize(normalized)).isEqualTo(normalized);
     }
 
@@ -36,7 +35,6 @@ class TargetUrlNormalizerTest {
 
     @Test
     void enforcesMaxLengthAfterPercentEncoding() {
-        // Prefix length = 20; 225 Chinese chars * 9 encoded bytes = 2025; + 3 ASCII chars = 2048
         String exactBoundaryRaw = "https://example.com/" + "活".repeat(225) + "abc";
         assertThat(exactBoundaryRaw.length()).isLessThan(TargetUrlNormalizer.MAX_LENGTH);
 
@@ -44,7 +42,6 @@ class TargetUrlNormalizerTest {
         assertThat(normalizedBoundary.length()).isEqualTo(TargetUrlNormalizer.MAX_LENGTH);
         assertThat(TargetUrlNormalizer.isValid(exactBoundaryRaw)).isTrue();
 
-        // One more ASCII char pushes encoded length to 2049 while raw length stays <= 2048
         String overBoundaryRaw = exactBoundaryRaw + "d";
         assertThat(overBoundaryRaw.length()).isLessThan(TargetUrlNormalizer.MAX_LENGTH);
         assertThat(TargetUrlNormalizer.isValid(overBoundaryRaw)).isFalse();
@@ -52,7 +49,6 @@ class TargetUrlNormalizerTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("2048");
 
-        // toRedirectUri remains usable for legacy DB rows whose encoded length exceeds 2048
         URI legacyRedirectUri = TargetUrlNormalizer.toRedirectUri(overBoundaryRaw);
         assertThat(legacyRedirectUri.toASCIIString().length()).isEqualTo(TargetUrlNormalizer.MAX_LENGTH + 1);
     }

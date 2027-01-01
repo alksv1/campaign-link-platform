@@ -4,8 +4,11 @@ import com.alksv1.campaignlink.campaign.entity.Campaign;
 import com.alksv1.campaignlink.campaign.mapper.CampaignMapper;
 import com.alksv1.campaignlink.redirect.cache.RouteDbBacksourceLimiter;
 import com.alksv1.campaignlink.redirect.exception.RouteBacksourceOverloadedException;
+import com.alksv1.campaignlink.shortlink.entity.ShortLink;
+import com.alksv1.campaignlink.shortlink.mapper.ShortLinkMapper;
 import com.alksv1.campaignlink.trackinglink.entity.TrackingLink;
 import com.alksv1.campaignlink.trackinglink.mapper.TrackingLinkMapper;
+import com.alksv1.campaignlink.trackinglink.support.MarketingShortLinkStateResolver;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -76,6 +79,9 @@ class RedirectControllerTest {
 
     @Autowired
     private TrackingLinkMapper trackingLinkMapper;
+
+    @Autowired
+    private ShortLinkMapper shortLinkMapper;
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
@@ -410,6 +416,22 @@ class RedirectControllerTest {
     }
 
     private void insertTrackingLink(long campaignId, String channel, String shortCode, String targetUrl, String status) {
+        Campaign campaign = campaignMapper.selectById(campaignId);
+        MarketingShortLinkStateResolver.ResolvedState resolved =
+                MarketingShortLinkStateResolver.resolve(campaign.getStatus(), status);
+        ShortLink shortLink = new ShortLink();
+        shortLink.setShortCode(shortCode);
+        shortLink.setTargetUrl(targetUrl);
+        shortLink.setStatus(resolved.status());
+        shortLink.setStatusReason(resolved.statusReason());
+        shortLink.setValidFrom(campaign.getStartAt());
+        shortLink.setValidUntil(campaign.getEndAt());
+        shortLink.setAppId("campaign-link");
+        shortLink.setBizType("MARKETING");
+        shortLink.setBizId(String.valueOf(campaignId));
+        shortLink.setSyncVersion(campaign.getSyncVersion());
+        shortLinkMapper.insert(shortLink);
+
         TrackingLink link = new TrackingLink();
         link.setCampaignId(campaignId);
         link.setChannel(channel);

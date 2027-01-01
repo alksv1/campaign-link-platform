@@ -1,26 +1,24 @@
 package com.alksv1.campaignlink.trackinglink.service.impl;
 
-import com.alksv1.campaignlink.campaign.service.CampaignService;
+import com.alksv1.campaignlink.campaign.entity.Campaign;
+import com.alksv1.campaignlink.campaign.exception.CampaignNotFoundException;
+import com.alksv1.campaignlink.campaign.mapper.CampaignMapper;
 import com.alksv1.campaignlink.common.dto.PageResponse;
+import com.alksv1.campaignlink.shortlink.dto.CreateShortLinkCommand;
+import com.alksv1.campaignlink.shortlink.entity.ShortLink;
+import com.alksv1.campaignlink.shortlink.service.ShortLinkCoreService;
+import com.alksv1.campaignlink.shortlink.validation.TargetUrlNormalizer;
+import com.alksv1.campaignlink.trackinglink.adapter.MarketingShortLinkClickEventAdapter;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkCreateRequest;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkResponse;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkStatusUpdateRequest;
 import com.alksv1.campaignlink.trackinglink.entity.TrackingLink;
-import com.alksv1.campaignlink.trackinglink.event.TrackingLinkCreatedEvent;
-import com.alksv1.campaignlink.trackinglink.event.TrackingLinkStatusUpdatedEvent;
-import com.alksv1.campaignlink.trackinglink.exception.ShortCodeGenerationException;
 import com.alksv1.campaignlink.trackinglink.exception.TrackingLinkNotFoundException;
 import com.alksv1.campaignlink.trackinglink.mapper.TrackingLinkMapper;
-import com.alksv1.campaignlink.trackinglink.service.ShortCodeGenerator;
 import com.alksv1.campaignlink.trackinglink.service.TrackingLinkService;
-import com.alksv1.campaignlink.trackinglink.validation.TargetUrlNormalizer;
-import org.springframework.context.ApplicationEventPublisher;
-import org.springframework.dao.DuplicateKeyException;
+import com.alksv1.campaignlink.trackinglink.support.MarketingShortLinkStateResolver;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.List;
 import java.util.Objects;
@@ -28,62 +26,70 @@ import java.util.Objects;
 @Service
 public class TrackingLinkServiceImpl implements TrackingLinkService {
 
-    public static final int MAX_SHORT_CODE_ATTEMPTS = 5;
     public static final int MAX_PAGE_SIZE = 100;
 
     private final TrackingLinkMapper trackingLinkMapper;
-    private final CampaignService campaignService;
-    private final ShortCodeGenerator shortCodeGenerator;
-    private final TransactionTemplate attemptTransactionTemplate;
-    private final ApplicationEventPublisher eventPublisher;
+    private final CampaignMapper campaignMapper;
+    private final ShortLinkCoreService shortLinkCoreService;
+    private final MarketingShortLinkClickEventAdapter clickEventAdapter;
 
     public TrackingLinkServiceImpl(
             TrackingLinkMapper trackingLinkMapper,
-            CampaignService campaignService,
-            ShortCodeGenerator shortCodeGenerator,
-            PlatformTransactionManager transactionManager,
-            ApplicationEventPublisher eventPublisher
+            CampaignMapper campaignMapper,
+            ShortLinkCoreService shortLinkCoreService,
+            MarketingShortLinkClickEventAdapter clickEventAdapter
     ) {
-        this.trackingLinkMapper = trackingLinkMapper;
-        this.campaignService = campaignService;
-        this.shortCodeGenerator = shortCodeGenerator;
-        TransactionTemplate template = new TransactionTemplate(transactionManager);
-        template.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
-        this.attemptTransactionTemplate = template;
-        this.eventPublisher = eventPublisher;
+        this.trackingLinkMapper = Objects.requireNonNull(trackingLinkMapper, "trackingLinkMapper must not be null");
+        this.campaignMapper = Objects.requireNonNull(campaignMapper, "campaignMapper must not be null");
+        this.shortLinkCoreService = Objects.requireNonNull(
+                shortLinkCoreService,
+                "shortLinkCoreService must not be null"
+        );
+        this.clickEventAdapter = Objects.requireNonNull(clickEventAdapter, "clickEventAdapter must not be null");
     }
 
     @Override
+    @Transactional
     public TrackingLinkResponse create(long campaignId, TrackingLinkCreateRequest request) {
         if (request == null) {
             throw new IllegalArgumentException("创建短链请求不能为空");
         }
         String normalizedTargetUrl = TargetUrlNormalizer.normalize(request.targetUrl());
-        campaignService.getById(campaignId);
-
-        DuplicateKeyException lastCollision = null;
-        for (int attempt = 1; attempt <= MAX_SHORT_CODE_ATTEMPTS; attempt++) {
-            String shortCode = shortCodeGenerator.generate(campaignId, normalizedTargetUrl);
-            TrackingLink trackingLink = new TrackingLink();
-            trackingLink.setCampaignId(campaignId);
-            trackingLink.setChannel(request.channel());
-            trackingLink.setShortCode(shortCode);
-            trackingLink.setTargetUrl(normalizedTargetUrl);
-            trackingLink.setStatus(request.status());
-            try {
-                TrackingLink saved = attemptTransactionTemplate.execute(status -> {
-                    trackingLinkMapper.insert(trackingLink);
-                    return trackingLinkMapper.selectById(trackingLink.getId());
-                });
-                TrackingLinkResponse response = TrackingLinkResponse.from(saved);
-                // 短链持久化成功后同步发布创建事件，由布隆过滤器监听器在 HTTP 201 返回前写入位图
-                eventPublisher.publishEvent(new TrackingLinkCreatedEvent(response.id(), response.shortCode()));
-                return response;
-            } catch (DuplicateKeyException exception) {
-                lastCollision = exception;
-            }
+        Campaign campaign = campaignMapper.selectById(campaignId);
+        if (campaign == null) {
+            throw new CampaignNotFoundException(campaignId);
         }
-        throw new ShortCodeGenerationException(MAX_SHORT_CODE_ATTEMPTS, lastCollision);
+
+        MarketingShortLinkStateResolver.ResolvedState initialState =
+                MarketingShortLinkStateResolver.resolve(campaign.getStatus(), request.status());
+        ShortLink createdShortLink = shortLinkCoreService.createShortLink(new CreateShortLinkCommand(
+                normalizedTargetUrl,
+                initialState.status(),
+                initialState.statusReason(),
+                campaign.getStartAt(),
+                campaign.getEndAt(),
+                CreateShortLinkCommand.DEFAULT_APP_ID,
+                MarketingShortLinkStateResolver.MARKETING_BIZ_TYPE,
+                String.valueOf(campaignId),
+                campaign.getSyncVersion()
+        ));
+
+        TrackingLink trackingLink = new TrackingLink();
+        trackingLink.setCampaignId(campaignId);
+        trackingLink.setChannel(request.channel());
+        trackingLink.setShortCode(createdShortLink.getShortCode());
+        trackingLink.setTargetUrl(normalizedTargetUrl);
+        trackingLink.setStatus(request.status());
+        trackingLinkMapper.insert(trackingLink);
+        TrackingLink saved = trackingLinkMapper.selectById(trackingLink.getId());
+
+        clickEventAdapter.cacheBinding(
+                saved.getShortCode(),
+                saved.getCampaignId(),
+                saved.getId(),
+                saved.getChannel()
+        );
+        return TrackingLinkResponse.from(saved);
     }
 
     @Override
@@ -113,7 +119,9 @@ public class TrackingLinkServiceImpl implements TrackingLinkService {
         if (size < 1 || size > MAX_PAGE_SIZE) {
             throw new IllegalArgumentException("size must be between 1 and " + MAX_PAGE_SIZE);
         }
-        campaignService.getById(campaignId);
+        if (campaignMapper.selectById(campaignId) == null) {
+            throw new CampaignNotFoundException(campaignId);
+        }
         long total = trackingLinkMapper.countByCampaignId(campaignId);
         long offset = (long) (page - 1) * size;
         if (total == 0 || offset >= total) {
@@ -135,10 +143,15 @@ public class TrackingLinkServiceImpl implements TrackingLinkService {
     @Transactional
     public TrackingLinkResponse updateStatus(long id, TrackingLinkStatusUpdateRequest request) {
         trackingLinkMapper.updateStatusById(id, request.status());
-        TrackingLinkResponse updated = getById(id);
-        // 仅在数据库更新成功且确认记录存在后发布事件；缓存删除由监听器在 AFTER_COMMIT 阶段执行，
-        // 避免事务未提交前删缓存被并发读请求用旧库数据重新回填。
-        eventPublisher.publishEvent(new TrackingLinkStatusUpdatedEvent(updated.id(), updated.shortCode()));
-        return updated;
+        TrackingLink updated = trackingLinkMapper.selectById(id);
+        if (updated == null) {
+            throw new TrackingLinkNotFoundException(id);
+        }
+        Campaign campaign = campaignMapper.selectById(updated.getCampaignId());
+        String campaignStatus = campaign != null ? campaign.getStatus() : null;
+        MarketingShortLinkStateResolver.ResolvedState resolved =
+                MarketingShortLinkStateResolver.resolve(campaignStatus, updated.getStatus());
+        shortLinkCoreService.updateStatus(updated.getShortCode(), resolved.status(), resolved.statusReason());
+        return TrackingLinkResponse.from(updated);
     }
 }

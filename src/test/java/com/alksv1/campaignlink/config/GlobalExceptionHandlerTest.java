@@ -2,6 +2,7 @@ package com.alksv1.campaignlink.config;
 
 import com.alksv1.campaignlink.redirect.exception.RedirectUnavailableException;
 import com.alksv1.campaignlink.redirect.exception.RouteBacksourceOverloadedException;
+import com.alksv1.campaignlink.shortlink.entity.ShortLinkStatus;
 import jakarta.validation.ConstraintViolation;
 import jakarta.validation.ConstraintViolationException;
 import jakarta.validation.Validator;
@@ -76,7 +77,7 @@ class GlobalExceptionHandlerTest {
 
             @GetMapping("/redirect-unavailable")
             String redirectUnavailable() {
-                throw RedirectUnavailableException.campaignNotActive("PAUSED");
+                throw RedirectUnavailableException.forStatus(ShortLinkStatus.DISABLED, "CAMPAIGN_PAUSED");
             }
 
             @GetMapping("/backsource-overloaded")

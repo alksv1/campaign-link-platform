@@ -54,6 +54,13 @@
         WHERE campaign_id = #{campaignId}
     </select>
 
+    <select id="selectNonActiveShortCodeStatusesByCampaignId" resultMap="trackingLinkMap">
+        SELECT short_code, status
+        FROM tracking_link
+        WHERE campaign_id = #{campaignId}
+          AND status &lt;&gt; 'ACTIVE'
+    </select>
+
     <select id="selectShortCodePageAfterId" resultMap="trackingLinkMap">
         SELECT id, short_code
         FROM tracking_link

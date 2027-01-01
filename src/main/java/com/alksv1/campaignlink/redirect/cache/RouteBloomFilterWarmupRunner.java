@@ -1,7 +1,7 @@
 package com.alksv1.campaignlink.redirect.cache;
 
-import com.alksv1.campaignlink.trackinglink.entity.TrackingLink;
-import com.alksv1.campaignlink.trackinglink.mapper.TrackingLinkMapper;
+import com.alksv1.campaignlink.shortlink.entity.ShortLink;
+import com.alksv1.campaignlink.shortlink.service.ShortLinkCoreService;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -21,7 +21,7 @@ import java.util.concurrent.TimeUnit;
  * 应用启动及运行时故障恢复共用的布隆过滤器预热器。
  * <p>
  * 启动时按主键游标分页（{@code WHERE id > afterId ORDER BY id ASC LIMIT batchSize}，每页 O(1) 索引扫描，避免深分页
- * {@code OFFSET} 退化）从数据库批量读取存量短码并写入 Redis BitMap；全部加载成功（或空库且确认 Redis 连通）后才调用
+ * {@code OFFSET} 退化）从 {@code short_link} 表批量读取存量短码并写入 Redis BitMap；全部加载成功（或空库且确认 Redis 连通）后才调用
  * {@link RouteBloomFilter#markReady()} 写入 Redis 就绪哨兵键并开启拦截。若预热期间数据库、Redis 或哨兵键写入异常，
  * 捕获并记录告警，保持 {@code ready = false}（fail-open），既不阻塞应用启动，也不误拦任何已有短链。
  */
@@ -30,18 +30,21 @@ public class RouteBloomFilterWarmupRunner implements ApplicationRunner {
 
     private static final Logger log = LoggerFactory.getLogger(RouteBloomFilterWarmupRunner.class);
 
-    private final TrackingLinkMapper trackingLinkMapper;
+    private final ShortLinkCoreService shortLinkCoreService;
     private final RouteBloomFilter routeBloomFilter;
     private final BloomFilterProperties properties;
     private final ScheduledExecutorService recoveryExecutor = Executors.newSingleThreadScheduledExecutor(
             Thread.ofPlatform().daemon().name("route-bloom-recovery").factory());
 
     public RouteBloomFilterWarmupRunner(
-            TrackingLinkMapper trackingLinkMapper,
+            ShortLinkCoreService shortLinkCoreService,
             RouteBloomFilter routeBloomFilter,
             BloomFilterProperties properties
     ) {
-        this.trackingLinkMapper = Objects.requireNonNull(trackingLinkMapper, "trackingLinkMapper must not be null");
+        this.shortLinkCoreService = Objects.requireNonNull(
+                shortLinkCoreService,
+                "shortLinkCoreService must not be null"
+        );
         this.routeBloomFilter = Objects.requireNonNull(routeBloomFilter, "routeBloomFilter must not be null");
         this.properties = Objects.requireNonNull(properties, "properties must not be null");
     }
@@ -84,13 +87,13 @@ public class RouteBloomFilterWarmupRunner implements ApplicationRunner {
                 return;
             }
             while (!Thread.currentThread().isInterrupted()) {
-                List<TrackingLink> page = trackingLinkMapper.selectShortCodePageAfterId(afterId, batchSize);
+                List<ShortLink> page = shortLinkCoreService.findShortCodePageAfterId(afterId, batchSize);
                 if (page.isEmpty()) {
                     break;
                 }
 
                 List<String> shortCodes = page.stream()
-                        .map(TrackingLink::getShortCode)
+                        .map(ShortLink::getShortCode)
                         .filter(code -> code != null && !code.isBlank())
                         .toList();
                 if (!shortCodes.isEmpty() && !routeBloomFilter.addAll(shortCodes)) {

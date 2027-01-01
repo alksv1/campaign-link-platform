@@ -1,7 +1,7 @@
 package com.alksv1.campaignlink.redirect.cache;
 
 import com.alksv1.campaignlink.redirect.RedirectServiceTestSupport;
-import com.alksv1.campaignlink.trackinglink.event.TrackingLinkCreatedEvent;
+import com.alksv1.campaignlink.shortlink.event.ShortLinkCreatedEvent;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -432,14 +432,14 @@ class RouteBloomFilterTest {
         RouteBloomFilter mockFilter = mock(RouteBloomFilter.class);
         RouteBloomFilterEventListener listener = new RouteBloomFilterEventListener(mockFilter);
 
-        listener.onTrackingLinkCreated(null);
+        listener.onShortLinkCreated(null);
         verifyNoInteractions(mockFilter);
 
-        listener.onTrackingLinkCreated(new TrackingLinkCreatedEvent(10L, "Evnt0001"));
+        listener.onShortLinkCreated(new ShortLinkCreatedEvent(10L, "Evnt0001"));
         verify(mockFilter).add("Evnt0001");
 
         doThrow(new RuntimeException("unexpected failure")).when(mockFilter).add("Evnt0002");
-        assertThatCode(() -> listener.onTrackingLinkCreated(new TrackingLinkCreatedEvent(11L, "Evnt0002")))
+        assertThatCode(() -> listener.onShortLinkCreated(new ShortLinkCreatedEvent(11L, "Evnt0002")))
                 .doesNotThrowAnyException();
     }
 

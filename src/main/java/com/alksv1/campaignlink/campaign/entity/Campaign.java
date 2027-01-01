@@ -8,6 +8,7 @@ public class Campaign {
     private String name;
     private String status;
     private long banVersion;
+    private long syncVersion;
     private String blockReason;
     private LocalDateTime blockedAt;
     private LocalDateTime startAt;
@@ -45,6 +46,14 @@ public class Campaign {
 
     public void setBanVersion(long banVersion) {
         this.banVersion = banVersion;
+    }
+
+    public long getSyncVersion() {
+        return syncVersion;
+    }
+
+    public void setSyncVersion(long syncVersion) {
+        this.syncVersion = syncVersion;
     }
 
     public String getBlockReason() {

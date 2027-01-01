@@ -7,6 +7,7 @@
         <result column="name" property="name"/>
         <result column="status" property="status"/>
         <result column="ban_version" property="banVersion"/>
+        <result column="sync_version" property="syncVersion"/>
         <result column="block_reason" property="blockReason"/>
         <result column="blocked_at" property="blockedAt"/>
         <result column="start_at" property="startAt"/>
@@ -16,7 +17,7 @@
     </resultMap>
 
     <sql id="campaignColumns">
-        id, name, status, ban_version, block_reason, blocked_at, start_at, end_at, created_at, updated_at
+        id, name, status, ban_version, sync_version, block_reason, blocked_at, start_at, end_at, created_at, updated_at
     </sql>
 
     <select id="selectById" resultMap="campaignMap">
@@ -54,7 +55,11 @@
 
     <update id="updateById">
         UPDATE campaign
-        SET name = #{name}, status = #{status}, start_at = #{startAt}, end_at = #{endAt}
+        SET name = #{name},
+            status = #{status},
+            start_at = #{startAt},
+            end_at = #{endAt},
+            sync_version = sync_version + 1
         WHERE id = #{id}
           AND status &lt;&gt; 'BLOCKED'
     </update>
@@ -63,6 +68,7 @@
         UPDATE campaign
         SET status = 'BLOCKED',
             ban_version = ban_version + 1,
+            sync_version = sync_version + 1,
             block_reason = #{reason},
             blocked_at = #{blockedAt},
             updated_at = #{blockedAt}
@@ -73,6 +79,7 @@
         UPDATE campaign
         SET status = #{targetStatus},
             ban_version = ban_version + 1,
+            sync_version = sync_version + 1,
             block_reason = NULL,
             blocked_at = NULL,
             updated_at = #{updatedAt}

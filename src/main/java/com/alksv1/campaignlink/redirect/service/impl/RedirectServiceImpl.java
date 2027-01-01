@@ -11,10 +11,11 @@ import com.alksv1.campaignlink.redirect.config.RedirectConfig;
 import com.alksv1.campaignlink.redirect.dto.RedirectTarget;
 import com.alksv1.campaignlink.redirect.exception.RedirectUnavailableException;
 import com.alksv1.campaignlink.redirect.exception.RouteBacksourceOverloadedException;
-import com.alksv1.campaignlink.redirect.mapper.RouteSnapshotMapper;
 import com.alksv1.campaignlink.redirect.service.RedirectService;
-import com.alksv1.campaignlink.trackinglink.exception.TrackingLinkNotFoundException;
-import com.alksv1.campaignlink.trackinglink.service.ShortCodeGenerator;
+import com.alksv1.campaignlink.shortlink.entity.ShortLinkStatus;
+import com.alksv1.campaignlink.shortlink.exception.ShortLinkNotFoundException;
+import com.alksv1.campaignlink.shortlink.service.ShortCodeGenerator;
+import com.alksv1.campaignlink.shortlink.service.ShortLinkCoreService;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
@@ -35,7 +36,7 @@ import java.util.concurrent.RejectedExecutionException;
 /**
  * 短链跳转路由解析服务：
  * L1 Caffeine（含逻辑过期与 Redis 故障期陈旧兜底）-> Redis BitMap 布隆过滤器 -> 单机 Singleflight
- * -> L2 Redis（受 Resilience4j 熔断保护）-> MySQL 回源并发信号量限流 -> MySQL 单 SQL JOIN 查询。
+ * -> L2 Redis（受 Resilience4j 熔断保护）-> MySQL 回源并发信号量限流 -> {@code short_link} 核心单表查询。
  */
 @Service
 public class RedirectServiceImpl implements RedirectService {
@@ -44,10 +45,8 @@ public class RedirectServiceImpl implements RedirectService {
     public static final String RESULT_TAG = "result";
 
     private static final Logger log = LoggerFactory.getLogger(RedirectServiceImpl.class);
-    private static final String STATUS_ACTIVE = "ACTIVE";
-    private static final String STATUS_BLOCKED = "BLOCKED";
 
-    private final RouteSnapshotMapper routeSnapshotMapper;
+    private final ShortLinkCoreService shortLinkCoreService;
     private final LocalRouteCache localRouteCache;
     private final RouteBloomFilter routeBloomFilter;
     private final RedisRouteCache redisRouteCache;
@@ -67,7 +66,7 @@ public class RedirectServiceImpl implements RedirectService {
 
     @Autowired
     public RedirectServiceImpl(
-            RouteSnapshotMapper routeSnapshotMapper,
+            ShortLinkCoreService shortLinkCoreService,
             LocalRouteCache localRouteCache,
             RouteBloomFilter routeBloomFilter,
             RedisRouteCache redisRouteCache,
@@ -78,7 +77,10 @@ public class RedirectServiceImpl implements RedirectService {
             MeterRegistry meterRegistry,
             Clock clock
     ) {
-        this.routeSnapshotMapper = Objects.requireNonNull(routeSnapshotMapper, "routeSnapshotMapper must not be null");
+        this.shortLinkCoreService = Objects.requireNonNull(
+                shortLinkCoreService,
+                "shortLinkCoreService must not be null"
+        );
         this.localRouteCache = Objects.requireNonNull(localRouteCache, "localRouteCache must not be null");
         this.routeBloomFilter = Objects.requireNonNull(routeBloomFilter, "routeBloomFilter must not be null");
         this.redisRouteCache = Objects.requireNonNull(redisRouteCache, "redisRouteCache must not be null");
@@ -103,7 +105,7 @@ public class RedirectServiceImpl implements RedirectService {
     @Override
     public RedirectTarget resolve(String shortCode) {
         if (!ShortCodeGenerator.isValid(shortCode)) {
-            throw new TrackingLinkNotFoundException(shortCode);
+            throw new ShortLinkNotFoundException(shortCode);
         }
         LocalRouteCache.LookupResult lookupResult = localRouteCache.lookup(shortCode);
         RouteSnapshot snapshot = switch (lookupResult.status()) {
@@ -114,7 +116,7 @@ public class RedirectServiceImpl implements RedirectService {
             }
             case MISS, BYPASS -> {
                 if (!routeBloomFilter.mightContain(shortCode)) {
-                    throw new TrackingLinkNotFoundException(shortCode);
+                    throw new ShortLinkNotFoundException(shortCode);
                 }
                 yield routeSingleflight.execute(shortCode, () -> loadFromL2OrDatabase(shortCode));
             }
@@ -152,7 +154,7 @@ public class RedirectServiceImpl implements RedirectService {
             }
             routeSingleflight.execute(shortCode, () -> loadFromL2OrDatabase(shortCode));
             refreshSuccessCounter.increment();
-        } catch (TrackingLinkNotFoundException notFoundException) {
+        } catch (ShortLinkNotFoundException notFoundException) {
             localRouteCache.evict(shortCode);
             refreshEvictedCounter.increment();
         } catch (RouteBacksourceOverloadedException overloadedException) {
@@ -183,10 +185,12 @@ public class RedirectServiceImpl implements RedirectService {
         long redisInvalidationVersion = redisRouteCache.currentInvalidationVersion(shortCode);
         RouteSnapshot snapshot = routeDbBacksourceLimiter.execute(
                 shortCode,
-                () -> routeSnapshotMapper.selectByShortCode(shortCode)
+                () -> shortLinkCoreService.findByShortCode(shortCode)
+                        .map(RouteSnapshot::from)
+                        .orElse(null)
         );
         if (snapshot == null || !Objects.equals(shortCode, snapshot.shortCode())) {
-            throw new TrackingLinkNotFoundException(shortCode);
+            throw new ShortLinkNotFoundException(shortCode);
         }
 
         if (localRouteCache.currentInvalidationGeneration(shortCode) != localGeneration) {
@@ -202,22 +206,16 @@ public class RedirectServiceImpl implements RedirectService {
     }
 
     private RedirectTarget validateAndBuildTarget(RouteSnapshot snapshot) {
-        if (STATUS_BLOCKED.equals(snapshot.campaignStatus())) {
-            throw RedirectUnavailableException.campaignNotActive(STATUS_BLOCKED);
-        }
-        if (!STATUS_ACTIVE.equals(snapshot.linkStatus())) {
-            throw RedirectUnavailableException.trackingLinkNotActive(snapshot.linkStatus());
-        }
-        if (!STATUS_ACTIVE.equals(snapshot.campaignStatus())) {
-            throw RedirectUnavailableException.campaignNotActive(snapshot.campaignStatus());
+        if (snapshot.status() != ShortLinkStatus.ACTIVE) {
+            throw RedirectUnavailableException.forStatus(snapshot.status(), snapshot.statusReason());
         }
 
         LocalDateTime now = LocalDateTime.now(clock);
-        if (snapshot.startAt() != null && now.isBefore(snapshot.startAt())) {
-            throw RedirectUnavailableException.campaignNotStarted(snapshot.startAt());
+        if (snapshot.validFrom() != null && now.isBefore(snapshot.validFrom())) {
+            throw RedirectUnavailableException.notYetValid(snapshot.validFrom());
         }
-        if (snapshot.endAt() != null && now.isAfter(snapshot.endAt())) {
-            throw RedirectUnavailableException.campaignExpired(snapshot.endAt());
+        if (snapshot.validUntil() != null && now.isAfter(snapshot.validUntil())) {
+            throw RedirectUnavailableException.expired(snapshot.validUntil());
         }
 
         return snapshot.toRedirectTarget();

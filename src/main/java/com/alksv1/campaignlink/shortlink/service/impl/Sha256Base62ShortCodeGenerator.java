@@ -1,6 +1,6 @@
-package com.alksv1.campaignlink.trackinglink.service.impl;
+package com.alksv1.campaignlink.shortlink.service.impl;
 
-import com.alksv1.campaignlink.trackinglink.service.ShortCodeGenerator;
+import com.alksv1.campaignlink.shortlink.service.ShortCodeGenerator;
 import org.springframework.stereotype.Component;
 
 import java.nio.ByteBuffer;
@@ -19,19 +19,20 @@ public class Sha256Base62ShortCodeGenerator implements ShortCodeGenerator {
     private final SecureRandom secureRandom = new SecureRandom();
 
     @Override
-    public String generate(long campaignId, String targetUrl) {
+    public String generate(String bizKey, String targetUrl) {
         byte[] saltBytes = new byte[SALT_BYTES];
         secureRandom.nextBytes(saltBytes);
-        return generate(campaignId, targetUrl, HexFormat.of().formatHex(saltBytes));
+        return generate(bizKey, targetUrl, HexFormat.of().formatHex(saltBytes));
     }
 
     @Override
-    public String generate(long campaignId, String targetUrl, String salt) {
+    public String generate(String bizKey, String targetUrl, String salt) {
+        Objects.requireNonNull(bizKey, "bizKey must not be null");
         Objects.requireNonNull(targetUrl, "targetUrl must not be null");
         Objects.requireNonNull(salt, "salt must not be null");
 
         MessageDigest digest = createSha256Digest();
-        digest.update(ByteBuffer.allocate(Long.BYTES).putLong(campaignId).array());
+        updateLengthPrefixed(digest, bizKey);
         updateLengthPrefixed(digest, targetUrl);
         updateLengthPrefixed(digest, salt);
         byte[] hash = digest.digest();

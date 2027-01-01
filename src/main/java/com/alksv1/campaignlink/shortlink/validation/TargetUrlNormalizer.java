@@ -1,4 +1,4 @@
-package com.alksv1.campaignlink.trackinglink.validation;
+package com.alksv1.campaignlink.shortlink.validation;
 
 import java.net.MalformedURLException;
 import java.net.URI;

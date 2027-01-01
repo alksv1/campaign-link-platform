@@ -6,22 +6,27 @@ import com.alksv1.campaignlink.campaign.dto.CampaignResponse;
 import com.alksv1.campaignlink.campaign.dto.CampaignUnblockRequest;
 import com.alksv1.campaignlink.campaign.dto.CampaignUpdateRequest;
 import com.alksv1.campaignlink.campaign.entity.Campaign;
-import com.alksv1.campaignlink.campaign.event.CampaignRiskControlEvent;
-import com.alksv1.campaignlink.campaign.event.CampaignUpdatedEvent;
 import com.alksv1.campaignlink.campaign.exception.CampaignNotFoundException;
 import com.alksv1.campaignlink.campaign.exception.CampaignStateConflictException;
 import com.alksv1.campaignlink.campaign.mapper.CampaignMapper;
 import com.alksv1.campaignlink.campaign.service.CampaignService;
 import com.alksv1.campaignlink.common.dto.PageResponse;
+import com.alksv1.campaignlink.shortlink.dto.BatchSyncShortLinkCommand;
+import com.alksv1.campaignlink.shortlink.entity.ShortLinkStatus;
+import com.alksv1.campaignlink.shortlink.service.ShortLinkCoreService;
+import com.alksv1.campaignlink.trackinglink.entity.TrackingLink;
 import com.alksv1.campaignlink.trackinglink.mapper.TrackingLinkMapper;
-import org.springframework.context.ApplicationEventPublisher;
+import com.alksv1.campaignlink.trackinglink.support.MarketingShortLinkStateResolver;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Clock;
 import java.time.LocalDateTime;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 @Service
@@ -34,18 +39,21 @@ public class CampaignServiceImpl implements CampaignService {
 
     private final CampaignMapper mapper;
     private final TrackingLinkMapper trackingLinkMapper;
-    private final ApplicationEventPublisher eventPublisher;
+    private final ShortLinkCoreService shortLinkCoreService;
     private final Clock clock;
 
     public CampaignServiceImpl(
             CampaignMapper mapper,
             TrackingLinkMapper trackingLinkMapper,
-            ApplicationEventPublisher eventPublisher,
+            ShortLinkCoreService shortLinkCoreService,
             Clock clock
     ) {
         this.mapper = Objects.requireNonNull(mapper, "mapper must not be null");
         this.trackingLinkMapper = Objects.requireNonNull(trackingLinkMapper, "trackingLinkMapper must not be null");
-        this.eventPublisher = Objects.requireNonNull(eventPublisher, "eventPublisher must not be null");
+        this.shortLinkCoreService = Objects.requireNonNull(
+                shortLinkCoreService,
+                "shortLinkCoreService must not be null"
+        );
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
     }
 
@@ -107,11 +115,12 @@ public class CampaignServiceImpl implements CampaignService {
         if (updatedRows == 0 && STATUS_BLOCKED.equals(current.getStatus())) {
             throw CampaignStateConflictException.campaignBlocked(id);
         }
-        CampaignResponse updated = CampaignResponse.from(current);
-        List<String> shortCodes = trackingLinkMapper.selectShortCodesByCampaignId(updated.id());
-        // 在当前事务内查出受影响短码并随事件发布，交由 AFTER_COMMIT 监听器无 DB 查询地批量失效缓存。
-        eventPublisher.publishEvent(new CampaignUpdatedEvent(updated.id(), shortCodes));
-        return updated;
+        shortLinkCoreService.batchSyncByBiz(
+                MarketingShortLinkStateResolver.MARKETING_BIZ_TYPE,
+                String.valueOf(current.getId()),
+                buildCampaignSyncCommand(current, true, "campaign_updated")
+        );
+        return CampaignResponse.from(current);
     }
 
     @Override
@@ -127,8 +136,19 @@ public class CampaignServiceImpl implements CampaignService {
         if (blocked == null) {
             throw new CampaignNotFoundException(id);
         }
-        List<String> shortCodes = trackingLinkMapper.selectShortCodesByCampaignId(blocked.getId());
-        eventPublisher.publishEvent(new CampaignRiskControlEvent(blocked.getId(), true, shortCodes));
+        shortLinkCoreService.batchSyncByBiz(
+                MarketingShortLinkStateResolver.MARKETING_BIZ_TYPE,
+                String.valueOf(blocked.getId()),
+                BatchSyncShortLinkCommand.uniform(
+                        ShortLinkStatus.BLOCKED,
+                        "CAMPAIGN_BLOCKED",
+                        false,
+                        null,
+                        null,
+                        blocked.getSyncVersion(),
+                        "campaign_blocked"
+                )
+        );
         return CampaignResponse.from(blocked);
     }
 
@@ -145,8 +165,50 @@ public class CampaignServiceImpl implements CampaignService {
         if (updatedRows == 0) {
             throw CampaignStateConflictException.campaignNotBlocked(id, current.getStatus());
         }
-        List<String> shortCodes = trackingLinkMapper.selectShortCodesByCampaignId(current.getId());
-        eventPublisher.publishEvent(new CampaignRiskControlEvent(current.getId(), false, shortCodes));
+        shortLinkCoreService.batchSyncByBiz(
+                MarketingShortLinkStateResolver.MARKETING_BIZ_TYPE,
+                String.valueOf(current.getId()),
+                buildCampaignSyncCommand(current, false, "campaign_unblocked")
+        );
         return CampaignResponse.from(current);
+    }
+
+    private BatchSyncShortLinkCommand buildCampaignSyncCommand(
+            Campaign campaign,
+            boolean updateValidityWindow,
+            String trigger
+    ) {
+        MarketingShortLinkStateResolver.ResolvedState defaultState =
+                MarketingShortLinkStateResolver.resolveForActiveLink(campaign.getStatus());
+        List<TrackingLink> nonActiveLinks = trackingLinkMapper.selectNonActiveShortCodeStatusesByCampaignId(
+                campaign.getId()
+        );
+        Map<String, List<String>> overridesByReason = new LinkedHashMap<>();
+        if (nonActiveLinks != null) {
+            for (TrackingLink link : nonActiveLinks) {
+                if (link == null || link.getShortCode() == null || link.getShortCode().isBlank()) {
+                    continue;
+                }
+                String reason = MarketingShortLinkStateResolver.linkStatusReason(link.getStatus());
+                overridesByReason.computeIfAbsent(reason, ignored -> new ArrayList<>()).add(link.getShortCode());
+            }
+        }
+        List<BatchSyncShortLinkCommand.StatusGroupOverride> overrides = overridesByReason.entrySet().stream()
+                .map(entry -> new BatchSyncShortLinkCommand.StatusGroupOverride(
+                        ShortLinkStatus.DISABLED,
+                        entry.getKey(),
+                        entry.getValue()
+                ))
+                .toList();
+        return new BatchSyncShortLinkCommand(
+                defaultState.status(),
+                defaultState.statusReason(),
+                overrides,
+                updateValidityWindow,
+                campaign.getStartAt(),
+                campaign.getEndAt(),
+                campaign.getSyncVersion(),
+                trigger
+        );
     }
 }

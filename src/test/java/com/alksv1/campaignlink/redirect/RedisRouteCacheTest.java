@@ -5,6 +5,7 @@ import com.alksv1.campaignlink.redirect.cache.RedisCircuitBreaker;
 import com.alksv1.campaignlink.redirect.cache.RedisCircuitBreakerProperties;
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RouteSnapshot;
+import com.alksv1.campaignlink.shortlink.entity.ShortLinkStatus;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -157,7 +158,7 @@ class RedisRouteCacheTest {
             "null",
             "{}",
             "{\"shortCode\":\"BadJson1\"}",
-            "{\"campaignId\":1,\"trackingLinkId\":2,\"shortCode\":\"Other999\",\"channel\":\"wechat\",\"targetUrl\":\"https://example.com\",\"linkStatus\":\"ACTIVE\",\"campaignStatus\":\"ACTIVE\"}"
+            "{\"shortCode\":\"Other999\",\"targetUrl\":\"https://example.com\",\"status\":\"ACTIVE\",\"bizType\":\"MARKETING\",\"bizId\":\"10\"}"
     })
     void degradesGracefullyOnCorruptIncompleteOrMismatchedJsonWithoutTrippingCircuitBreaker(String badPayload) {
         when(stringRedisTemplate.opsForValue()).thenReturn(valueOperations);
@@ -407,9 +408,14 @@ class RedisRouteCacheTest {
 
     private static RouteSnapshot sampleSnapshot(String shortCode, LocalDateTime startAt, LocalDateTime endAt) {
         return new RouteSnapshot(
-                10L, 20L, shortCode, "wechat",
+                shortCode,
                 "https://example.com/landing?utm_source=wechat",
-                "ACTIVE", "ACTIVE", startAt, endAt
+                ShortLinkStatus.ACTIVE,
+                null,
+                startAt,
+                endAt,
+                "MARKETING",
+                "10"
         );
     }
 }

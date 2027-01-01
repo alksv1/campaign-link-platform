@@ -1,8 +1,7 @@
 package com.alksv1.campaignlink.redirect.cache;
 
-import com.alksv1.campaignlink.campaign.event.CampaignRiskControlEvent;
-import com.alksv1.campaignlink.campaign.event.CampaignUpdatedEvent;
-import com.alksv1.campaignlink.trackinglink.event.TrackingLinkStatusUpdatedEvent;
+import com.alksv1.campaignlink.shortlink.event.ShortLinkBatchSyncedEvent;
+import com.alksv1.campaignlink.shortlink.event.ShortLinkStatusUpdatedEvent;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -14,7 +13,8 @@ import java.util.Objects;
 
 /**
  * 路由缓存主动失效监听器（{@link TransactionPhase#AFTER_COMMIT}）：
- * 直接使用领域事件中事务内预查的短码列表，按「删 L2 Redis -> 删本机 L1 Caffeine -> Redis Pub/Sub 广播对等实例 L1 失效」顺序执行，
+ * 仅监听 {@code shortlink} 核心域事件，使用事务内预查的短码列表按
+ * 「删 L2 Redis -> 删本机 L1 Caffeine -> Redis Pub/Sub 广播对等实例 L1 失效」顺序执行，
  * 不在提交回调中访问数据库，任一步骤异常均记录告警并继续后续步骤，确保不破坏已提交的写事务响应。
  */
 @Component
@@ -40,7 +40,7 @@ public class RouteCacheInvalidationListener {
     }
 
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
-    public void onTrackingLinkStatusUpdated(TrackingLinkStatusUpdatedEvent event) {
+    public void onShortLinkStatusUpdated(ShortLinkStatusUpdatedEvent event) {
         if (event == null || event.shortCode() == null || event.shortCode().isBlank()) {
             return;
         }
@@ -49,8 +49,7 @@ public class RouteCacheInvalidationListener {
             redisRouteCache.evict(shortCode);
         } catch (RuntimeException exception) {
             log.warn(
-                    "短链状态变更后主动失效 L2 Redis 路由缓存失败，已忽略并继续清理 L1: trackingLinkId={}, shortCode={}",
-                    event.trackingLinkId(),
+                    "短链状态变更后主动失效 L2 Redis 路由缓存失败，已忽略并继续清理 L1: shortCode={}",
                     shortCode,
                     exception
             );
@@ -59,46 +58,28 @@ public class RouteCacheInvalidationListener {
             localRouteCache.evict(shortCode);
         } catch (RuntimeException exception) {
             log.warn(
-                    "短链状态变更后主动失效 L1 本地路由缓存失败，已忽略: trackingLinkId={}, shortCode={}",
-                    event.trackingLinkId(),
+                    "短链状态变更后主动失效 L1 本地路由缓存失败，已忽略: shortCode={}",
                     shortCode,
                     exception
             );
         }
-        publishInvalidation(List.of(shortCode), "trackingLinkId=" + event.trackingLinkId());
+        publishInvalidation(List.of(shortCode), "shortCode=" + shortCode);
     }
 
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
-    public void onCampaignUpdated(CampaignUpdatedEvent event) {
-        if (event == null) {
+    public void onShortLinkBatchSynced(ShortLinkBatchSyncedEvent event) {
+        if (event == null || event.shortCodes() == null || event.shortCodes().isEmpty()) {
             return;
         }
-        evictCampaignShortCodes(event.campaignId(), event.shortCodes(), "campaign_updated");
-    }
-
-    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
-    public void onCampaignRiskControl(CampaignRiskControlEvent event) {
-        if (event == null) {
-            return;
-        }
-        evictCampaignShortCodes(
-                event.campaignId(),
-                event.shortCodes(),
-                event.blocked() ? "campaign_blocked" : "campaign_unblocked"
-        );
-    }
-
-    private void evictCampaignShortCodes(long campaignId, List<String> shortCodes, String trigger) {
-        if (shortCodes == null || shortCodes.isEmpty()) {
-            return;
-        }
+        List<String> shortCodes = event.shortCodes();
         try {
             redisRouteCache.evictAll(shortCodes);
         } catch (RuntimeException exception) {
             log.warn(
-                    "活动变更后批量失效 L2 Redis 路由缓存失败，已忽略并继续清理 L1: campaignId={}, trigger={}",
-                    campaignId,
-                    trigger,
+                    "短链批量同步后失效 L2 Redis 路由缓存失败，已忽略并继续清理 L1: bizType={}, bizId={}, trigger={}",
+                    event.bizType(),
+                    event.bizId(),
+                    event.trigger(),
                     exception
             );
         }
@@ -106,13 +87,17 @@ public class RouteCacheInvalidationListener {
             localRouteCache.evictAll(shortCodes);
         } catch (RuntimeException exception) {
             log.warn(
-                    "活动变更后批量失效 L1 本地路由缓存失败，已忽略: campaignId={}, trigger={}",
-                    campaignId,
-                    trigger,
+                    "短链批量同步后失效 L1 本地路由缓存失败，已忽略: bizType={}, bizId={}, trigger={}",
+                    event.bizType(),
+                    event.bizId(),
+                    event.trigger(),
                     exception
             );
         }
-        publishInvalidation(shortCodes, "campaignId=" + campaignId + ", trigger=" + trigger);
+        publishInvalidation(
+                shortCodes,
+                "bizType=" + event.bizType() + ", bizId=" + event.bizId() + ", trigger=" + event.trigger()
+        );
     }
 
     private void publishInvalidation(List<String> shortCodes, String context) {

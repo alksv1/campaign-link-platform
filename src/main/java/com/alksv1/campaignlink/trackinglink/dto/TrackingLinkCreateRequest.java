@@ -1,6 +1,6 @@
 package com.alksv1.campaignlink.trackinglink.dto;
 
-import com.alksv1.campaignlink.trackinglink.validation.TargetUrlNormalizer;
+import com.alksv1.campaignlink.shortlink.validation.TargetUrlNormalizer;
 import io.swagger.v3.oas.annotations.media.Schema;
 import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.NotBlank;

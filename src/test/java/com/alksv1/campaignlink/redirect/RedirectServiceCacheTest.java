@@ -14,10 +14,12 @@ import com.alksv1.campaignlink.redirect.cache.SingleflightProperties;
 import com.alksv1.campaignlink.redirect.dto.RedirectTarget;
 import com.alksv1.campaignlink.redirect.exception.RedirectUnavailableException;
 import com.alksv1.campaignlink.redirect.exception.RouteBacksourceOverloadedException;
-import com.alksv1.campaignlink.redirect.mapper.RouteSnapshotMapper;
 import com.alksv1.campaignlink.redirect.service.RedirectService;
 import com.alksv1.campaignlink.redirect.service.impl.RedirectServiceImpl;
-import com.alksv1.campaignlink.trackinglink.exception.TrackingLinkNotFoundException;
+import com.alksv1.campaignlink.shortlink.entity.ShortLink;
+import com.alksv1.campaignlink.shortlink.entity.ShortLinkStatus;
+import com.alksv1.campaignlink.shortlink.exception.ShortLinkNotFoundException;
+import com.alksv1.campaignlink.shortlink.service.ShortLinkCoreService;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -67,7 +69,7 @@ class RedirectServiceCacheTest {
     private static final Clock FIXED_CLOCK = RedirectServiceTestSupport.DEFAULT_CLOCK;
 
     @Mock
-    private RouteSnapshotMapper routeSnapshotMapper;
+    private ShortLinkCoreService shortLinkCoreService;
 
     @Mock
     private LocalRouteCache localRouteCache;
@@ -99,7 +101,7 @@ class RedirectServiceCacheTest {
         );
         lenient().when(routeBloomFilter.mightContain(anyString())).thenReturn(true);
         redirectService = RedirectServiceTestSupport.builder()
-                .routeSnapshotMapper(routeSnapshotMapper)
+                .shortLinkCoreService(shortLinkCoreService)
                 .localRouteCache(localRouteCache)
                 .routeBloomFilter(routeBloomFilter)
                 .redisRouteCache(redisRouteCache)
@@ -113,15 +115,15 @@ class RedirectServiceCacheTest {
 
     @Test
     void servesActiveRedirectFromL1CacheWithZeroRedisAndZeroDatabaseCalls() {
-        RouteSnapshot cached = sampleSnapshot("L1Hit001", "ACTIVE", "ACTIVE");
+        RouteSnapshot cached = sampleSnapshot("L1Hit001", ShortLinkStatus.ACTIVE, null);
         when(localRouteCache.lookup("L1Hit001")).thenReturn(LocalRouteCache.LookupResult.freshHit(cached));
 
         RedirectTarget target = redirectService.resolve("L1Hit001");
 
         assertThat(target).isEqualTo(new RedirectTarget(
-                10L, 20L, "L1Hit001", "douyin", "https://example.com/target/L1Hit001"
+                "L1Hit001", "https://example.com/target/L1Hit001", "MARKETING", "10"
         ));
-        verifyNoInteractions(routeBloomFilter, redisRouteCache, routeSnapshotMapper);
+        verifyNoInteractions(routeBloomFilter, redisRouteCache, shortLinkCoreService);
         verify(localRouteCache, never()).put(any());
         verify(localRouteCache, never()).putIfUnchanged(any(), anyLong());
     }
@@ -134,9 +136,9 @@ class RedirectServiceCacheTest {
     })
     void rejectsMalformedShortCodeBeforeAnyLookup(String shortCode) {
         assertThatThrownBy(() -> redirectService.resolve(shortCode))
-                .isInstanceOf(TrackingLinkNotFoundException.class);
+                .isInstanceOf(ShortLinkNotFoundException.class);
 
-        verifyNoInteractions(localRouteCache, routeBloomFilter, redisRouteCache, routeSnapshotMapper);
+        verifyNoInteractions(localRouteCache, routeBloomFilter, redisRouteCache, shortLinkCoreService);
     }
 
     @ParameterizedTest
@@ -146,35 +148,35 @@ class RedirectServiceCacheTest {
         when(routeBloomFilter.mightContain(shortCode)).thenReturn(false);
 
         assertThatThrownBy(() -> redirectService.resolve(shortCode))
-                .isInstanceOf(TrackingLinkNotFoundException.class)
+                .isInstanceOf(ShortLinkNotFoundException.class)
                 .hasMessageContaining(shortCode);
 
         InOrder order = inOrder(localRouteCache, routeBloomFilter);
         order.verify(localRouteCache).lookup(shortCode);
         order.verify(routeBloomFilter).mightContain(shortCode);
-        verifyNoInteractions(redisRouteCache, routeSnapshotMapper);
+        verifyNoInteractions(redisRouteCache, shortLinkCoreService);
     }
 
     @ParameterizedTest
     @CsvSource({
-            "DRAFT, TRACKING_LINK_NOT_ACTIVE",
-            "PAUSED, TRACKING_LINK_PAUSED",
+            "DISABLED, TRACKING_LINK_NOT_ACTIVE",
+            "DISABLED, TRACKING_LINK_PAUSED",
             "DISABLED, TRACKING_LINK_DISABLED"
     })
-    void validatesLinkStatusInMemoryOnL1Hit(String linkStatus, String expectedCode) {
-        RouteSnapshot cached = sampleSnapshot("L1Link01", linkStatus, "ACTIVE");
+    void validatesLinkStatusInMemoryOnL1Hit(ShortLinkStatus status, String expectedCode) {
+        RouteSnapshot cached = sampleSnapshot("L1Link01", status, expectedCode);
         when(localRouteCache.lookup("L1Link01")).thenReturn(LocalRouteCache.LookupResult.freshHit(cached));
 
         assertThatThrownBy(() -> redirectService.resolve("L1Link01"))
                 .isInstanceOf(RedirectUnavailableException.class)
                 .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo(expectedCode));
 
-        verifyNoInteractions(routeBloomFilter, redisRouteCache, routeSnapshotMapper);
+        verifyNoInteractions(routeBloomFilter, redisRouteCache, shortLinkCoreService);
     }
 
     @Test
     void loadsFromL2OnL1MissAndBackfillsL1WithoutQueryingDatabase() {
-        RouteSnapshot fromL2 = sampleSnapshot("L2Hit001", "ACTIVE", "ACTIVE");
+        RouteSnapshot fromL2 = sampleSnapshot("L2Hit001", ShortLinkStatus.ACTIVE, null);
         when(localRouteCache.lookup("L2Hit001")).thenReturn(LocalRouteCache.LookupResult.miss());
         when(redisRouteCache.get("L2Hit001")).thenReturn(Optional.of(fromL2));
 
@@ -183,26 +185,27 @@ class RedirectServiceCacheTest {
         assertThat(target.targetUrl()).isEqualTo("https://example.com/target/L2Hit001");
         verify(localRouteCache).putIfUnchanged(fromL2, 0L);
         verify(redisRouteCache, never()).currentInvalidationVersion(anyString());
-        verifyNoInteractions(routeSnapshotMapper);
+        verifyNoInteractions(shortLinkCoreService);
     }
 
     @Test
     void loadsFromDatabaseOnL1AndL2MissAndPopulatesBothCaches() {
-        RouteSnapshot fromDb = sampleSnapshot("DbHit001", "ACTIVE", "ACTIVE");
+        ShortLink fromDb = sampleShortLink("DbHit001", ShortLinkStatus.ACTIVE, null);
+        RouteSnapshot expectedSnapshot = RouteSnapshot.from(fromDb);
         when(localRouteCache.lookup("DbHit001")).thenReturn(LocalRouteCache.LookupResult.miss());
         when(redisRouteCache.get("DbHit001")).thenReturn(Optional.empty());
-        when(routeSnapshotMapper.selectByShortCode("DbHit001")).thenReturn(fromDb);
+        when(shortLinkCoreService.findByShortCode("DbHit001")).thenReturn(Optional.of(fromDb));
 
         RedirectTarget target = redirectService.resolve("DbHit001");
 
         assertThat(target.targetUrl()).isEqualTo("https://example.com/target/DbHit001");
-        InOrder order = inOrder(localRouteCache, redisRouteCache, routeSnapshotMapper);
+        InOrder order = inOrder(localRouteCache, redisRouteCache, shortLinkCoreService);
         order.verify(localRouteCache).currentInvalidationGeneration("DbHit001");
         order.verify(redisRouteCache).get("DbHit001");
         order.verify(redisRouteCache).currentInvalidationVersion("DbHit001");
-        order.verify(routeSnapshotMapper).selectByShortCode("DbHit001");
-        order.verify(redisRouteCache).putIfUnchanged(fromDb, 0L);
-        order.verify(localRouteCache).putIfUnchanged(fromDb, 0L);
+        order.verify(shortLinkCoreService).findByShortCode("DbHit001");
+        order.verify(redisRouteCache).putIfUnchanged(expectedSnapshot, 0L);
+        order.verify(localRouteCache).putIfUnchanged(expectedSnapshot, 0L);
     }
 
     @Test
@@ -215,7 +218,7 @@ class RedirectServiceCacheTest {
                 max -> 0L
         );
         RedirectService service = RedirectServiceTestSupport.builder()
-                .routeSnapshotMapper(routeSnapshotMapper)
+                .shortLinkCoreService(shortLinkCoreService)
                 .localRouteCache(realL1)
                 .routeBloomFilter(routeBloomFilter)
                 .redisRouteCache(redisRouteCache)
@@ -228,7 +231,7 @@ class RedirectServiceCacheTest {
                 .build();
 
         // 1. L2 hit races with local L1 eviction -> skips L1 write without extra Redis version lookup
-        RouteSnapshot l2Snapshot = sampleSnapshot("RaceL201", "ACTIVE", "ACTIVE");
+        RouteSnapshot l2Snapshot = sampleSnapshot("RaceL201", ShortLinkStatus.ACTIVE, null);
         when(redisRouteCache.get("RaceL201")).thenAnswer(inv -> {
             realL1.evict("RaceL201");
             return Optional.of(l2Snapshot);
@@ -239,10 +242,11 @@ class RedirectServiceCacheTest {
         assertThat(meterRegistry.get(LocalRouteCache.BACKFILL_SKIPPED_METRIC).counter().count()).isEqualTo(1.0);
 
         // 2. DB miss where Redis conditional put detects cross-instance invalidation -> skips L1 too
-        RouteSnapshot staleDb = sampleSnapshot("CrossI01", "ACTIVE", "ACTIVE");
+        ShortLink staleDbLink = sampleShortLink("CrossI01", ShortLinkStatus.ACTIVE, null);
+        RouteSnapshot staleDb = RouteSnapshot.from(staleDbLink);
         when(redisRouteCache.get("CrossI01")).thenReturn(Optional.empty());
         when(redisRouteCache.currentInvalidationVersion("CrossI01")).thenReturn(0L);
-        when(routeSnapshotMapper.selectByShortCode("CrossI01")).thenReturn(staleDb);
+        when(shortLinkCoreService.findByShortCode("CrossI01")).thenReturn(Optional.of(staleDbLink));
         when(redisRouteCache.putIfUnchanged(staleDb, 0L))
                 .thenReturn(RedisRouteCache.BackfillStatus.SKIPPED_STALE);
 
@@ -251,7 +255,7 @@ class RedirectServiceCacheTest {
     }
 
     @Test
-    void cachesBlockedCampaignSnapshotInL2AndL1AndServesSubsequent410WithoutQueryingDb() {
+    void cachesBlockedShortLinkSnapshotInL2AndL1AndServesSubsequent410WithoutQueryingDb() {
         AtomicLong tickerNanos = new AtomicLong(0L);
         LocalRouteCache realL1 = new LocalRouteCache(
                 new L1RouteCacheProperties(true, 100, 30, true, 300, 0, 4, 256),
@@ -260,7 +264,7 @@ class RedirectServiceCacheTest {
                 max -> 0L
         );
         RedirectService service = RedirectServiceTestSupport.builder()
-                .routeSnapshotMapper(routeSnapshotMapper)
+                .shortLinkCoreService(shortLinkCoreService)
                 .localRouteCache(realL1)
                 .routeBloomFilter(routeBloomFilter)
                 .redisRouteCache(redisRouteCache)
@@ -272,9 +276,10 @@ class RedirectServiceCacheTest {
                 .clock(FIXED_CLOCK)
                 .build();
 
-        RouteSnapshot blockedDb = sampleSnapshot("Blk00001", "ACTIVE", "BLOCKED");
+        ShortLink blockedDbLink = sampleShortLink("Blk00001", ShortLinkStatus.BLOCKED, "CAMPAIGN_BLOCKED");
+        RouteSnapshot blockedDb = RouteSnapshot.from(blockedDbLink);
         when(redisRouteCache.get("Blk00001")).thenReturn(Optional.empty());
-        when(routeSnapshotMapper.selectByShortCode("Blk00001")).thenReturn(blockedDb);
+        when(shortLinkCoreService.findByShortCode("Blk00001")).thenReturn(Optional.of(blockedDbLink));
 
         // 1st call backsources once, caches BLOCKED in L2 and L1, and returns 410 CAMPAIGN_BLOCKED
         assertThatThrownBy(() -> service.resolve("Blk00001"))
@@ -283,14 +288,14 @@ class RedirectServiceCacheTest {
 
         verify(redisRouteCache).putIfUnchanged(blockedDb, 0L);
         assertThat(realL1.lookup("Blk00001").status()).isEqualTo(LocalRouteCache.LookupStatus.FRESH_HIT);
-        assertThat(realL1.lookup("Blk00001").snapshot().campaignStatus()).isEqualTo("BLOCKED");
+        assertThat(realL1.lookup("Blk00001").snapshot().status()).isEqualTo(ShortLinkStatus.BLOCKED);
 
         // Subsequent calls hit L1 directly with zero additional Redis or MySQL queries
         assertThatThrownBy(() -> service.resolve("Blk00001"))
                 .isInstanceOf(RedirectUnavailableException.class)
                 .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo("CAMPAIGN_BLOCKED"));
         verify(redisRouteCache, times(1)).get("Blk00001");
-        verify(routeSnapshotMapper, times(1)).selectByShortCode("Blk00001");
+        verify(shortLinkCoreService, times(1)).findByShortCode("Blk00001");
     }
 
     @Test
@@ -303,7 +308,7 @@ class RedirectServiceCacheTest {
                 max -> 0L
         );
         RedirectService service = RedirectServiceTestSupport.builder()
-                .routeSnapshotMapper(routeSnapshotMapper)
+                .shortLinkCoreService(shortLinkCoreService)
                 .localRouteCache(realL1)
                 .routeBloomFilter(routeBloomFilter)
                 .redisRouteCache(redisRouteCache)
@@ -316,34 +321,35 @@ class RedirectServiceCacheTest {
                 .build();
 
         // 1. Stale ACTIVE in real L1, background refresh reads BLOCKED from DB -> overwrites L1 and caches in L2
-        RouteSnapshot blockedDb = sampleSnapshot("BlkRef01", "ACTIVE", "BLOCKED");
-        realL1.put(sampleSnapshot("BlkRef01", "ACTIVE", "ACTIVE"));
+        ShortLink blockedDbLink = sampleShortLink("BlkRef01", ShortLinkStatus.BLOCKED, "CAMPAIGN_BLOCKED");
+        RouteSnapshot blockedDb = RouteSnapshot.from(blockedDbLink);
+        realL1.put(sampleSnapshot("BlkRef01", ShortLinkStatus.ACTIVE, null));
         tickerNanos.addAndGet(Duration.ofSeconds(45).toNanos());
         when(redisRouteCache.get("BlkRef01")).thenReturn(Optional.empty());
-        when(routeSnapshotMapper.selectByShortCode("BlkRef01")).thenReturn(blockedDb);
+        when(shortLinkCoreService.findByShortCode("BlkRef01")).thenReturn(Optional.of(blockedDbLink));
 
         RedirectTarget staleTarget = service.resolve("BlkRef01");
         assertThat(staleTarget.targetUrl()).isEqualTo("https://example.com/target/BlkRef01");
         verify(redisRouteCache).putIfUnchanged(blockedDb, 0L);
         assertThat(realL1.lookup("BlkRef01").status()).isEqualTo(LocalRouteCache.LookupStatus.FRESH_HIT);
-        assertThat(realL1.lookup("BlkRef01").snapshot().campaignStatus()).isEqualTo("BLOCKED");
+        assertThat(realL1.lookup("BlkRef01").snapshot().status()).isEqualTo(ShortLinkStatus.BLOCKED);
         assertThat(refreshMetric("success")).isEqualTo(1.0);
 
         // Subsequent request hits L1 BLOCKED directly -> 410 CAMPAIGN_BLOCKED without querying DB again
         assertThatThrownBy(() -> service.resolve("BlkRef01"))
                 .isInstanceOf(RedirectUnavailableException.class)
                 .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo("CAMPAIGN_BLOCKED"));
-        verify(routeSnapshotMapper, times(1)).selectByShortCode("BlkRef01");
+        verify(shortLinkCoreService, times(1)).findByShortCode("BlkRef01");
 
         // 2. Stale ACTIVE in real L1, L2 returns BLOCKED -> overwrites L1 with BLOCKED snapshot
-        RouteSnapshot blockedL2 = sampleSnapshot("BlkRef02", "ACTIVE", "BLOCKED");
-        realL1.put(sampleSnapshot("BlkRef02", "ACTIVE", "ACTIVE"));
+        RouteSnapshot blockedL2 = sampleSnapshot("BlkRef02", ShortLinkStatus.BLOCKED, "CAMPAIGN_BLOCKED");
+        realL1.put(sampleSnapshot("BlkRef02", ShortLinkStatus.ACTIVE, null));
         tickerNanos.addAndGet(Duration.ofSeconds(45).toNanos());
         when(redisRouteCache.get("BlkRef02")).thenReturn(Optional.of(blockedL2));
 
         service.resolve("BlkRef02");
         assertThat(realL1.lookup("BlkRef02").status()).isEqualTo(LocalRouteCache.LookupStatus.FRESH_HIT);
-        assertThat(realL1.lookup("BlkRef02").snapshot().campaignStatus()).isEqualTo("BLOCKED");
+        assertThat(realL1.lookup("BlkRef02").snapshot().status()).isEqualTo(ShortLinkStatus.BLOCKED);
         assertThat(refreshMetric("success")).isEqualTo(2.0);
         assertThatThrownBy(() -> service.resolve("BlkRef02"))
                 .isInstanceOf(RedirectUnavailableException.class)
@@ -369,7 +375,7 @@ class RedirectServiceCacheTest {
         assertThat(openBreaker.isOpen()).isTrue();
 
         RedirectService service = RedirectServiceTestSupport.builder()
-                .routeSnapshotMapper(routeSnapshotMapper)
+                .shortLinkCoreService(shortLinkCoreService)
                 .localRouteCache(realL1)
                 .routeBloomFilter(routeBloomFilter)
                 .redisRouteCache(redisRouteCache)
@@ -380,22 +386,22 @@ class RedirectServiceCacheTest {
                 .clock(FIXED_CLOCK)
                 .build();
 
-        RouteSnapshot active = sampleSnapshot("Stale001", "ACTIVE", "ACTIVE");
+        RouteSnapshot active = sampleSnapshot("Stale001", ShortLinkStatus.ACTIVE, null);
         realL1.put(active);
         tickerNanos.addAndGet(Duration.ofSeconds(45).toNanos());
 
         RedirectTarget target = service.resolve("Stale001");
         assertThat(target.targetUrl()).isEqualTo("https://example.com/target/Stale001");
-        verifyNoInteractions(redisRouteCache, routeSnapshotMapper);
+        verifyNoInteractions(redisRouteCache, shortLinkCoreService);
         assertThat(refreshMetric("skipped_circuit_open")).isEqualTo(1.0);
     }
 
     @Test
     void handlesStaleBackgroundRefreshOutcomesSuccessCoalescedEvictedRejectedAndFailed() throws Exception {
-        RouteSnapshot stale = sampleSnapshot("Ref00001", "ACTIVE", "ACTIVE");
+        RouteSnapshot stale = sampleSnapshot("Ref00001", ShortLinkStatus.ACTIVE, null);
         RouteSnapshot fresh = new RouteSnapshot(
-                10L, 20L, "Ref00001", "douyin", "https://example.com/target/Ref00001-v2",
-                "ACTIVE", "ACTIVE", FIXED_NOW.minusHours(1), FIXED_NOW.plusHours(1)
+                "Ref00001", "https://example.com/target/Ref00001-v2",
+                ShortLinkStatus.ACTIVE, null, FIXED_NOW.minusHours(1), FIXED_NOW.plusHours(1), "MARKETING", "10"
         );
         when(localRouteCache.lookup("Ref00001")).thenReturn(LocalRouteCache.LookupResult.staleHit(stale));
         when(redisRouteCache.get("Ref00001")).thenReturn(Optional.of(fresh));
@@ -411,7 +417,7 @@ class RedirectServiceCacheTest {
             throw new RejectedExecutionException("queue full");
         };
         RedirectService rejectingService = RedirectServiceTestSupport.builder()
-                .routeSnapshotMapper(routeSnapshotMapper)
+                .shortLinkCoreService(shortLinkCoreService)
                 .localRouteCache(localRouteCache)
                 .routeBloomFilter(routeBloomFilter)
                 .redisRouteCache(redisRouteCache)
@@ -426,9 +432,10 @@ class RedirectServiceCacheTest {
         assertThat(refreshMetric("rejected_queue_full")).isEqualTo(1.0);
 
         // 3. Background refresh sees 404 -> evicts ghost stale entry from L1
-        when(localRouteCache.lookup("Ghost001")).thenReturn(LocalRouteCache.LookupResult.staleHit(sampleSnapshot("Ghost001", "ACTIVE", "ACTIVE")));
+        when(localRouteCache.lookup("Ghost001"))
+                .thenReturn(LocalRouteCache.LookupResult.staleHit(sampleSnapshot("Ghost001", ShortLinkStatus.ACTIVE, null)));
         when(redisRouteCache.get("Ghost001")).thenReturn(Optional.empty());
-        when(routeSnapshotMapper.selectByShortCode("Ghost001")).thenReturn(null);
+        when(shortLinkCoreService.findByShortCode("Ghost001")).thenReturn(Optional.empty());
         assertThat(redirectService.resolve("Ghost001").shortCode()).isEqualTo("Ghost001");
         verify(localRouteCache).evict("Ghost001");
         assertThat(refreshMetric("evicted")).isEqualTo(1.0);
@@ -438,14 +445,15 @@ class RedirectServiceCacheTest {
         CountDownLatch allowFinish = new CountDownLatch(1);
         ExecutorService bgPool = Executors.newSingleThreadExecutor();
         try {
-            when(localRouteCache.lookup("Coal0001")).thenReturn(LocalRouteCache.LookupResult.staleHit(sampleSnapshot("Coal0001", "ACTIVE", "ACTIVE")));
+            when(localRouteCache.lookup("Coal0001"))
+                    .thenReturn(LocalRouteCache.LookupResult.staleHit(sampleSnapshot("Coal0001", ShortLinkStatus.ACTIVE, null)));
             when(redisRouteCache.get("Coal0001")).thenAnswer(inv -> {
                 taskStarted.countDown();
                 allowFinish.await(5, TimeUnit.SECONDS);
-                return Optional.of(sampleSnapshot("Coal0001", "ACTIVE", "ACTIVE"));
+                return Optional.of(sampleSnapshot("Coal0001", ShortLinkStatus.ACTIVE, null));
             });
             RedirectService asyncService = RedirectServiceTestSupport.builder()
-                    .routeSnapshotMapper(routeSnapshotMapper)
+                    .shortLinkCoreService(shortLinkCoreService)
                     .localRouteCache(localRouteCache)
                     .routeBloomFilter(routeBloomFilter)
                     .redisRouteCache(redisRouteCache)
@@ -473,15 +481,15 @@ class RedirectServiceCacheTest {
         AtomicInteger dbCalls = new AtomicInteger(0);
         CountDownLatch inDb = new CountDownLatch(1);
         CountDownLatch releaseDb = new CountDownLatch(1);
-        RouteSnapshot dbSnapshot = sampleSnapshot("SfHot001", "ACTIVE", "ACTIVE");
+        ShortLink dbLink = sampleShortLink("SfHot001", ShortLinkStatus.ACTIVE, null);
 
         when(localRouteCache.lookup("SfHot001")).thenReturn(LocalRouteCache.LookupResult.miss());
         when(redisRouteCache.get("SfHot001")).thenReturn(Optional.empty());
-        when(routeSnapshotMapper.selectByShortCode("SfHot001")).thenAnswer(inv -> {
+        when(shortLinkCoreService.findByShortCode("SfHot001")).thenAnswer(inv -> {
             dbCalls.incrementAndGet();
             inDb.countDown();
             releaseDb.await(5, TimeUnit.SECONDS);
-            return dbSnapshot;
+            return Optional.of(dbLink);
         });
 
         ExecutorService pool = Executors.newFixedThreadPool(8);
@@ -503,7 +511,7 @@ class RedirectServiceCacheTest {
                 assertThat(f.get(5, TimeUnit.SECONDS).targetUrl()).isEqualTo("https://example.com/target/SfHot001");
             }
             assertThat(dbCalls.get()).isEqualTo(1);
-            verify(routeSnapshotMapper, times(1)).selectByShortCode("SfHot001");
+            verify(shortLinkCoreService, times(1)).findByShortCode("SfHot001");
         } finally {
             pool.shutdownNow();
         }
@@ -516,7 +524,7 @@ class RedirectServiceCacheTest {
         when(redisRouteCache.get("Busy0001")).thenReturn(Optional.empty());
 
         RedirectService limitedService = RedirectServiceTestSupport.builder()
-                .routeSnapshotMapper(routeSnapshotMapper)
+                .shortLinkCoreService(shortLinkCoreService)
                 .localRouteCache(localRouteCache)
                 .routeBloomFilter(routeBloomFilter)
                 .redisRouteCache(redisRouteCache)
@@ -538,10 +546,30 @@ class RedirectServiceCacheTest {
                 .count();
     }
 
-    private static RouteSnapshot sampleSnapshot(String shortCode, String linkStatus, String campaignStatus) {
+    private static ShortLink sampleShortLink(String shortCode, ShortLinkStatus status, String statusReason) {
+        ShortLink link = new ShortLink();
+        link.setShortCode(shortCode);
+        link.setTargetUrl("https://example.com/target/" + shortCode);
+        link.setStatus(status);
+        link.setStatusReason(statusReason);
+        link.setValidFrom(FIXED_NOW.minusHours(1));
+        link.setValidUntil(FIXED_NOW.plusHours(1));
+        link.setAppId("campaign-link");
+        link.setBizType("MARKETING");
+        link.setBizId("10");
+        return link;
+    }
+
+    private static RouteSnapshot sampleSnapshot(String shortCode, ShortLinkStatus status, String statusReason) {
         return new RouteSnapshot(
-                10L, 20L, shortCode, "douyin", "https://example.com/target/" + shortCode,
-                linkStatus, campaignStatus, FIXED_NOW.minusHours(1), FIXED_NOW.plusHours(1)
+                shortCode,
+                "https://example.com/target/" + shortCode,
+                status,
+                statusReason,
+                FIXED_NOW.minusHours(1),
+                FIXED_NOW.plusHours(1),
+                "MARKETING",
+                "10"
         );
     }
 }

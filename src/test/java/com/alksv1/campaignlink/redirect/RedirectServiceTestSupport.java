@@ -10,8 +10,8 @@ import com.alksv1.campaignlink.redirect.cache.RouteBloomFilter;
 import com.alksv1.campaignlink.redirect.cache.RouteDbBacksourceLimiter;
 import com.alksv1.campaignlink.redirect.cache.RouteSingleflight;
 import com.alksv1.campaignlink.redirect.cache.SingleflightProperties;
-import com.alksv1.campaignlink.redirect.mapper.RouteSnapshotMapper;
 import com.alksv1.campaignlink.redirect.service.impl.RedirectServiceImpl;
+import com.alksv1.campaignlink.shortlink.service.ShortLinkCoreService;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 
@@ -48,7 +48,7 @@ public final class RedirectServiceTestSupport {
     }
 
     public static final class Builder {
-        private RouteSnapshotMapper routeSnapshotMapper;
+        private ShortLinkCoreService shortLinkCoreService;
         private LocalRouteCache localRouteCache;
         private RouteBloomFilter routeBloomFilter;
         private RedisRouteCache redisRouteCache;
@@ -59,8 +59,8 @@ public final class RedirectServiceTestSupport {
         private MeterRegistry meterRegistry = new SimpleMeterRegistry();
         private Clock clock = DEFAULT_CLOCK;
 
-        public Builder routeSnapshotMapper(RouteSnapshotMapper routeSnapshotMapper) {
-            this.routeSnapshotMapper = routeSnapshotMapper;
+        public Builder shortLinkCoreService(ShortLinkCoreService shortLinkCoreService) {
+            this.shortLinkCoreService = shortLinkCoreService;
             return this;
         }
 
@@ -110,9 +110,9 @@ public final class RedirectServiceTestSupport {
         }
 
         public RedirectServiceImpl build() {
-            RouteSnapshotMapper mapper = routeSnapshotMapper != null
-                    ? routeSnapshotMapper
-                    : mock(RouteSnapshotMapper.class);
+            ShortLinkCoreService coreService = shortLinkCoreService != null
+                    ? shortLinkCoreService
+                    : mock(ShortLinkCoreService.class);
             LocalRouteCache l1 = localRouteCache != null
                     ? localRouteCache
                     : new LocalRouteCache(new L1RouteCacheProperties(true, 100, 30, true, 300, 0, 4, 256), meterRegistry);
@@ -135,7 +135,7 @@ public final class RedirectServiceTestSupport {
                             clock
                     );
             return new RedirectServiceImpl(
-                    mapper,
+                    coreService,
                     l1,
                     bloom,
                     l2,

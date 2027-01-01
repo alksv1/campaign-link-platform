@@ -1,8 +1,8 @@
 package com.alksv1.campaignlink.redirect.cache;
 
 import com.alksv1.campaignlink.redirect.RedirectServiceTestSupport;
-import com.alksv1.campaignlink.trackinglink.entity.TrackingLink;
-import com.alksv1.campaignlink.trackinglink.mapper.TrackingLinkMapper;
+import com.alksv1.campaignlink.shortlink.entity.ShortLink;
+import com.alksv1.campaignlink.shortlink.service.ShortLinkCoreService;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -41,7 +41,7 @@ import static org.mockito.Mockito.when;
 class RouteBloomFilterWarmupRunnerTest {
 
     @Mock
-    private TrackingLinkMapper trackingLinkMapper;
+    private ShortLinkCoreService shortLinkCoreService;
 
     @Mock
     private RouteBloomFilter routeBloomFilter;
@@ -50,41 +50,41 @@ class RouteBloomFilterWarmupRunnerTest {
     void skipsWarmupWhenDisabledOrWarmupOnStartupIsFalse() {
         BloomFilterProperties disabled = new BloomFilterProperties(false, "cl:bloom:route", 1_000_000L, 0.01, true, 2);
         RouteBloomFilterWarmupRunner disabledRunner = new RouteBloomFilterWarmupRunner(
-                trackingLinkMapper, routeBloomFilter, disabled);
+                shortLinkCoreService, routeBloomFilter, disabled);
         disabledRunner.run(new DefaultApplicationArguments());
         disabledRunner.recover();
 
         BloomFilterProperties noWarmup = new BloomFilterProperties(true, "cl:bloom:route", 1_000_000L, 0.01, false, 2);
-        new RouteBloomFilterWarmupRunner(trackingLinkMapper, routeBloomFilter, noWarmup)
+        new RouteBloomFilterWarmupRunner(shortLinkCoreService, routeBloomFilter, noWarmup)
                 .run(new DefaultApplicationArguments());
 
-        verifyNoInteractions(trackingLinkMapper, routeBloomFilter);
+        verifyNoInteractions(shortLinkCoreService, routeBloomFilter);
     }
 
     @Test
     void warmsUpMultipleKeysetPagesAndMarksFilterReady() {
         BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1_000_000L, 0.01, true, 2);
-        RouteBloomFilterWarmupRunner runner = new RouteBloomFilterWarmupRunner(trackingLinkMapper, routeBloomFilter, props);
+        RouteBloomFilterWarmupRunner runner = new RouteBloomFilterWarmupRunner(shortLinkCoreService, routeBloomFilter, props);
 
         when(routeBloomFilter.beginWarmup()).thenReturn(true);
-        when(trackingLinkMapper.selectShortCodePageAfterId(0L, 2))
+        when(shortLinkCoreService.findShortCodePageAfterId(0L, 2))
                 .thenReturn(List.of(link(1L, "Warm0001"), link(2L, "Warm0002")));
-        when(trackingLinkMapper.selectShortCodePageAfterId(2L, 2))
+        when(shortLinkCoreService.findShortCodePageAfterId(2L, 2))
                 .thenReturn(List.of(link(5L, "Warm0003"), link(9L, "Warm0004")));
-        when(trackingLinkMapper.selectShortCodePageAfterId(9L, 2))
+        when(shortLinkCoreService.findShortCodePageAfterId(9L, 2))
                 .thenReturn(List.of(link(12L, "Warm0005")));
         when(routeBloomFilter.addAll(anyCollection())).thenReturn(true);
         when(routeBloomFilter.markReady()).thenReturn(true);
 
         runner.run(new DefaultApplicationArguments());
 
-        InOrder order = inOrder(trackingLinkMapper, routeBloomFilter);
+        InOrder order = inOrder(shortLinkCoreService, routeBloomFilter);
         order.verify(routeBloomFilter).beginWarmup();
-        order.verify(trackingLinkMapper).selectShortCodePageAfterId(0L, 2);
+        order.verify(shortLinkCoreService).findShortCodePageAfterId(0L, 2);
         order.verify(routeBloomFilter).addAll(List.of("Warm0001", "Warm0002"));
-        order.verify(trackingLinkMapper).selectShortCodePageAfterId(2L, 2);
+        order.verify(shortLinkCoreService).findShortCodePageAfterId(2L, 2);
         order.verify(routeBloomFilter).addAll(List.of("Warm0003", "Warm0004"));
-        order.verify(trackingLinkMapper).selectShortCodePageAfterId(9L, 2);
+        order.verify(shortLinkCoreService).findShortCodePageAfterId(9L, 2);
         order.verify(routeBloomFilter).addAll(List.of("Warm0005"));
         order.verify(routeBloomFilter).markReady();
     }
@@ -92,9 +92,9 @@ class RouteBloomFilterWarmupRunnerTest {
     @Test
     void marksReadyOnEmptyDatabaseWhenRedisIsReachable() {
         BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1_000_000L, 0.01, true, 1000);
-        RouteBloomFilterWarmupRunner runner = new RouteBloomFilterWarmupRunner(trackingLinkMapper, routeBloomFilter, props);
+        RouteBloomFilterWarmupRunner runner = new RouteBloomFilterWarmupRunner(shortLinkCoreService, routeBloomFilter, props);
 
-        when(trackingLinkMapper.selectShortCodePageAfterId(0L, 1000)).thenReturn(List.of());
+        when(shortLinkCoreService.findShortCodePageAfterId(0L, 1000)).thenReturn(List.of());
         when(routeBloomFilter.beginWarmup()).thenReturn(true);
         when(routeBloomFilter.markReady()).thenReturn(true);
 
@@ -108,40 +108,40 @@ class RouteBloomFilterWarmupRunnerTest {
     @Test
     void keepsNotReadyOnEmptyDatabaseWhenRedisIsUnreachable() {
         BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1_000_000L, 0.01, true, 1000);
-        RouteBloomFilterWarmupRunner runner = new RouteBloomFilterWarmupRunner(trackingLinkMapper, routeBloomFilter, props);
+        RouteBloomFilterWarmupRunner runner = new RouteBloomFilterWarmupRunner(shortLinkCoreService, routeBloomFilter, props);
 
         when(routeBloomFilter.beginWarmup()).thenReturn(false);
 
         runner.run(new DefaultApplicationArguments());
 
         verify(routeBloomFilter).beginWarmup();
-        verifyNoInteractions(trackingLinkMapper);
+        verifyNoInteractions(shortLinkCoreService);
         verify(routeBloomFilter, never()).markReady();
     }
 
     @Test
     void abortsWarmupAndKeepsNotReadyWhenRedisWriteFailsMidPagination() {
         BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1_000_000L, 0.01, true, 2);
-        RouteBloomFilterWarmupRunner runner = new RouteBloomFilterWarmupRunner(trackingLinkMapper, routeBloomFilter, props);
+        RouteBloomFilterWarmupRunner runner = new RouteBloomFilterWarmupRunner(shortLinkCoreService, routeBloomFilter, props);
 
         when(routeBloomFilter.beginWarmup()).thenReturn(true);
-        when(trackingLinkMapper.selectShortCodePageAfterId(0L, 2))
+        when(shortLinkCoreService.findShortCodePageAfterId(0L, 2))
                 .thenReturn(List.of(link(1L, "Warm0001"), link(2L, "Warm0002")));
         when(routeBloomFilter.addAll(List.of("Warm0001", "Warm0002"))).thenReturn(false);
 
         assertThatCode(() -> runner.run(new DefaultApplicationArguments())).doesNotThrowAnyException();
 
-        verify(trackingLinkMapper, never()).selectShortCodePageAfterId(2L, 2);
+        verify(shortLinkCoreService, never()).findShortCodePageAfterId(2L, 2);
         verify(routeBloomFilter, never()).markReady();
     }
 
     @Test
     void swallowsDatabaseExceptionDuringWarmupAndKeepsNotReady() {
         BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1_000_000L, 0.01, true, 1000);
-        RouteBloomFilterWarmupRunner runner = new RouteBloomFilterWarmupRunner(trackingLinkMapper, routeBloomFilter, props);
+        RouteBloomFilterWarmupRunner runner = new RouteBloomFilterWarmupRunner(shortLinkCoreService, routeBloomFilter, props);
 
         when(routeBloomFilter.beginWarmup()).thenReturn(true);
-        when(trackingLinkMapper.selectShortCodePageAfterId(0L, 1000))
+        when(shortLinkCoreService.findShortCodePageAfterId(0L, 1000))
                 .thenThrow(new DataAccessResourceFailureException("Simulated MySQL unavailable"));
 
         assertThatCode(() -> runner.run(new DefaultApplicationArguments())).doesNotThrowAnyException();
@@ -152,10 +152,10 @@ class RouteBloomFilterWarmupRunnerTest {
     @Test
     void handlesMarkReadyFailureGracefullyAfterLoadingPages() {
         BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1_000_000L, 0.01, true, 2);
-        RouteBloomFilterWarmupRunner runner = new RouteBloomFilterWarmupRunner(trackingLinkMapper, routeBloomFilter, props);
+        RouteBloomFilterWarmupRunner runner = new RouteBloomFilterWarmupRunner(shortLinkCoreService, routeBloomFilter, props);
 
         when(routeBloomFilter.beginWarmup()).thenReturn(true);
-        when(trackingLinkMapper.selectShortCodePageAfterId(0L, 2))
+        when(shortLinkCoreService.findShortCodePageAfterId(0L, 2))
                 .thenReturn(List.of(link(1L, "Warm0001")));
         when(routeBloomFilter.addAll(List.of("Warm0001"))).thenReturn(true);
         when(routeBloomFilter.markReady()).thenReturn(false);
@@ -182,11 +182,10 @@ class RouteBloomFilterWarmupRunnerTest {
         when(redisTemplate.execute(same(RouteBloomFilter.MARK_READY_SCRIPT), anyList(), eq("token")))
                 .thenReturn(1L)
                 .thenThrow(new RedisConnectionFailureException("Simulated sentinel write failure"));
-        when(trackingLinkMapper.selectShortCodePageAfterId(0L, 1000)).thenReturn(List.of());
+        when(shortLinkCoreService.findShortCodePageAfterId(0L, 1000)).thenReturn(List.of());
 
-        // 场景 1：空库预热成功写入哨兵键，过滤器进入 ready=true
         RouteBloomFilter healthyFilter = new RouteBloomFilter(redisTemplate, props, breaker, meterRegistry);
-        new RouteBloomFilterWarmupRunner(trackingLinkMapper, healthyFilter, props)
+        new RouteBloomFilterWarmupRunner(shortLinkCoreService, healthyFilter, props)
                 .run(new DefaultApplicationArguments());
 
         assertThat(RouteBloomFilter.BEGIN_WARMUP_SCRIPT.getScriptAsString()).contains("redis.call('SET', KEYS[1], '', 'NX')");
@@ -197,9 +196,8 @@ class RouteBloomFilterWarmupRunnerTest {
         assertThat(healthyFilter.mightContain("Absent01")).isFalse();
         assertThat(healthyFilter.isReady()).isTrue();
 
-        // 场景 2：空库连通性校验通过但写入哨兵键失败，预热不抛异常且过滤器保持 ready=false（fail-open）
         RouteBloomFilter failedSentinelFilter = new RouteBloomFilter(redisTemplate, props, breaker, meterRegistry);
-        assertThatCode(() -> new RouteBloomFilterWarmupRunner(trackingLinkMapper, failedSentinelFilter, props)
+        assertThatCode(() -> new RouteBloomFilterWarmupRunner(shortLinkCoreService, failedSentinelFilter, props)
                 .run(new DefaultApplicationArguments())).doesNotThrowAnyException();
 
         assertThat(failedSentinelFilter.isReady()).isFalse();
@@ -208,9 +206,9 @@ class RouteBloomFilterWarmupRunnerTest {
     @Test
     void backgroundTaskRetriesFailedStartupScan() throws InterruptedException {
         BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1000, 0.01, true, 2, 20);
-        RouteBloomFilterWarmupRunner runner = new RouteBloomFilterWarmupRunner(trackingLinkMapper, routeBloomFilter, props);
+        RouteBloomFilterWarmupRunner runner = new RouteBloomFilterWarmupRunner(shortLinkCoreService, routeBloomFilter, props);
         when(routeBloomFilter.beginWarmup()).thenReturn(true);
-        when(trackingLinkMapper.selectShortCodePageAfterId(0L, 2))
+        when(shortLinkCoreService.findShortCodePageAfterId(0L, 2))
                 .thenThrow(new DataAccessResourceFailureException("DB unavailable at startup"))
                 .thenReturn(List.of());
         CountDownLatch published = new CountDownLatch(1);
@@ -239,38 +237,38 @@ class RouteBloomFilterWarmupRunnerTest {
         BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1000, 0.01, false, 2);
         StringRedisTemplate redis = mock(StringRedisTemplate.class);
         RouteBloomFilter filter = new RouteBloomFilter(redis, props, breaker, registry);
-        RouteBloomFilterWarmupRunner runner = new RouteBloomFilterWarmupRunner(trackingLinkMapper, filter, props);
+        RouteBloomFilterWarmupRunner runner = new RouteBloomFilterWarmupRunner(shortLinkCoreService, filter, props);
 
         breaker.tryAcquirePermission();
         breaker.onFailure();
         assertThat(filter.add("Lost0001")).isFalse();
         runner.recover();
-        verifyNoInteractions(trackingLinkMapper, redis);
+        verifyNoInteractions(shortLinkCoreService, redis);
         assertThat(filter.isDirty()).isTrue();
 
         clock.advance(Duration.ofSeconds(10).plusMillis(1));
         when(redis.execute(same(RouteBloomFilter.BEGIN_WARMUP_SCRIPT), anyList(), eq("dirty"), any(String.class)))
                 .thenReturn("generation");
-        when(trackingLinkMapper.selectShortCodePageAfterId(0L, 2))
+        when(shortLinkCoreService.findShortCodePageAfterId(0L, 2))
                 .thenReturn(List.of(link(1, "Old00001"), link(2, "Old00002")));
-        when(trackingLinkMapper.selectShortCodePageAfterId(2L, 2)).thenReturn(List.of(link(9, "Lost0001")));
+        when(shortLinkCoreService.findShortCodePageAfterId(2L, 2)).thenReturn(List.of(link(9, "Lost0001")));
         when(redis.execute(same(RouteBloomFilter.ADD_BITS_SCRIPT), anyList(), any(Object[].class))).thenReturn(1L);
         when(redis.execute(same(RouteBloomFilter.MARK_READY_SCRIPT), anyList(), eq("generation"))).thenReturn(1L);
 
         runner.recover();
 
-        InOrder order = inOrder(redis, trackingLinkMapper);
+        InOrder order = inOrder(redis, shortLinkCoreService);
         order.verify(redis).execute(same(RouteBloomFilter.BEGIN_WARMUP_SCRIPT), anyList(), eq("dirty"), any(String.class));
-        order.verify(trackingLinkMapper).selectShortCodePageAfterId(0L, 2);
+        order.verify(shortLinkCoreService).findShortCodePageAfterId(0L, 2);
         order.verify(redis).execute(same(RouteBloomFilter.ADD_BITS_SCRIPT), anyList(), any(Object[].class));
-        order.verify(trackingLinkMapper).selectShortCodePageAfterId(2L, 2);
+        order.verify(shortLinkCoreService).findShortCodePageAfterId(2L, 2);
         order.verify(redis).execute(same(RouteBloomFilter.ADD_BITS_SCRIPT), anyList(), any(Object[].class));
         order.verify(redis).execute(same(RouteBloomFilter.MARK_READY_SCRIPT), anyList(), eq("generation"));
         assertThat(filter.isReady()).isTrue();
         assertThat(filter.isDirty()).isFalse();
-        clearInvocations(redis, trackingLinkMapper);
+        clearInvocations(redis, shortLinkCoreService);
         runner.recover();
-        verifyNoInteractions(redis, trackingLinkMapper);
+        verifyNoInteractions(redis, shortLinkCoreService);
     }
 
     @Test
@@ -284,7 +282,7 @@ class RouteBloomFilterWarmupRunnerTest {
         BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1000, 0.01, false, 2);
         StringRedisTemplate redis = mock(StringRedisTemplate.class);
         RouteBloomFilter filter = new RouteBloomFilter(redis, props, breaker, registry);
-        RouteBloomFilterWarmupRunner runner = new RouteBloomFilterWarmupRunner(trackingLinkMapper, filter, props);
+        RouteBloomFilterWarmupRunner runner = new RouteBloomFilterWarmupRunner(shortLinkCoreService, filter, props);
 
         when(redis.execute(same(RouteBloomFilter.CHECK_BITS_SCRIPT), anyList(), any(Object[].class)))
                 .thenReturn(-1L, 1L);
@@ -292,7 +290,7 @@ class RouteBloomFilterWarmupRunnerTest {
         assertThat(filter.isReady()).isFalse();
         when(redis.execute(same(RouteBloomFilter.BEGIN_WARMUP_SCRIPT), anyList(), eq("clean"), any(String.class)))
                 .thenReturn("before", "after");
-        when(trackingLinkMapper.selectShortCodePageAfterId(0L, 2)).thenReturn(List.of(link(1, "Present1")));
+        when(shortLinkCoreService.findShortCodePageAfterId(0L, 2)).thenReturn(List.of(link(1, "Present1")));
         when(redis.execute(same(RouteBloomFilter.ADD_BITS_SCRIPT), anyList(), any(Object[].class))).thenReturn(1L);
         when(redis.execute(same(RouteBloomFilter.MARK_READY_SCRIPT), anyList(), eq("before"))).thenReturn(0L);
         when(redis.execute(same(RouteBloomFilter.MARK_READY_SCRIPT), anyList(), eq("after"))).thenReturn(1L);
@@ -304,8 +302,8 @@ class RouteBloomFilterWarmupRunnerTest {
         assertThat(filter.mightContain("Present1")).isTrue();
     }
 
-    private static TrackingLink link(long id, String shortCode) {
-        TrackingLink link = new TrackingLink();
+    private static ShortLink link(long id, String shortCode) {
+        ShortLink link = new ShortLink();
         link.setId(id);
         link.setShortCode(shortCode);
         return link;

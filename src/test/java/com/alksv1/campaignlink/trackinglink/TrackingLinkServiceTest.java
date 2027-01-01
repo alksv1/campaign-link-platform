@@ -1,17 +1,20 @@
 package com.alksv1.campaignlink.trackinglink;
 
+import com.alksv1.campaignlink.campaign.entity.Campaign;
 import com.alksv1.campaignlink.campaign.exception.CampaignNotFoundException;
-import com.alksv1.campaignlink.campaign.service.CampaignService;
+import com.alksv1.campaignlink.campaign.mapper.CampaignMapper;
+import com.alksv1.campaignlink.shortlink.dto.CreateShortLinkCommand;
+import com.alksv1.campaignlink.shortlink.entity.ShortLink;
+import com.alksv1.campaignlink.shortlink.entity.ShortLinkStatus;
+import com.alksv1.campaignlink.shortlink.exception.ShortCodeGenerationException;
+import com.alksv1.campaignlink.shortlink.service.ShortLinkCoreService;
+import com.alksv1.campaignlink.trackinglink.adapter.MarketingShortLinkClickEventAdapter;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkCreateRequest;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkResponse;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkStatusUpdateRequest;
 import com.alksv1.campaignlink.trackinglink.entity.TrackingLink;
-import com.alksv1.campaignlink.trackinglink.event.TrackingLinkCreatedEvent;
-import com.alksv1.campaignlink.trackinglink.event.TrackingLinkStatusUpdatedEvent;
-import com.alksv1.campaignlink.trackinglink.exception.ShortCodeGenerationException;
 import com.alksv1.campaignlink.trackinglink.exception.TrackingLinkNotFoundException;
 import com.alksv1.campaignlink.trackinglink.mapper.TrackingLinkMapper;
-import com.alksv1.campaignlink.trackinglink.service.ShortCodeGenerator;
 import com.alksv1.campaignlink.trackinglink.service.impl.TrackingLinkServiceImpl;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -19,9 +22,6 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.context.ApplicationEventPublisher;
-import org.springframework.dao.DuplicateKeyException;
-import org.springframework.transaction.PlatformTransactionManager;
 
 import java.time.LocalDateTime;
 import java.util.List;
@@ -41,16 +41,13 @@ class TrackingLinkServiceTest {
     private TrackingLinkMapper trackingLinkMapper;
 
     @Mock
-    private CampaignService campaignService;
+    private CampaignMapper campaignMapper;
 
     @Mock
-    private ShortCodeGenerator shortCodeGenerator;
+    private ShortLinkCoreService shortLinkCoreService;
 
     @Mock
-    private PlatformTransactionManager transactionManager;
-
-    @Mock
-    private ApplicationEventPublisher eventPublisher;
+    private MarketingShortLinkClickEventAdapter clickEventAdapter;
 
     private TrackingLinkServiceImpl trackingLinkService;
 
@@ -58,15 +55,14 @@ class TrackingLinkServiceTest {
     void setUp() {
         trackingLinkService = new TrackingLinkServiceImpl(
                 trackingLinkMapper,
-                campaignService,
-                shortCodeGenerator,
-                transactionManager,
-                eventPublisher
+                campaignMapper,
+                shortLinkCoreService,
+                clickEventAdapter
         );
     }
 
     @Test
-    void publishesTrackingLinkStatusUpdatedEventWhenUpdateStatusSucceeds() {
+    void syncsEffectiveShortLinkStatusWhenUpdateStatusSucceeds() {
         LocalDateTime now = LocalDateTime.of(2026, 6, 15, 12, 0, 0);
         TrackingLink persisted = new TrackingLink();
         persisted.setId(20L);
@@ -78,8 +74,13 @@ class TrackingLinkServiceTest {
         persisted.setCreatedAt(now);
         persisted.setUpdatedAt(now);
 
+        Campaign activeCampaign = new Campaign();
+        activeCampaign.setId(10L);
+        activeCampaign.setStatus("ACTIVE");
+
         when(trackingLinkMapper.updateStatusById(20L, "DISABLED")).thenReturn(1);
         when(trackingLinkMapper.selectById(20L)).thenReturn(persisted);
+        when(campaignMapper.selectById(10L)).thenReturn(activeCampaign);
 
         TrackingLinkResponse response = trackingLinkService.updateStatus(
                 20L,
@@ -88,11 +89,27 @@ class TrackingLinkServiceTest {
 
         assertThat(response.id()).isEqualTo(20L);
         assertThat(response.status()).isEqualTo("DISABLED");
-        verify(eventPublisher).publishEvent(new TrackingLinkStatusUpdatedEvent(20L, "DyCode01"));
+        verify(shortLinkCoreService).updateStatus("DyCode01", ShortLinkStatus.DISABLED, "TRACKING_LINK_DISABLED");
     }
 
     @Test
-    void doesNotPublishEventWhenUpdatedTrackingLinkDoesNotExist() {
+    void keepsShortLinkBlockedWhenUpdatingLinkStatusUnderBlockedCampaign() {
+        TrackingLink persisted = createTrackingLink("BlkLnk01");
+        Campaign blockedCampaign = new Campaign();
+        blockedCampaign.setId(10L);
+        blockedCampaign.setStatus("BLOCKED");
+
+        when(trackingLinkMapper.updateStatusById(20L, "ACTIVE")).thenReturn(1);
+        when(trackingLinkMapper.selectById(20L)).thenReturn(persisted);
+        when(campaignMapper.selectById(10L)).thenReturn(blockedCampaign);
+
+        trackingLinkService.updateStatus(20L, new TrackingLinkStatusUpdateRequest("ACTIVE"));
+
+        verify(shortLinkCoreService).updateStatus("BlkLnk01", ShortLinkStatus.BLOCKED, "CAMPAIGN_BLOCKED");
+    }
+
+    @Test
+    void doesNotSyncShortLinkWhenUpdatedTrackingLinkDoesNotExist() {
         when(trackingLinkMapper.updateStatusById(404L, "DISABLED")).thenReturn(0);
         when(trackingLinkMapper.selectById(404L)).thenReturn(null);
 
@@ -101,11 +118,11 @@ class TrackingLinkServiceTest {
                 new TrackingLinkStatusUpdateRequest("DISABLED")
         )).isInstanceOf(TrackingLinkNotFoundException.class);
 
-        verifyNoInteractions(eventPublisher);
+        verifyNoInteractions(campaignMapper, shortLinkCoreService);
     }
 
     @Test
-    void listsShortCodesByCampaignIdDirectlyWithoutCallingCampaignService() {
+    void listsShortCodesByCampaignIdDirectlyWithoutCallingCampaignMapper() {
         when(trackingLinkMapper.selectShortCodesByCampaignId(10L))
                 .thenReturn(List.of("Code0001", "Code0002"));
 
@@ -113,16 +130,30 @@ class TrackingLinkServiceTest {
 
         assertThat(shortCodes).containsExactly("Code0001", "Code0002");
         verify(trackingLinkMapper).selectShortCodesByCampaignId(10L);
-        verifyNoInteractions(campaignService);
+        verifyNoInteractions(campaignMapper, shortLinkCoreService);
     }
 
     @Test
-    void normalizesNonAsciiTargetUrlToAsciiBeforeGeneratingShortCodeAndPersisting() {
+    void createsCoreShortLinkNormalizingUrlPersistsBindingAndWarmsAdapterCache() {
         String rawUrl = "https://example.com/活动?tag=春招";
         String expectedAsciiUrl = "https://example.com/%E6%B4%BB%E5%8A%A8?tag=%E6%98%A5%E6%8B%9B";
         LocalDateTime now = LocalDateTime.of(2026, 6, 15, 12, 0, 0);
 
-        when(shortCodeGenerator.generate(10L, expectedAsciiUrl)).thenReturn("CnUrl001");
+        Campaign campaign = new Campaign();
+        campaign.setId(10L);
+        campaign.setStatus("ACTIVE");
+        campaign.setStartAt(now.minusDays(1));
+        campaign.setEndAt(now.plusDays(1));
+        campaign.setSyncVersion(2L);
+        when(campaignMapper.selectById(10L)).thenReturn(campaign);
+
+        ShortLink createdCore = new ShortLink();
+        createdCore.setId(100L);
+        createdCore.setShortCode("CnUrl001");
+        createdCore.setTargetUrl(expectedAsciiUrl);
+        createdCore.setStatus(ShortLinkStatus.ACTIVE);
+        when(shortLinkCoreService.createShortLink(any(CreateShortLinkCommand.class))).thenReturn(createdCore);
+
         doAnswer(invocation -> {
             TrackingLink link = invocation.getArgument(0);
             link.setId(30L);
@@ -146,37 +177,54 @@ class TrackingLinkServiceTest {
         );
 
         assertThat(response.targetUrl()).isEqualTo(expectedAsciiUrl);
-        verify(shortCodeGenerator).generate(10L, expectedAsciiUrl);
-        ArgumentCaptor<TrackingLink> captor = ArgumentCaptor.forClass(TrackingLink.class);
-        verify(trackingLinkMapper).insert(captor.capture());
-        assertThat(captor.getValue().getTargetUrl()).isEqualTo(expectedAsciiUrl);
-        verify(eventPublisher).publishEvent(new TrackingLinkCreatedEvent(30L, "CnUrl001"));
+        assertThat(response.shortCode()).isEqualTo("CnUrl001");
+
+        ArgumentCaptor<CreateShortLinkCommand> cmdCaptor = ArgumentCaptor.forClass(CreateShortLinkCommand.class);
+        verify(shortLinkCoreService).createShortLink(cmdCaptor.capture());
+        CreateShortLinkCommand cmd = cmdCaptor.getValue();
+        assertThat(cmd.targetUrl()).isEqualTo(expectedAsciiUrl);
+        assertThat(cmd.status()).isEqualTo(ShortLinkStatus.ACTIVE);
+        assertThat(cmd.statusReason()).isNull();
+        assertThat(cmd.validFrom()).isEqualTo(campaign.getStartAt());
+        assertThat(cmd.validUntil()).isEqualTo(campaign.getEndAt());
+        assertThat(cmd.bizType()).isEqualTo("MARKETING");
+        assertThat(cmd.bizId()).isEqualTo("10");
+        assertThat(cmd.syncVersion()).isEqualTo(2L);
+
+        ArgumentCaptor<TrackingLink> linkCaptor = ArgumentCaptor.forClass(TrackingLink.class);
+        verify(trackingLinkMapper).insert(linkCaptor.capture());
+        assertThat(linkCaptor.getValue().getShortCode()).isEqualTo("CnUrl001");
+        assertThat(linkCaptor.getValue().getTargetUrl()).isEqualTo(expectedAsciiUrl);
+        verify(clickEventAdapter).cacheBinding("CnUrl001", 10L, 30L, "wechat");
     }
 
     @Test
-    void doesNotPublishCreatedEventWhenCampaignDoesNotExist() {
-        when(campaignService.getById(404L)).thenThrow(new CampaignNotFoundException(404L));
+    void doesNotCreateCoreShortLinkWhenCampaignDoesNotExist() {
+        when(campaignMapper.selectById(404L)).thenReturn(null);
 
         assertThatThrownBy(() -> trackingLinkService.create(
                 404L,
                 new TrackingLinkCreateRequest("wechat", "https://example.com/missing-campaign", "ACTIVE")
         )).isInstanceOf(CampaignNotFoundException.class);
 
-        verifyNoInteractions(shortCodeGenerator, trackingLinkMapper, eventPublisher);
+        verifyNoInteractions(shortLinkCoreService, trackingLinkMapper, clickEventAdapter);
     }
 
     @Test
-    void doesNotPublishCreatedEventWhenShortCodeCollisionsExhaustRetries() {
-        when(shortCodeGenerator.generate(10L, "https://example.com/collide")).thenReturn("DupCode1");
-        when(trackingLinkMapper.insert(any(TrackingLink.class)))
-                .thenThrow(new DuplicateKeyException("duplicate short_code"));
+    void propagatesShortCodeGenerationExceptionWithoutPersistingBindingOrWarmingCache() {
+        Campaign campaign = new Campaign();
+        campaign.setId(10L);
+        campaign.setStatus("ACTIVE");
+        when(campaignMapper.selectById(10L)).thenReturn(campaign);
+        when(shortLinkCoreService.createShortLink(any(CreateShortLinkCommand.class)))
+                .thenThrow(new ShortCodeGenerationException(5, null));
 
         assertThatThrownBy(() -> trackingLinkService.create(
                 10L,
                 new TrackingLinkCreateRequest("douyin", "https://example.com/collide", "ACTIVE")
         )).isInstanceOf(ShortCodeGenerationException.class);
 
-        verifyNoInteractions(eventPublisher);
+        verifyNoInteractions(trackingLinkMapper, clickEventAdapter);
     }
 
     @Test
@@ -191,7 +239,7 @@ class TrackingLinkServiceTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("2048");
 
-        verifyNoInteractions(campaignService, shortCodeGenerator, trackingLinkMapper);
+        verifyNoInteractions(campaignMapper, shortLinkCoreService, trackingLinkMapper, clickEventAdapter);
     }
 
     @Test
@@ -216,7 +264,6 @@ class TrackingLinkServiceTest {
 
     @Test
     void throwsNotFoundWhenShortCodeHasTrailingSpaceDespiteMapperReturningPaddedMatch() {
-        // Simulate MySQL utf8mb4_bin PAD SPACE semantics where 'DyCode01 ' matches 'DyCode01'
         TrackingLink persisted = createTrackingLink("DyCode01");
         when(trackingLinkMapper.selectByShortCode("DyCode01 ")).thenReturn(persisted);
 

@@ -1,23 +1,21 @@
 package com.alksv1.campaignlink.redirect;
 
-import com.alksv1.campaignlink.campaign.entity.Campaign;
-import com.alksv1.campaignlink.campaign.mapper.CampaignMapper;
 import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RedisCircuitBreaker;
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RouteBloomFilter;
 import com.alksv1.campaignlink.redirect.cache.RouteDbBacksourceLimiter;
 import com.alksv1.campaignlink.redirect.cache.RouteSingleflight;
-import com.alksv1.campaignlink.redirect.cache.RouteSnapshot;
 import com.alksv1.campaignlink.redirect.config.RedirectConfig;
 import com.alksv1.campaignlink.redirect.dto.RedirectTarget;
 import com.alksv1.campaignlink.redirect.exception.RedirectUnavailableException;
-import com.alksv1.campaignlink.redirect.mapper.RouteSnapshotMapper;
 import com.alksv1.campaignlink.redirect.service.RedirectService;
 import com.alksv1.campaignlink.redirect.service.impl.RedirectServiceImpl;
-import com.alksv1.campaignlink.trackinglink.entity.TrackingLink;
-import com.alksv1.campaignlink.trackinglink.exception.TrackingLinkNotFoundException;
-import com.alksv1.campaignlink.trackinglink.mapper.TrackingLinkMapper;
+import com.alksv1.campaignlink.shortlink.entity.ShortLink;
+import com.alksv1.campaignlink.shortlink.entity.ShortLinkStatus;
+import com.alksv1.campaignlink.shortlink.exception.ShortLinkNotFoundException;
+import com.alksv1.campaignlink.shortlink.mapper.ShortLinkMapper;
+import com.alksv1.campaignlink.shortlink.service.ShortLinkCoreService;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -30,6 +28,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Clock;
 import java.time.LocalDateTime;
+import java.util.Optional;
 import java.util.concurrent.Executor;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -53,13 +52,10 @@ class RedirectServiceTest {
     private static final Clock FIXED_CLOCK = RedirectServiceTestSupport.DEFAULT_CLOCK;
 
     @Autowired
-    private CampaignMapper campaignMapper;
+    private ShortLinkMapper shortLinkMapper;
 
     @Autowired
-    private TrackingLinkMapper trackingLinkMapper;
-
-    @Autowired
-    private RouteSnapshotMapper routeSnapshotMapper;
+    private ShortLinkCoreService shortLinkCoreService;
 
     @Autowired
     private LocalRouteCache localRouteCache;
@@ -94,7 +90,7 @@ class RedirectServiceTest {
     @BeforeEach
     void setUp() {
         redirectService = new RedirectServiceImpl(
-                routeSnapshotMapper,
+                shortLinkCoreService,
                 localRouteCache,
                 routeBloomFilter,
                 redisRouteCache,
@@ -108,64 +104,67 @@ class RedirectServiceTest {
     }
 
     @Test
-    void resolvesActiveLinkWithinCampaignTimeWindowIncludingBoundaries() {
-        long campaignId = insertCampaign("有效期内活动", "ACTIVE", FIXED_NOW.minusHours(1), FIXED_NOW.plusHours(1));
-        long linkId = insertTrackingLink(campaignId, "wechat", "ActWin01", "https://example.com/in-window", "ACTIVE");
+    void resolvesActiveShortLinkWithinValidityWindowIncludingBoundaries() {
+        insertShortLink("ActWin01", "https://example.com/in-window", ShortLinkStatus.ACTIVE, null,
+                FIXED_NOW.minusHours(1), FIXED_NOW.plusHours(1), "MARKETING", "101");
 
         RedirectTarget target = redirectService.resolve("ActWin01");
-        assertThat(target.campaignId()).isEqualTo(campaignId);
-        assertThat(target.trackingLinkId()).isEqualTo(linkId);
         assertThat(target.shortCode()).isEqualTo("ActWin01");
-        assertThat(target.channel()).isEqualTo("wechat");
         assertThat(target.targetUrl()).isEqualTo("https://example.com/in-window");
+        assertThat(target.bizType()).isEqualTo("MARKETING");
+        assertThat(target.bizId()).isEqualTo("101");
 
-        long startBoundaryCampaign = insertCampaign("开始边界活动", "ACTIVE", FIXED_NOW, FIXED_NOW.plusDays(1));
-        insertTrackingLink(startBoundaryCampaign, "douyin", "StartB01", "https://example.com/start-boundary", "ACTIVE");
+        insertShortLink("StartB01", "https://example.com/start-boundary", ShortLinkStatus.ACTIVE, null,
+                FIXED_NOW, FIXED_NOW.plusDays(1), "MARKETING", "102");
         assertThat(redirectService.resolve("StartB01").targetUrl()).isEqualTo("https://example.com/start-boundary");
 
-        long endBoundaryCampaign = insertCampaign("结束边界活动", "ACTIVE", FIXED_NOW.minusDays(1), FIXED_NOW);
-        insertTrackingLink(endBoundaryCampaign, "weibo", "EndBnd01", "https://example.com/end-boundary", "ACTIVE");
+        insertShortLink("EndBnd01", "https://example.com/end-boundary", ShortLinkStatus.ACTIVE, null,
+                FIXED_NOW.minusDays(1), FIXED_NOW, "MARKETING", "103");
         assertThat(redirectService.resolve("EndBnd01").targetUrl()).isEqualTo("https://example.com/end-boundary");
     }
 
     @Test
-    void resolvesActiveLinkWhenCampaignHasNoTimeWindowLimits() {
-        long campaignId = insertCampaign("无限期活动", "ACTIVE", null, null);
-        long linkId = insertTrackingLink(campaignId, "email", "NoLim001", "https://example.com/no-limit", "ACTIVE");
+    void resolvesActiveShortLinkWhenNoValidityWindowLimitsSet() {
+        insertShortLink("NoLim001", "https://example.com/no-limit", ShortLinkStatus.ACTIVE, null,
+                null, null, "MARKETING", "104");
 
         RedirectTarget target = springRedirectService.resolve("NoLim001");
-        assertThat(target.campaignId()).isEqualTo(campaignId);
-        assertThat(target.trackingLinkId()).isEqualTo(linkId);
         assertThat(target.shortCode()).isEqualTo("NoLim001");
-        assertThat(target.channel()).isEqualTo("email");
         assertThat(target.targetUrl()).isEqualTo("https://example.com/no-limit");
+        assertThat(target.bizType()).isEqualTo("MARKETING");
+        assertThat(target.bizId()).isEqualTo("104");
     }
 
     @Test
     void resolvesShortCodeCaseSensitivelyAndThrowsWhenMissing() {
-        long campaignId = insertCampaign("大小写敏感活动", "ACTIVE", null, null);
-        insertTrackingLink(campaignId, "wechat", "AbCd1234", "https://example.com/upper", "ACTIVE");
-        insertTrackingLink(campaignId, "douyin", "abcd1234", "https://example.com/lower", "ACTIVE");
+        insertShortLink("AbCd1234", "https://example.com/upper", ShortLinkStatus.ACTIVE, null,
+                null, null, "MARKETING", "105");
+        insertShortLink("abcd1234", "https://example.com/lower", ShortLinkStatus.ACTIVE, null,
+                null, null, "MARKETING", "105");
 
         assertThat(redirectService.resolve("AbCd1234").targetUrl()).isEqualTo("https://example.com/upper");
         assertThat(redirectService.resolve("abcd1234").targetUrl()).isEqualTo("https://example.com/lower");
 
         assertThatThrownBy(() -> redirectService.resolve("ABCD1234"))
-                .isInstanceOf(TrackingLinkNotFoundException.class);
+                .isInstanceOf(ShortLinkNotFoundException.class);
         assertThatThrownBy(() -> redirectService.resolve("NoSuch01"))
-                .isInstanceOf(TrackingLinkNotFoundException.class);
+                .isInstanceOf(ShortLinkNotFoundException.class);
     }
 
     @Test
-    void throwsTrackingLinkNotFoundWhenSnapshotIsNullOrShortCodeDoesNotStrictlyMatch() {
-        RouteSnapshotMapper mockedMapper = mock(RouteSnapshotMapper.class);
-        when(mockedMapper.selectByShortCode("Absent01")).thenReturn(null);
-        when(mockedMapper.selectByShortCode("AbCd1234")).thenReturn(new RouteSnapshot(
-                10L, 20L, "abcd1234", "wechat", "https://example.com/lower", "ACTIVE", "ACTIVE", null, null
-        ));
+    void throwsShortLinkNotFoundWhenMissingOrShortCodeDoesNotStrictlyMatch() {
+        ShortLinkCoreService mockedCore = mock(ShortLinkCoreService.class);
+        when(mockedCore.findByShortCode("Absent01")).thenReturn(Optional.empty());
+        ShortLink mismatched = new ShortLink();
+        mismatched.setShortCode("abcd1234");
+        mismatched.setTargetUrl("https://example.com/lower");
+        mismatched.setStatus(ShortLinkStatus.ACTIVE);
+        mismatched.setBizType("MARKETING");
+        mismatched.setBizId("10");
+        when(mockedCore.findByShortCode("AbCd1234")).thenReturn(Optional.of(mismatched));
 
         RedirectService isolatedService = RedirectServiceTestSupport.builder()
-                .routeSnapshotMapper(mockedMapper)
+                .shortLinkCoreService(mockedCore)
                 .localRouteCache(localRouteCache)
                 .routeBloomFilter(routeBloomFilter)
                 .redisRouteCache(redisRouteCache)
@@ -178,65 +177,69 @@ class RedirectServiceTest {
                 .build();
 
         assertThatThrownBy(() -> isolatedService.resolve("Absent01"))
-                .isInstanceOf(TrackingLinkNotFoundException.class)
+                .isInstanceOf(ShortLinkNotFoundException.class)
                 .hasMessageContaining("Absent01");
         assertThatThrownBy(() -> isolatedService.resolve("AbCd1234"))
-                .isInstanceOf(TrackingLinkNotFoundException.class)
+                .isInstanceOf(ShortLinkNotFoundException.class)
                 .hasMessageContaining("AbCd1234");
     }
 
     @ParameterizedTest
     @CsvSource({
-            "DRAFT, TRACKING_LINK_NOT_ACTIVE",
-            "PAUSED, TRACKING_LINK_PAUSED",
-            "DISABLED, TRACKING_LINK_DISABLED"
+            "DISABLED, TRACKING_LINK_NOT_ACTIVE, DRAFT",
+            "DISABLED, TRACKING_LINK_PAUSED, PAUSED",
+            "DISABLED, TRACKING_LINK_DISABLED, DISABLED",
+            "DISABLED, CAMPAIGN_NOT_ACTIVE, DRAFT",
+            "DISABLED, CAMPAIGN_PAUSED, PAUSED",
+            "DISABLED, CAMPAIGN_ENDED, ENDED",
+            "BLOCKED, CAMPAIGN_BLOCKED, BLOCKED",
+            "DISABLED, CAMPAIGN_BANNED, BANNED"
     })
-    void throwsRedirectUnavailableWhenTrackingLinkIsNotActive(String linkStatus, String expectedCode) {
-        long campaignId = insertCampaign("活动正常", "ACTIVE", null, null);
-        insertTrackingLink(campaignId, "wechat", "LinkSt01", "https://example.com/blocked", linkStatus);
+    void throwsRedirectUnavailableWithPreservedCodeWhenShortLinkIsNotActive(
+            ShortLinkStatus status,
+            String statusReason,
+            String expectedMessageFragment
+    ) {
+        insertShortLink("Stat4101", "https://example.com/blocked", status, statusReason,
+                null, null, "MARKETING", "106");
 
-        assertThatThrownBy(() -> redirectService.resolve("LinkSt01"))
+        assertThatThrownBy(() -> redirectService.resolve("Stat4101"))
                 .isInstanceOf(RedirectUnavailableException.class)
                 .satisfies(exception -> {
                     RedirectUnavailableException unavailable = (RedirectUnavailableException) exception;
-                    assertThat(unavailable.getCode()).isEqualTo(expectedCode);
-                    assertThat(unavailable.getMessage()).contains(linkStatus);
-                });
-    }
-
-    @ParameterizedTest
-    @CsvSource({
-            "DRAFT, CAMPAIGN_NOT_ACTIVE",
-            "PAUSED, CAMPAIGN_PAUSED",
-            "ENDED, CAMPAIGN_ENDED",
-            "BLOCKED, CAMPAIGN_BLOCKED",
-            "BANNED, CAMPAIGN_BANNED"
-    })
-    void throwsRedirectUnavailableWhenCampaignIsNotActive(String campaignStatus, String expectedCode) {
-        long campaignId = insertCampaign("活动不可用", campaignStatus, null, null);
-        insertTrackingLink(campaignId, "wechat", "CampSt01", "https://example.com/blocked", "ACTIVE");
-
-        assertThatThrownBy(() -> redirectService.resolve("CampSt01"))
-                .isInstanceOf(RedirectUnavailableException.class)
-                .satisfies(exception -> {
-                    RedirectUnavailableException unavailable = (RedirectUnavailableException) exception;
-                    assertThat(unavailable.getCode()).isEqualTo(expectedCode);
-                    assertThat(unavailable.getMessage()).contains(campaignStatus);
+                    assertThat(unavailable.getCode()).isEqualTo(statusReason);
+                    assertThat(unavailable.getMessage()).contains(expectedMessageFragment);
                 });
     }
 
     @Test
-    void throwsRedirectUnavailableWhenCampaignHasNotStartedOrHasExpired() {
-        long futureCampaign = insertCampaign("未开始活动", "ACTIVE", FIXED_NOW.plusSeconds(1), FIXED_NOW.plusDays(1));
-        insertTrackingLink(futureCampaign, "wechat", "Future01", "https://example.com/future", "ACTIVE");
+    void usesDefaultCodesWhenStatusReasonIsNull() {
+        insertShortLink("DefBlk01", "https://example.com/def-blocked", ShortLinkStatus.BLOCKED, null,
+                null, null, "OTHER", "1");
+        insertShortLink("DefDis01", "https://example.com/def-disabled", ShortLinkStatus.DISABLED, null,
+                null, null, "OTHER", "1");
+
+        assertThatThrownBy(() -> redirectService.resolve("DefBlk01"))
+                .isInstanceOf(RedirectUnavailableException.class)
+                .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo("CAMPAIGN_BLOCKED"));
+
+        assertThatThrownBy(() -> redirectService.resolve("DefDis01"))
+                .isInstanceOf(RedirectUnavailableException.class)
+                .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo("TRACKING_LINK_DISABLED"));
+    }
+
+    @Test
+    void throwsRedirectUnavailableWhenOutsideValidityWindow() {
+        insertShortLink("Future01", "https://example.com/future", ShortLinkStatus.ACTIVE, null,
+                FIXED_NOW.plusSeconds(1), FIXED_NOW.plusDays(1), "MARKETING", "107");
 
         assertThatThrownBy(() -> redirectService.resolve("Future01"))
                 .isInstanceOf(RedirectUnavailableException.class)
                 .satisfies(exception -> assertThat(((RedirectUnavailableException) exception).getCode())
                         .isEqualTo("CAMPAIGN_NOT_STARTED"));
 
-        long expiredCampaign = insertCampaign("已过期活动", "ACTIVE", FIXED_NOW.minusDays(1), FIXED_NOW.minusSeconds(1));
-        insertTrackingLink(expiredCampaign, "wechat", "Expire01", "https://example.com/expired", "ACTIVE");
+        insertShortLink("Expire01", "https://example.com/expired", ShortLinkStatus.ACTIVE, null,
+                FIXED_NOW.minusDays(1), FIXED_NOW.minusSeconds(1), "MARKETING", "108");
 
         assertThatThrownBy(() -> redirectService.resolve("Expire01"))
                 .isInstanceOf(RedirectUnavailableException.class)
@@ -244,24 +247,27 @@ class RedirectServiceTest {
                         .isEqualTo("CAMPAIGN_EXPIRED"));
     }
 
-    private long insertCampaign(String name, String status, LocalDateTime startAt, LocalDateTime endAt) {
-        Campaign campaign = new Campaign();
-        campaign.setName(name);
-        campaign.setStatus(status);
-        campaign.setStartAt(startAt);
-        campaign.setEndAt(endAt);
-        campaignMapper.insert(campaign);
-        return campaign.getId();
-    }
-
-    private long insertTrackingLink(long campaignId, String channel, String shortCode, String targetUrl, String status) {
-        TrackingLink link = new TrackingLink();
-        link.setCampaignId(campaignId);
-        link.setChannel(channel);
-        link.setShortCode(shortCode);
-        link.setTargetUrl(targetUrl);
-        link.setStatus(status);
-        trackingLinkMapper.insert(link);
-        return link.getId();
+    private void insertShortLink(
+            String shortCode,
+            String targetUrl,
+            ShortLinkStatus status,
+            String statusReason,
+            LocalDateTime validFrom,
+            LocalDateTime validUntil,
+            String bizType,
+            String bizId
+    ) {
+        ShortLink shortLink = new ShortLink();
+        shortLink.setShortCode(shortCode);
+        shortLink.setTargetUrl(targetUrl);
+        shortLink.setStatus(status);
+        shortLink.setStatusReason(statusReason);
+        shortLink.setValidFrom(validFrom);
+        shortLink.setValidUntil(validUntil);
+        shortLink.setAppId("campaign-link");
+        shortLink.setBizType(bizType);
+        shortLink.setBizId(bizId);
+        shortLink.setSyncVersion(0L);
+        shortLinkMapper.insert(shortLink);
     }
 }

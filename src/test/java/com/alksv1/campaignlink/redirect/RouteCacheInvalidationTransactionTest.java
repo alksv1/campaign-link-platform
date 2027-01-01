@@ -9,11 +9,14 @@ import com.alksv1.campaignlink.campaign.service.CampaignService;
 import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RouteCacheInvalidationBroadcaster;
+import com.alksv1.campaignlink.shortlink.entity.ShortLink;
+import com.alksv1.campaignlink.shortlink.mapper.ShortLinkMapper;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkResponse;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkStatusUpdateRequest;
 import com.alksv1.campaignlink.trackinglink.entity.TrackingLink;
 import com.alksv1.campaignlink.trackinglink.mapper.TrackingLinkMapper;
 import com.alksv1.campaignlink.trackinglink.service.TrackingLinkService;
+import com.alksv1.campaignlink.trackinglink.support.MarketingShortLinkStateResolver;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -57,6 +60,9 @@ class RouteCacheInvalidationTransactionTest {
     private TrackingLinkMapper trackingLinkMapper;
 
     @Autowired
+    private ShortLinkMapper shortLinkMapper;
+
+    @Autowired
     private CampaignService campaignService;
 
     @Autowired
@@ -83,6 +89,7 @@ class RouteCacheInvalidationTransactionTest {
     @AfterEach
     void tearDown() {
         jdbcTemplate.update("DELETE FROM tracking_link");
+        jdbcTemplate.update("DELETE FROM short_link");
         jdbcTemplate.update("DELETE FROM campaign");
     }
 
@@ -239,6 +246,22 @@ class RouteCacheInvalidationTransactionTest {
     }
 
     private long insertTrackingLink(long campaignId, String channel, String shortCode, String status) {
+        Campaign campaign = campaignMapper.selectById(campaignId);
+        MarketingShortLinkStateResolver.ResolvedState resolved =
+                MarketingShortLinkStateResolver.resolve(campaign.getStatus(), status);
+        ShortLink shortLink = new ShortLink();
+        shortLink.setShortCode(shortCode);
+        shortLink.setTargetUrl("https://example.com/" + shortCode);
+        shortLink.setStatus(resolved.status());
+        shortLink.setStatusReason(resolved.statusReason());
+        shortLink.setValidFrom(campaign.getStartAt());
+        shortLink.setValidUntil(campaign.getEndAt());
+        shortLink.setAppId("campaign-link");
+        shortLink.setBizType("MARKETING");
+        shortLink.setBizId(String.valueOf(campaignId));
+        shortLink.setSyncVersion(campaign.getSyncVersion());
+        shortLinkMapper.insert(shortLink);
+
         TrackingLink link = new TrackingLink();
         link.setCampaignId(campaignId);
         link.setChannel(channel);

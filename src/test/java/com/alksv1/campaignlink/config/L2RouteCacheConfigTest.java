@@ -2,6 +2,7 @@ package com.alksv1.campaignlink.config;
 
 import com.alksv1.campaignlink.redirect.cache.L2RouteCacheProperties;
 import com.alksv1.campaignlink.redirect.cache.RouteSnapshot;
+import com.alksv1.campaignlink.shortlink.entity.ShortLinkStatus;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -36,15 +37,14 @@ class L2RouteCacheConfigTest {
     @Test
     void springObjectMapperRoundTripsRouteSnapshotWithLocalDateTimeAsPureJson() {
         RouteSnapshot original = new RouteSnapshot(
-                100L,
-                200L,
                 "Cfg00001",
-                "wechat",
                 "https://example.com/config-test",
-                "ACTIVE",
-                "ACTIVE",
+                ShortLinkStatus.ACTIVE,
+                null,
                 LocalDateTime.of(2026, 6, 1, 8, 0, 0),
-                LocalDateTime.of(2026, 6, 30, 23, 59, 59)
+                LocalDateTime.of(2026, 6, 30, 23, 59, 59),
+                "MARKETING",
+                "100"
         );
 
         String json = objectMapper.writeValueAsString(original);

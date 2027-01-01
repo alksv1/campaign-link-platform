@@ -98,6 +98,7 @@ class RedirectStatsEndToEndTest {
         jdbcTemplate.update("DELETE FROM click_batch_dedup");
         jdbcTemplate.update("DELETE FROM click_event");
         jdbcTemplate.update("DELETE FROM tracking_link");
+        jdbcTemplate.update("DELETE FROM short_link");
         jdbcTemplate.update("DELETE FROM campaign");
     }
 

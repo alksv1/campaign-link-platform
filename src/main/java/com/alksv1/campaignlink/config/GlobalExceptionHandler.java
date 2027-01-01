@@ -4,7 +4,8 @@ import com.alksv1.campaignlink.campaign.exception.CampaignNotFoundException;
 import com.alksv1.campaignlink.campaign.exception.CampaignStateConflictException;
 import com.alksv1.campaignlink.redirect.exception.RedirectUnavailableException;
 import com.alksv1.campaignlink.redirect.exception.RouteBacksourceOverloadedException;
-import com.alksv1.campaignlink.trackinglink.exception.ShortCodeGenerationException;
+import com.alksv1.campaignlink.shortlink.exception.ShortCodeGenerationException;
+import com.alksv1.campaignlink.shortlink.exception.ShortLinkNotFoundException;
 import com.alksv1.campaignlink.trackinglink.exception.TrackingLinkNotFoundException;
 import jakarta.validation.ConstraintViolation;
 import jakarta.validation.ConstraintViolationException;
@@ -57,6 +58,11 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(TrackingLinkNotFoundException.class)
     public ProblemDetail handleTrackingLinkNotFound(TrackingLinkNotFoundException exception) {
+        return createProblemDetail(HttpStatus.NOT_FOUND, exception.getMessage(), "TRACKING_LINK_NOT_FOUND");
+    }
+
+    @ExceptionHandler(ShortLinkNotFoundException.class)
+    public ProblemDetail handleShortLinkNotFound(ShortLinkNotFoundException exception) {
         return createProblemDetail(HttpStatus.NOT_FOUND, exception.getMessage(), "TRACKING_LINK_NOT_FOUND");
     }
 

@@ -6,9 +6,15 @@ import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RouteCacheInvalidationBroadcaster;
 import com.alksv1.campaignlink.redirect.cache.RouteSnapshot;
-import com.alksv1.campaignlink.redirect.mapper.RouteSnapshotMapper;
+import com.alksv1.campaignlink.shortlink.dto.BatchSyncShortLinkCommand;
+import com.alksv1.campaignlink.shortlink.dto.CreateShortLinkCommand;
+import com.alksv1.campaignlink.shortlink.entity.ShortLink;
+import com.alksv1.campaignlink.shortlink.entity.ShortLinkStatus;
+import com.alksv1.campaignlink.shortlink.mapper.ShortLinkMapper;
+import com.alksv1.campaignlink.shortlink.service.ShortLinkCoreService;
 import com.alksv1.campaignlink.trackinglink.entity.TrackingLink;
 import com.alksv1.campaignlink.trackinglink.mapper.TrackingLinkMapper;
+import com.alksv1.campaignlink.trackinglink.support.MarketingShortLinkStateResolver;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -32,6 +38,7 @@ import org.springframework.test.web.servlet.MvcResult;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -81,6 +88,9 @@ class RedirectConcurrentBackfillGuardTest {
 
     @Autowired
     private TrackingLinkMapper trackingLinkMapper;
+
+    @Autowired
+    private ShortLinkMapper shortLinkMapper;
 
     @Autowired
     private LocalRouteCache localRouteCache;
@@ -149,6 +159,7 @@ class RedirectConcurrentBackfillGuardTest {
         jdbcTemplate.update("DELETE FROM click_batch_dedup");
         jdbcTemplate.update("DELETE FROM click_event");
         jdbcTemplate.update("DELETE FROM tracking_link");
+        jdbcTemplate.update("DELETE FROM short_link");
         jdbcTemplate.update("DELETE FROM campaign");
     }
 
@@ -214,8 +225,8 @@ class RedirectConcurrentBackfillGuardTest {
             assertThat(redisRouteCache.get(shortCode))
                     .isPresent()
                     .get()
-                    .extracting(RouteSnapshot::campaignStatus)
-                    .isEqualTo("BLOCKED");
+                    .extracting(RouteSnapshot::status)
+                    .isEqualTo(ShortLinkStatus.BLOCKED);
 
             mvc.perform(get("/r/{shortCode}", shortCode))
                     .andExpect(status().isGone())
@@ -253,8 +264,11 @@ class RedirectConcurrentBackfillGuardTest {
             );
             assertThat(dbReadFinished.await(5, TimeUnit.SECONDS)).isTrue();
 
-            // Simulate another instance committing BLOCKED and evicting shared Redis L2 before Pub/Sub arrives locally
-            jdbcTemplate.update("UPDATE campaign SET status = 'BLOCKED' WHERE id = ?", campaignId);
+            // Simulate another instance committing BLOCKED in short_link and evicting shared Redis L2 before Pub/Sub arrives locally
+            jdbcTemplate.update(
+                    "UPDATE short_link SET status = 'BLOCKED', status_reason = 'CAMPAIGN_BLOCKED' WHERE short_code = ?",
+                    shortCode
+            );
             redisRouteCache.evict(shortCode);
             assertThat(redisStore.get("cl:route:inv:{" + shortCode + "}")).isEqualTo("1");
 
@@ -371,6 +385,22 @@ class RedirectConcurrentBackfillGuardTest {
     }
 
     private long insertTrackingLink(long campaignId, String channel, String shortCode, String targetUrl, String status) {
+        Campaign campaign = campaignMapper.selectById(campaignId);
+        MarketingShortLinkStateResolver.ResolvedState resolved =
+                MarketingShortLinkStateResolver.resolve(campaign.getStatus(), status);
+        ShortLink shortLink = new ShortLink();
+        shortLink.setShortCode(shortCode);
+        shortLink.setTargetUrl(targetUrl);
+        shortLink.setStatus(resolved.status());
+        shortLink.setStatusReason(resolved.statusReason());
+        shortLink.setValidFrom(campaign.getStartAt());
+        shortLink.setValidUntil(campaign.getEndAt());
+        shortLink.setAppId("campaign-link");
+        shortLink.setBizType("MARKETING");
+        shortLink.setBizId(String.valueOf(campaignId));
+        shortLink.setSyncVersion(campaign.getSyncVersion());
+        shortLinkMapper.insert(shortLink);
+
         TrackingLink link = new TrackingLink();
         link.setCampaignId(campaignId);
         link.setChannel(channel);
@@ -385,18 +415,46 @@ class RedirectConcurrentBackfillGuardTest {
     static class HookConfig {
 
         @Bean
-        static BeanPostProcessor routeSnapshotMapperHookPostProcessor() {
+        static BeanPostProcessor shortLinkCoreServiceHookPostProcessor() {
             return new BeanPostProcessor() {
                 @Override
                 public Object postProcessAfterInitialization(Object bean, String beanName) {
-                    if (bean instanceof RouteSnapshotMapper delegate) {
-                        return (RouteSnapshotMapper) shortCode -> {
-                            RouteSnapshot snapshot = delegate.selectByShortCode(shortCode);
-                            Consumer<String> hook = AFTER_DB_READ_HOOK.get();
-                            if (hook != null) {
-                                hook.accept(shortCode);
+                    if (bean instanceof ShortLinkCoreService delegate) {
+                        return new ShortLinkCoreService() {
+                            @Override
+                            public ShortLink createShortLink(CreateShortLinkCommand command) {
+                                return delegate.createShortLink(command);
                             }
-                            return snapshot;
+
+                            @Override
+                            public ShortLink updateStatus(String shortCode, ShortLinkStatus status) {
+                                return delegate.updateStatus(shortCode, status);
+                            }
+
+                            @Override
+                            public ShortLink updateStatus(String shortCode, ShortLinkStatus status, String statusReason) {
+                                return delegate.updateStatus(shortCode, status, statusReason);
+                            }
+
+                            @Override
+                            public List<String> batchSyncByBiz(String bizType, String bizId, BatchSyncShortLinkCommand command) {
+                                return delegate.batchSyncByBiz(bizType, bizId, command);
+                            }
+
+                            @Override
+                            public Optional<ShortLink> findByShortCode(String shortCode) {
+                                Optional<ShortLink> result = delegate.findByShortCode(shortCode);
+                                Consumer<String> hook = AFTER_DB_READ_HOOK.get();
+                                if (hook != null) {
+                                    hook.accept(shortCode);
+                                }
+                                return result;
+                            }
+
+                            @Override
+                            public List<ShortLink> findShortCodePageAfterId(long afterId, int limit) {
+                                return delegate.findShortCodePageAfterId(afterId, limit);
+                            }
                         };
                     }
                     return bean;

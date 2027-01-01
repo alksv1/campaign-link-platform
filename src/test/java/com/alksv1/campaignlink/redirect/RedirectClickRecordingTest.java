@@ -1,15 +1,15 @@
 package com.alksv1.campaignlink.redirect;
 
-import com.alksv1.campaignlink.campaign.exception.CampaignNotFoundException;
 import com.alksv1.campaignlink.config.GlobalExceptionHandler;
 import com.alksv1.campaignlink.redirect.controller.RedirectController;
 import com.alksv1.campaignlink.redirect.dto.RedirectTarget;
 import com.alksv1.campaignlink.redirect.exception.RedirectUnavailableException;
 import com.alksv1.campaignlink.redirect.exception.RouteBacksourceOverloadedException;
 import com.alksv1.campaignlink.redirect.service.RedirectService;
-import com.alksv1.campaignlink.stats.dto.ClickEventRecordCommand;
-import com.alksv1.campaignlink.stats.service.ClickEventRecorder;
-import com.alksv1.campaignlink.trackinglink.exception.TrackingLinkNotFoundException;
+import com.alksv1.campaignlink.shortlink.entity.ShortLinkStatus;
+import com.alksv1.campaignlink.shortlink.event.ShortLinkClickEvent;
+import com.alksv1.campaignlink.shortlink.exception.ShortLinkNotFoundException;
+import com.alksv1.campaignlink.shortlink.service.ShortLinkClickEventPublisher;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -23,6 +23,9 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+
+import java.time.Clock;
+import java.time.LocalDateTime;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
@@ -40,29 +43,31 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @ExtendWith(MockitoExtension.class)
 class RedirectClickRecordingTest {
 
+    private static final LocalDateTime FIXED_NOW = RedirectServiceTestSupport.DEFAULT_NOW;
+    private static final Clock FIXED_CLOCK = RedirectServiceTestSupport.DEFAULT_CLOCK;
+
     @Mock
     private RedirectService redirectService;
 
     @Mock
-    private ClickEventRecorder clickEventRecorder;
+    private ShortLinkClickEventPublisher clickEventPublisher;
 
     private MockMvc mvc;
 
     @BeforeEach
     void setUp() {
-        mvc = MockMvcBuilders.standaloneSetup(new RedirectController(redirectService, clickEventRecorder))
+        mvc = MockMvcBuilders.standaloneSetup(new RedirectController(redirectService, clickEventPublisher, FIXED_CLOCK))
                 .setControllerAdvice(new GlobalExceptionHandler())
                 .build();
     }
 
     @Test
-    void recordsClickEventWithRemoteAddrAndIgnoresSpoofedXForwardedFor() throws Exception {
+    void publishesGenericClickEventWithRemoteAddrAndIgnoresSpoofedXForwardedFor() throws Exception {
         RedirectTarget target = new RedirectTarget(
-                11L,
-                22L,
                 "AbCd1234",
-                "douyin",
-                "https://example.com/promo?channel=douyin"
+                "https://example.com/promo?channel=douyin",
+                "MARKETING",
+                "11"
         );
         when(redirectService.resolve("AbCd1234")).thenReturn(target);
 
@@ -78,29 +83,22 @@ class RedirectClickRecordingTest {
                 .andExpect(header().string(HttpHeaders.LOCATION, "https://example.com/promo?channel=douyin"))
                 .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"));
 
-        ArgumentCaptor<ClickEventRecordCommand> captor = ArgumentCaptor.forClass(ClickEventRecordCommand.class);
-        verify(clickEventRecorder).record(captor.capture());
+        ArgumentCaptor<ShortLinkClickEvent> captor = ArgumentCaptor.forClass(ShortLinkClickEvent.class);
+        verify(clickEventPublisher).publish(captor.capture());
 
-        ClickEventRecordCommand command = captor.getValue();
-        assertThat(command.campaignId()).isEqualTo(11L);
-        assertThat(command.trackingLinkId()).isEqualTo(22L);
-        assertThat(command.shortCode()).isEqualTo("AbCd1234");
-        assertThat(command.channel()).isEqualTo("douyin");
-        assertThat(command.referer()).isEqualTo("https://www.douyin.com/video/1");
-        assertThat(command.userAgent()).isEqualTo("DouyinApp/29.0");
-        assertThat(command.clientIp()).isEqualTo("198.51.100.77");
-        assertThat(command.clickedAt()).isNull();
+        ShortLinkClickEvent event = captor.getValue();
+        assertThat(event.shortCode()).isEqualTo("AbCd1234");
+        assertThat(event.bizType()).isEqualTo("MARKETING");
+        assertThat(event.bizId()).isEqualTo("11");
+        assertThat(event.clickedAt()).isEqualTo(FIXED_NOW);
+        assertThat(event.referer()).isEqualTo("https://www.douyin.com/video/1");
+        assertThat(event.userAgent()).isEqualTo("DouyinApp/29.0");
+        assertThat(event.clientIp()).isEqualTo("198.51.100.77");
     }
 
     @Test
     void recordsRemoteAddrEvenWhenMultiHopXForwardedForHeaderIsPresent() throws Exception {
-        RedirectTarget target = new RedirectTarget(
-                12L,
-                23L,
-                "FallBk01",
-                "wechat",
-                "https://example.com/wechat"
-        );
+        RedirectTarget target = new RedirectTarget("FallBk01", "https://example.com/wechat", "MARKETING", "12");
         when(redirectService.resolve("FallBk01")).thenReturn(target);
 
         mvc.perform(get("/r/FallBk01")
@@ -113,20 +111,14 @@ class RedirectClickRecordingTest {
                 .andExpect(header().string(HttpHeaders.LOCATION, "https://example.com/wechat"))
                 .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"));
 
-        ArgumentCaptor<ClickEventRecordCommand> captor = ArgumentCaptor.forClass(ClickEventRecordCommand.class);
-        verify(clickEventRecorder).record(captor.capture());
+        ArgumentCaptor<ShortLinkClickEvent> captor = ArgumentCaptor.forClass(ShortLinkClickEvent.class);
+        verify(clickEventPublisher).publish(captor.capture());
         assertThat(captor.getValue().clientIp()).isEqualTo("198.51.100.88");
     }
 
     @Test
     void recordsNullClientIpWhenRemoteAddrIsBlank() throws Exception {
-        RedirectTarget target = new RedirectTarget(
-                13L,
-                24L,
-                "BlankIp1",
-                "wechat",
-                "https://example.com/blank-ip"
-        );
+        RedirectTarget target = new RedirectTarget("BlankIp1", "https://example.com/blank-ip", "MARKETING", "13");
         when(redirectService.resolve("BlankIp1")).thenReturn(target);
 
         mvc.perform(get("/r/BlankIp1")
@@ -139,23 +131,17 @@ class RedirectClickRecordingTest {
                 .andExpect(header().string(HttpHeaders.LOCATION, "https://example.com/blank-ip"))
                 .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"));
 
-        ArgumentCaptor<ClickEventRecordCommand> captor = ArgumentCaptor.forClass(ClickEventRecordCommand.class);
-        verify(clickEventRecorder).record(captor.capture());
+        ArgumentCaptor<ShortLinkClickEvent> captor = ArgumentCaptor.forClass(ShortLinkClickEvent.class);
+        verify(clickEventPublisher).publish(captor.capture());
         assertThat(captor.getValue().clientIp()).isNull();
     }
 
     @Test
-    void stillReturns302FoundWhenClickEventRecorderThrowsException() throws Exception {
-        RedirectTarget target = new RedirectTarget(
-                15L,
-                30L,
-                "Safe302A",
-                "wechat",
-                "https://example.com/safe-redirect"
-        );
+    void stillReturns302FoundWhenClickEventPublisherThrowsException() throws Exception {
+        RedirectTarget target = new RedirectTarget("Safe302A", "https://example.com/safe-redirect", "MARKETING", "15");
         when(redirectService.resolve("Safe302A")).thenReturn(target);
-        doThrow(new RuntimeException("Simulated recorder failure"))
-                .when(clickEventRecorder).record(any(ClickEventRecordCommand.class));
+        doThrow(new RuntimeException("Simulated publisher failure"))
+                .when(clickEventPublisher).publish(any(ShortLinkClickEvent.class));
 
         mvc.perform(get("/r/Safe302A")
                         .header(HttpHeaders.REFERER, "https://mp.weixin.qq.com/s/test")
@@ -164,42 +150,31 @@ class RedirectClickRecordingTest {
                 .andExpect(header().string(HttpHeaders.LOCATION, "https://example.com/safe-redirect"))
                 .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"));
 
-        verify(clickEventRecorder).record(any(ClickEventRecordCommand.class));
+        verify(clickEventPublisher).publish(any(ShortLinkClickEvent.class));
     }
 
     @Test
-    void doesNotRecordClickWhenRedirectIsRejectedWith404Or410() throws Exception {
-        when(redirectService.resolve("Miss404A")).thenThrow(new TrackingLinkNotFoundException("Miss404A"));
-        when(redirectService.resolve("Camp404A")).thenThrow(new CampaignNotFoundException(999L));
-        when(redirectService.resolve("Gone410A")).thenThrow(RedirectUnavailableException.trackingLinkNotActive("PAUSED"));
+    void doesNotPublishClickWhenRedirectIsRejectedWith404Or410() throws Exception {
+        when(redirectService.resolve("Miss404A")).thenThrow(new ShortLinkNotFoundException("Miss404A"));
+        when(redirectService.resolve("Gone410A"))
+                .thenThrow(RedirectUnavailableException.forStatus(ShortLinkStatus.DISABLED, "TRACKING_LINK_PAUSED"));
 
         mvc.perform(get("/r/Miss404A"))
                 .andExpect(status().isNotFound())
                 .andExpect(header().doesNotExist(HttpHeaders.LOCATION))
                 .andExpect(jsonPath("$.code").value("TRACKING_LINK_NOT_FOUND"));
 
-        mvc.perform(get("/r/Camp404A"))
-                .andExpect(status().isNotFound())
-                .andExpect(header().doesNotExist(HttpHeaders.LOCATION))
-                .andExpect(jsonPath("$.code").value("CAMPAIGN_NOT_FOUND"));
-
         mvc.perform(get("/r/Gone410A"))
                 .andExpect(status().isGone())
                 .andExpect(header().doesNotExist(HttpHeaders.LOCATION))
                 .andExpect(jsonPath("$.code").value("TRACKING_LINK_PAUSED"));
 
-        verifyNoInteractions(clickEventRecorder);
+        verifyNoInteractions(clickEventPublisher);
     }
 
     @Test
-    void encodesLegacyNonAsciiTargetUrlToAsciiBeforeRecordingClick() throws Exception {
-        RedirectTarget target = new RedirectTarget(
-                16L,
-                31L,
-                "CnLeg001",
-                "wechat",
-                "https://example.com/活动?tag=春招"
-        );
+    void encodesLegacyNonAsciiTargetUrlToAsciiBeforePublishingClick() throws Exception {
+        RedirectTarget target = new RedirectTarget("CnLeg001", "https://example.com/活动?tag=春招", "MARKETING", "16");
         when(redirectService.resolve("CnLeg001")).thenReturn(target);
 
         mvc.perform(get("/r/CnLeg001"))
@@ -207,7 +182,7 @@ class RedirectClickRecordingTest {
                 .andExpect(header().string(HttpHeaders.LOCATION, "https://example.com/%E6%B4%BB%E5%8A%A8?tag=%E6%98%A5%E6%8B%9B"))
                 .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"));
 
-        verify(clickEventRecorder).record(any(ClickEventRecordCommand.class));
+        verify(clickEventPublisher).publish(any(ShortLinkClickEvent.class));
     }
 
     @ParameterizedTest
@@ -219,14 +194,8 @@ class RedirectClickRecordingTest {
             "https:///missing-host",
             "https://example.com/bad\r\nX-Injected: 1"
     })
-    void doesNotRecordClickWhenResolvedTargetUrlIsInvalid(String invalidTargetUrl) throws Exception {
-        RedirectTarget target = new RedirectTarget(
-                17L,
-                32L,
-                "BadUrl01",
-                "wechat",
-                invalidTargetUrl
-        );
+    void doesNotPublishClickWhenResolvedTargetUrlIsInvalid(String invalidTargetUrl) throws Exception {
+        RedirectTarget target = new RedirectTarget("BadUrl01", invalidTargetUrl, "MARKETING", "17");
         when(redirectService.resolve("BadUrl01")).thenReturn(target);
 
         mvc.perform(get("/r/BadUrl01"))
@@ -234,18 +203,12 @@ class RedirectClickRecordingTest {
                 .andExpect(header().doesNotExist(HttpHeaders.LOCATION))
                 .andExpect(jsonPath("$.code").value("INTERNAL_SERVER_ERROR"));
 
-        verifyNoInteractions(clickEventRecorder);
+        verifyNoInteractions(clickEventPublisher);
     }
 
     @Test
-    void doesNotRecordClickForHeadRequestWhileStillReturning302WithHeaders() throws Exception {
-        RedirectTarget target = new RedirectTarget(
-                18L,
-                33L,
-                "Head302A",
-                "wechat",
-                "https://example.com/head-probe"
-        );
+    void doesNotPublishClickForHeadRequestWhileStillReturning302WithHeaders() throws Exception {
+        RedirectTarget target = new RedirectTarget("Head302A", "https://example.com/head-probe", "MARKETING", "18");
         when(redirectService.resolve("Head302A")).thenReturn(target);
 
         mvc.perform(head("/r/Head302A")
@@ -260,7 +223,7 @@ class RedirectClickRecordingTest {
                 .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"));
 
         verify(redirectService).resolve("Head302A");
-        verifyNoInteractions(clickEventRecorder);
+        verifyNoInteractions(clickEventPublisher);
 
         mvc.perform(get("/r/Head302A")
                         .header(HttpHeaders.REFERER, "https://example.com/click")
@@ -273,14 +236,14 @@ class RedirectClickRecordingTest {
                 .andExpect(header().string(HttpHeaders.LOCATION, "https://example.com/head-probe"))
                 .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"));
 
-        ArgumentCaptor<ClickEventRecordCommand> captor = ArgumentCaptor.forClass(ClickEventRecordCommand.class);
-        verify(clickEventRecorder).record(captor.capture());
+        ArgumentCaptor<ShortLinkClickEvent> captor = ArgumentCaptor.forClass(ShortLinkClickEvent.class);
+        verify(clickEventPublisher).publish(captor.capture());
         assertThat(captor.getValue().shortCode()).isEqualTo("Head302A");
         assertThat(captor.getValue().clientIp()).isEqualTo("198.51.100.56");
     }
 
     @Test
-    void returns503WithoutRecordingClickForBothGetAndHeadWhenBacksourceOverloaded() throws Exception {
+    void returns503WithoutPublishingClickForBothGetAndHeadWhenBacksourceOverloaded() throws Exception {
         when(redirectService.resolve("Busy503A"))
                 .thenThrow(new RouteBacksourceOverloadedException("Busy503A", 2));
 
@@ -303,6 +266,6 @@ class RedirectClickRecordingTest {
                 .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
                 .andExpect(header().doesNotExist(HttpHeaders.LOCATION));
 
-        verifyNoInteractions(clickEventRecorder);
+        verifyNoInteractions(clickEventPublisher);
     }
 }

@@ -1,6 +1,6 @@
-package com.alksv1.campaignlink.trackinglink;
+package com.alksv1.campaignlink.shortlink;
 
-import com.alksv1.campaignlink.trackinglink.service.impl.Sha256Base62ShortCodeGenerator;
+import com.alksv1.campaignlink.shortlink.service.impl.Sha256Base62ShortCodeGenerator;
 import org.junit.jupiter.api.Test;
 
 import java.util.HashSet;
@@ -18,7 +18,7 @@ class Sha256Base62ShortCodeGeneratorTest {
         Set<String> generated = new HashSet<>();
 
         for (int i = 0; i < 100; i++) {
-            String code = generator.generate(1L, targetUrl);
+            String code = generator.generate("MARKETING:1", targetUrl);
             assertThat(code)
                     .hasSize(Sha256Base62ShortCodeGenerator.SHORT_CODE_LENGTH)
                     .matches("^[0-9A-Za-z]{8}$");
@@ -32,18 +32,18 @@ class Sha256Base62ShortCodeGeneratorTest {
     void producesDeterministicOutputForSameInputsAndDifferentOutputForDifferentSalts() {
         String targetUrl = "https://example.com/promo";
 
-        String first = generator.generate(42L, targetUrl, "salt-alpha");
-        String same = generator.generate(42L, targetUrl, "salt-alpha");
-        String differentSalt = generator.generate(42L, targetUrl, "salt-beta");
-        String differentCampaign = generator.generate(43L, targetUrl, "salt-alpha");
-        String differentUrl = generator.generate(42L, "https://example.com/other", "salt-alpha");
+        String first = generator.generate("MARKETING:42", targetUrl, "salt-alpha");
+        String same = generator.generate("MARKETING:42", targetUrl, "salt-alpha");
+        String differentSalt = generator.generate("MARKETING:42", targetUrl, "salt-beta");
+        String differentBizKey = generator.generate("MARKETING:43", targetUrl, "salt-alpha");
+        String differentUrl = generator.generate("MARKETING:42", "https://example.com/other", "salt-alpha");
 
         assertThat(first)
                 .isEqualTo(same)
                 .hasSize(Sha256Base62ShortCodeGenerator.SHORT_CODE_LENGTH)
                 .matches("^[0-9A-Za-z]{8}$");
         assertThat(differentSalt).isNotEqualTo(first);
-        assertThat(differentCampaign).isNotEqualTo(first);
+        assertThat(differentBizKey).isNotEqualTo(first);
         assertThat(differentUrl).isNotEqualTo(first);
     }
 }

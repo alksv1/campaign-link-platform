@@ -433,13 +433,11 @@ public class RedisRouteCache {
 
     private static boolean isValidSnapshot(RouteSnapshot snapshot, String expectedShortCode) {
         return snapshot != null
-                && snapshot.campaignId() != null
-                && snapshot.trackingLinkId() != null
                 && Objects.equals(expectedShortCode, snapshot.shortCode())
-                && snapshot.channel() != null
                 && snapshot.targetUrl() != null
-                && snapshot.linkStatus() != null
-                && snapshot.campaignStatus() != null;
+                && snapshot.status() != null
+                && snapshot.bizType() != null
+                && snapshot.bizId() != null;
     }
 
     public enum BackfillStatus {
