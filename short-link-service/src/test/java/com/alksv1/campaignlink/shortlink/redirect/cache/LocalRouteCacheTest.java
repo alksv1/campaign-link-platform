@@ -55,15 +55,27 @@ class LocalRouteCacheTest {
         nanos.addAndGet(TimeUnit.SECONDS.toNanos(6));
         assertThat(physCache.lookup("AbCd1234").status()).isEqualTo(LocalRouteCache.LookupStatus.MISS);
 
-        // Disabled cache bypasses reads & evictions
+        // Disabled cache bypasses reads and writes.
         L1RouteCacheProperties disabledProps = new L1RouteCacheProperties(false, 100, 10);
         LocalRouteCache disabledCache = new LocalRouteCache(disabledProps, registry);
         disabledCache.put(snap);
         assertThat(disabledCache.lookup("AbCd1234").status()).isEqualTo(LocalRouteCache.LookupStatus.BYPASS);
         assertThat(disabledCache.putIfUnchanged(snap, 0L)).isFalse();
-        disabledCache.evict("AbCd1234");
-        disabledCache.evictAll(List.of("AbCd1234"));
-        assertThat(disabledCache.currentInvalidationGeneration("AbCd1234")).isZero();
+    }
+
+    @Test
+    void tracksSingleAndBatchInvalidationsForSingleflightEvenWithL1Disabled() {
+        var cache = new LocalRouteCache(new L1RouteCacheProperties(false, 100, 10), new SimpleMeterRegistry());
+        String code = "AbCd1234";
+        long initial = cache.currentInvalidationGeneration(code);
+
+        cache.evict(code);
+        long afterSingle = cache.currentInvalidationGeneration(code);
+        assertThat(afterSingle).isGreaterThan(initial);
+
+        cache.evictAll(List.of(code, "EfGh5678"));
+        assertThat(cache.currentInvalidationGeneration(code)).isGreaterThan(afterSingle);
+        assertThat(cache.lookup(code).status()).isEqualTo(LocalRouteCache.LookupStatus.BYPASS);
     }
 
     @Test

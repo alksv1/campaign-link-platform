@@ -71,6 +71,52 @@ class RouteSingleflightAndLimiterTest {
     }
 
     @Test
+    void completingOldGenerationKeepsNewGenerationAvailableToFollowers() throws Exception {
+        var registry = new SimpleMeterRegistry();
+        var singleflight = new RouteSingleflight(new SingleflightProperties(true), registry);
+        var oldStarted = new CountDownLatch(1);
+        var newStarted = new CountDownLatch(1);
+        var releaseOld = new CountDownLatch(1);
+        var releaseNew = new CountDownLatch(1);
+        String code = "Same0001";
+        var oldRoute = new RouteSnapshot(code, "https://example.com/old", ShortLinkStatus.ACTIVE,
+                ShortLinkPolicyStatus.NORMAL, null, null, "default", "MARKETING", "camp-1");
+        var newRoute = new RouteSnapshot(code, "https://example.com/new", ShortLinkStatus.ACTIVE,
+                ShortLinkPolicyStatus.NORMAL, null, null, "default", "MARKETING", "camp-1");
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            var oldLoad = pool.submit(() -> singleflight.execute(code, 1L, () -> {
+                oldStarted.countDown();
+                awaitRelease(releaseOld);
+                return oldRoute;
+            }));
+            assertThat(oldStarted.await(3, TimeUnit.SECONDS)).isTrue();
+            var newLoad = pool.submit(() -> singleflight.execute(code, 2L, () -> {
+                newStarted.countDown();
+                awaitRelease(releaseNew);
+                return newRoute;
+            }));
+            assertThat(newStarted.await(3, TimeUnit.SECONDS)).isTrue();
+            releaseOld.countDown();
+            assertThat(oldLoad.get(3, TimeUnit.SECONDS)).isEqualTo(oldRoute);
+
+            var follower = pool.submit(() -> singleflight.execute(code, 2L, () -> {
+                throw new AssertionError("Expected to join the second load");
+            }));
+            awaitFollower(registry);
+            releaseNew.countDown();
+            assertThat(newLoad.get(3, TimeUnit.SECONDS)).isEqualTo(newRoute);
+            assertThat(follower.get(3, TimeUnit.SECONDS)).isEqualTo(newRoute);
+            assertThat(registry.get(RouteSingleflight.INFLIGHT_METRIC).gauge().value()).isZero();
+        } finally {
+            releaseOld.countDown();
+            releaseNew.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
     void sharesFailureWithWaitingRequestAndAllowsFreshRetry() throws Exception {
         var registry = new SimpleMeterRegistry();
         var singleflight = new RouteSingleflight(new SingleflightProperties(true), registry);
@@ -113,7 +159,7 @@ class RouteSingleflightAndLimiterTest {
     private static void awaitRelease(CountDownLatch release) {
         try {
             if (!release.await(5, TimeUnit.SECONDS)) {
-                throw new AssertionError("Timed out waiting for follower");
+                throw new AssertionError("Timed out waiting for the load to be released");
             }
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();

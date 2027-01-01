@@ -18,8 +18,10 @@ public class RouteSingleflight {
     public static final String INFLIGHT_METRIC = "redirect.cache.singleflight.inflight";
     public static final String RESULT_TAG = "result";
 
+    private record FlightKey(String shortCode, long generation) {}
+
     private final SingleflightProperties properties;
-    private final ConcurrentHashMap<String, CompletableFuture<RouteSnapshot>> inFlight = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<FlightKey, CompletableFuture<RouteSnapshot>> inFlight = new ConcurrentHashMap<>();
     private final Counter leaderCounter;
     private final Counter coalescedCounter;
     private final Counter bypassCounter;
@@ -32,11 +34,15 @@ public class RouteSingleflight {
         this.coalescedCounter = registerRequestCounter(meterRegistry, "coalesced");
         this.bypassCounter = registerRequestCounter(meterRegistry, "bypass");
         Gauge.builder(INFLIGHT_METRIC, this.inFlight, ConcurrentHashMap::size)
-                .description("Number of distinct short codes currently in-flight in route singleflight")
+                .description("Number of in-flight route loads across short codes and invalidation generations")
                 .register(meterRegistry);
     }
 
     public RouteSnapshot execute(String shortCode, Supplier<RouteSnapshot> loader) {
+        return execute(shortCode, 0L, loader);
+    }
+
+    public RouteSnapshot execute(String shortCode, long generation, Supplier<RouteSnapshot> loader) {
         Objects.requireNonNull(loader, "loader must not be null");
 
         if (!properties.enabled()) {
@@ -47,11 +53,13 @@ public class RouteSingleflight {
             return loader.get();
         }
 
+        // A previous generation can still complete for its original callers after invalidation.
+        FlightKey key = new FlightKey(shortCode, generation);
         CompletableFuture<RouteSnapshot> created = new CompletableFuture<>();
-        CompletableFuture<RouteSnapshot> existing = inFlight.putIfAbsent(shortCode, created);
+        CompletableFuture<RouteSnapshot> existing = inFlight.putIfAbsent(key, created);
         if (existing == null) {
             leaderCounter.increment();
-            return executeAsLeader(shortCode, loader, created);
+            return executeAsLeader(key, loader, created);
         }
 
         coalescedCounter.increment();
@@ -59,7 +67,7 @@ public class RouteSingleflight {
     }
 
     private RouteSnapshot executeAsLeader(
-            String shortCode,
+            FlightKey key,
             Supplier<RouteSnapshot> loader,
             CompletableFuture<RouteSnapshot> created
     ) {
@@ -70,9 +78,9 @@ public class RouteSingleflight {
             return result;
         } catch (Throwable throwable) {
             failure = throwable;
-            throw rethrowUnchecked(shortCode, throwable);
+            throw rethrowUnchecked(key.shortCode(), throwable);
         } finally {
-            inFlight.remove(shortCode, created);
+            inFlight.remove(key, created);
             if (failure != null) {
                 created.completeExceptionally(failure);
             } else {
