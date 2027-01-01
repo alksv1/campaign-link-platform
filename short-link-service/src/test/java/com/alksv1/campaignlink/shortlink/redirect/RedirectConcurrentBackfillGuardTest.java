@@ -227,25 +227,24 @@ class RedirectConcurrentBackfillGuardTest {
         var coalesced = meterRegistry.get(RouteSingleflight.REQUESTS_METRIC)
                 .tag(RouteSingleflight.RESULT_TAG, "coalesced").counter();
         double before = coalesced.count();
-        try (var pool = Executors.newFixedThreadPool(2)) {
-            try {
-                var original = pool.submit(() -> mvc.perform(get("/r/{code}", code)).andReturn());
-                assertThat(readFinished.await(5, TimeUnit.SECONDS)).isTrue();
-                blockPolicy("late");
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            var original = pool.submit(() -> mvc.perform(get("/r/{code}", code)).andReturn());
+            assertThat(readFinished.await(5, TimeUnit.SECONDS)).isTrue();
+            blockPolicy("late");
 
-                var late = pool.submit(() -> mvc.perform(get("/r/{code}", code)));
-                // A new load can finish independently. A follower of the old load waits for release.
-                await().atMost(3, TimeUnit.SECONDS).until(() -> late.isDone() || coalesced.count() > before);
-                releaseRead.countDown();
-                original.get(5, TimeUnit.SECONDS);
-                late.get(5, TimeUnit.SECONDS)
-                        .andExpect(status().isGone())
-                        .andExpect(header().doesNotExist(HttpHeaders.LOCATION))
-                        .andExpect(jsonPath("$.code").value("SHORT_LINK_BLOCKED"));
-            } finally {
-                releaseRead.countDown();
-            }
+            var late = pool.submit(() -> mvc.perform(get("/r/{code}", code)));
+            // A new load can finish independently. A follower of the old load waits for release.
+            await().atMost(3, TimeUnit.SECONDS).until(() -> late.isDone() || coalesced.count() > before);
+            releaseRead.countDown();
+            original.get(5, TimeUnit.SECONDS);
+            late.get(5, TimeUnit.SECONDS)
+                    .andExpect(status().isGone())
+                    .andExpect(header().doesNotExist(HttpHeaders.LOCATION))
+                    .andExpect(jsonPath("$.code").value("SHORT_LINK_BLOCKED"));
         } finally {
+            releaseRead.countDown();
+            pool.shutdownNow();
             localRouteCache.evict(code);
         }
     }

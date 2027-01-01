@@ -82,7 +82,8 @@ class RouteSingleflightAndLimiterTest {
                 null, null, "default", "MARKETING", "camp-1"
         );
 
-        try (var pool = Executors.newFixedThreadPool(2)) {
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
             var leader = pool.submit(() -> singleflight.execute("Err00001", () -> {
                 entered.countDown();
                 awaitRelease(release);
@@ -90,15 +91,15 @@ class RouteSingleflightAndLimiterTest {
             }));
             assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
             var follower = pool.submit(() -> singleflight.execute("Err00001", () -> retry));
-            try {
-                awaitFollower(registry);
-            } finally {
-                release.countDown();
-            }
+            awaitFollower(registry);
+            release.countDown();
             assertThatThrownBy(() -> leader.get(5, TimeUnit.SECONDS))
                     .isInstanceOf(ExecutionException.class).hasCause(failure);
             assertThatThrownBy(() -> follower.get(5, TimeUnit.SECONDS))
                     .isInstanceOf(ExecutionException.class).hasCause(failure);
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
         }
         assertThat(singleflight.execute("Err00001", () -> retry)).isEqualTo(retry);
     }
