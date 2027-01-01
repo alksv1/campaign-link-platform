@@ -14,8 +14,10 @@ import org.springframework.core.annotation.Order;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.http.server.PathContainer;
 import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
+import org.springframework.web.util.ServletRequestPathUtils;
 import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
@@ -39,8 +41,27 @@ public class InternalTokenAuthFilter extends OncePerRequestFilter {
 
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
-        String path = extractApplicationPath(request);
-        return !(path.equals("/internal") || path.startsWith("/internal/"));
+        PathContainer path = ServletRequestPathUtils.parse(request).pathWithinApplication();
+        // A parent segment can bring us back to the root, where the internal API is mapped.
+        int depth = 0;
+        for (PathContainer.Element element : path.elements()) {
+            if (!(element instanceof PathContainer.PathSegment segment)) {
+                continue;
+            }
+            String value = segment.valueToMatch();
+            if (value.isEmpty() || ".".equals(value)) {
+                continue;
+            }
+            if ("..".equals(value)) {
+                depth = Math.max(0, depth - 1);
+                continue;
+            }
+            if (depth == 0 && "internal".equalsIgnoreCase(value)) {
+                return false;
+            }
+            depth++;
+        }
+        return true;
     }
 
     @Override
@@ -73,17 +94,5 @@ public class InternalTokenAuthFilter extends OncePerRequestFilter {
                 requestId
         );
         response.getWriter().write(objectMapper.writeValueAsString(body));
-    }
-
-    private static String extractApplicationPath(HttpServletRequest request) {
-        String uri = request.getRequestURI();
-        if (uri == null) {
-            return "";
-        }
-        String contextPath = request.getContextPath();
-        if (contextPath != null && !contextPath.isEmpty() && uri.startsWith(contextPath)) {
-            return uri.substring(contextPath.length());
-        }
-        return uri;
     }
 }

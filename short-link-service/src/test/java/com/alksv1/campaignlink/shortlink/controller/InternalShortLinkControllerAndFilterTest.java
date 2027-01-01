@@ -13,6 +13,8 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
+import java.net.URI;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.matchesPattern;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -68,7 +70,7 @@ class InternalShortLinkControllerAndFilterTest {
                 .andExpect(jsonPath("$.code").value("INTERNAL_AUTH_FAILED"));
 
         // Public endpoints MUST NOT be blocked by InternalTokenAuthFilter
-        mvc.perform(get("/r/NoSuch01"))
+        mvc.perform(get("/r/internal"))
                 .andExpect(status().isNotFound())
                 .andExpect(header().exists(InternalHeaders.REQUEST_ID))
                 .andExpect(jsonPath("$.code").value("SHORT_LINK_NOT_FOUND"));
@@ -87,6 +89,17 @@ class InternalShortLinkControllerAndFilterTest {
                 .andReturn();
         String responseRequestId = sanitized.getResponse().getHeader(InternalHeaders.REQUEST_ID);
         assertThat(responseRequestId).isNotBlank().doesNotContain("bad header");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "/internal;x=1/v1/links", "/%69nternal/v1/links", "/INTERNAL/v1/links",
+            "//internal/v1/links", "/r/../internal/v1/links", "/r/%2e%2e/%69nternal;x=1/v1/links"
+    })
+    void rejectsUnauthenticatedInternalPaths(String path) throws Exception {
+        mvc.perform(post(URI.create("http://localhost" + path)))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("INTERNAL_AUTH_FAILED"));
     }
 
     @Test

@@ -8,8 +8,10 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.server.ServerWebExchange;
 import org.springframework.web.server.WebFilter;
 import org.springframework.web.server.WebFilterChain;
+import org.springframework.web.util.UriUtils;
 import reactor.core.publisher.Mono;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.Objects;
@@ -56,7 +58,7 @@ public class InternalPathBlockGatewayFilter implements WebFilter, Ordered {
         }
         Deque<String> segments = new ArrayDeque<>();
         for (String rawSegment : path.split("/")) {
-            String segment = stripMatrixParams(rawSegment);
+            String segment = UriUtils.decode(stripMatrixParams(rawSegment), StandardCharsets.UTF_8);
             if (segment.isEmpty() || ".".equals(segment)) {
                 continue;
             }
