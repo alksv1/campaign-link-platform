@@ -1,13 +1,14 @@
-name: Benchmark
+name: Benchmark (historical monolith)
 
 on:
   workflow_dispatch:
     inputs:
       image_tag:
-        description: 'GHCR image tag (e.g. 0.1.0), or "local" to build from current branch Dockerfile'
+        description: 'Published monolith image for the legacy API and metrics'
         required: true
-        default: '0.1.0'
-        type: string
+        default: '0.6.0'
+        type: choice
+        options: ['0.1.0', '0.2.0', '0.3.0', '0.4.0', '0.5.0', '0.5.1', '0.6.0']
       scenario:
         description: 'Benchmark scenario preset to run'
         required: true
@@ -106,7 +107,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [ -z "${IMAGE_TAG}" ] || [[ ! "${IMAGE_TAG}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+          if [[ ! "$IMAGE_TAG" =~ ^0\.([1-6]\.0|5\.1)$ ]]; then
             echo "Invalid image_tag: ${IMAGE_TAG}" >&2
             exit 1
           fi
@@ -263,12 +264,8 @@ jobs:
             exit 1
           fi
 
-          if [ "${IMAGE_TAG}" = "local" ]; then
-            APP_IMAGE="campaign-link-platform:local"
-          else
-            REPO_LOWER="$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
-            APP_IMAGE="ghcr.io/${REPO_LOWER}:${IMAGE_TAG}"
-          fi
+          REPO_LOWER="${GITHUB_REPOSITORY,,}"
+          APP_IMAGE="ghcr.io/${REPO_LOWER}:${IMAGE_TAG}"
 
           SAFE_IMAGE_TAG="$(printf '%s' "${IMAGE_TAG}" | tr -c 'A-Za-z0-9._-' '-')"
 
@@ -318,7 +315,6 @@ jobs:
           wrk --version || true
 
       - name: Log in to GitHub Container Registry
-        if: inputs.image_tag != 'local'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -326,16 +322,9 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Pull target image from GHCR
-        if: inputs.image_tag != 'local'
         run: |
           set -euo pipefail
           docker pull "${APP_IMAGE}"
-
-      - name: Build local Docker image
-        if: inputs.image_tag == 'local'
-        run: |
-          set -euo pipefail
-          docker build -t campaign-link-platform:local .
 
       - name: Start benchmark stack and wait for app health
         run: |

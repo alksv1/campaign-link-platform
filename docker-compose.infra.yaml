@@ -1,20 +1,24 @@
 services:
   mysql:
     image: mysql:8.4
-    container_name: campaign-mysql
     command: ["--default-time-zone=+08:00"]
     environment:
       TZ: Asia/Shanghai
-      MYSQL_DATABASE: ${MYSQL_DATABASE:-campaign_link}
-      MYSQL_USER: ${MYSQL_USER:-campaign}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-campaign_pass}
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root_pass}
+      MYSQL_ROOT_HOST: localhost
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-dev-root-change-me}
+      SHORT_DB_PASSWORD: ${SHORT_DB_PASSWORD:-dev-short-change-me}
+      CAMPAIGN_DB_PASSWORD: ${CAMPAIGN_DB_PASSWORD:-dev-campaign-change-me}
     ports:
       - "127.0.0.1:3306:3306"
     volumes:
-      - ./docker/mysql:/var/lib/mysql
+      - mysql-data:/var/lib/mysql
+      - ./docker/mysql/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", 'MYSQL_PWD="$$MYSQL_PASSWORD" mysqladmin ping -h 127.0.0.1 -u"$$MYSQL_USER" --silent']
+      test:
+        - CMD-SHELL
+        - >-
+          MYSQL_PWD="$$SHORT_DB_PASSWORD" mysql -h127.0.0.1 -ushortlink short_link_db -e 'SELECT 1' &&
+          MYSQL_PWD="$$CAMPAIGN_DB_PASSWORD" mysql -h127.0.0.1 -ucampaign campaign_db -e 'SELECT 1'
       interval: 5s
       timeout: 5s
       retries: 24
@@ -22,7 +26,9 @@ services:
 
   redis:
     image: redis:7.4-alpine
-    container_name: campaign-redis
+    command: redis-server --appendonly yes
+    volumes:
+      - redis-data:/data
     ports:
       - "127.0.0.1:6379:6379"
     healthcheck:
@@ -30,3 +36,7 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+volumes:
+  mysql-data:
+  redis-data:

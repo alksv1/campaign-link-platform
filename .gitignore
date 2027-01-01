@@ -6,7 +6,8 @@ target/
 
 ### Local configuration and MySQL data ###
 /.env
-/docker/mysql/
+/docker/mysql/*
+!/docker/mysql/init/
 
 ### STS ###
 .apt_generated

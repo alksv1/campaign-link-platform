@@ -5,7 +5,7 @@
 .github
 
 # Maven build outputs
-target/
+**/target/
 
 # Local secrets & runtime data
 .env

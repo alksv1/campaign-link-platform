@@ -1,6 +1,6 @@
 # CampaignLink Platform 性能压测指南
 
-本目录记录 `campaign-link-platform` 的可复现性能压测方案、固定控制变量、触发方式及历史版本性能演进对照表。
+本目录记录 `v0.1.0` 至 `v0.6.0` 单体版本的压测方法与结果。`scripts/bench/` 依赖旧版 API、指标和容器名，仅适用于已发布的单体镜像。
 
 ---
 
@@ -129,9 +129,9 @@
 
 ### 1. GitHub Actions 页面手动触发
 
-1. 打开仓库的 **Actions** → 选择左侧 **Benchmark** 工作流；
+1. 打开仓库的 **Actions** → 选择左侧 **Benchmark (historical monolith)** 工作流；
 2. 点击 **Run workflow**，按需选择分支与参数：
-   - `image_tag`：填写 GHCR 已发布标签（如 `0.1.0`、`0.2.0`、`0.3.0`、`0.4.0`、`0.5.0`、`0.6.0`），或填 `local` 基于当前分支 `Dockerfile` 本地构建；
+   - `image_tag`：填写 GHCR 已发布标签（如 `0.1.0`、`0.2.0`、`0.3.0`、`0.4.0`、`0.5.0`、`0.6.0`），默认 `0.6.0`；
    - `scenario`：`baseline` / `uniform` / `hotkey` / `zipf` / `penetration` / `breakdown` / `all` / `redis-outage` / `mq-outage` / `ban-purge`；
    - `cache_profile`：`default` / `sync-stats` / `async-direct` / `mq-fault-drill` / `l2-only` / `l2-protected` / `l1-l2-unprotected` / `mysql-only` / `bloom-off` / `logical-expire-off` / `fault-drill`（默认 `default`）；
    - `connections`（默认 `100`）、`threads`（默认 `4`）、`warmup_seconds`（默认 `10`）、`duration_seconds`（默认 `30`；`redis-outage` / `mq-outage` 推荐 `35`–`40`，`zipf` 长窗档推荐 `60`）、`link_count`（默认 `1000`）；
@@ -140,7 +140,7 @@
 
 ### 2. 使用 `gh` CLI 触发 `v0.2.0` A/B 对照矩阵
 
-示例 1：使用 `v0.2.0`（或 `image_tag=local`）运行完整默认配置全量 4 场景：
+示例 1：使用 `v0.2.0`运行完整默认配置全量 4 场景：
 
 ```bash
 gh workflow run benchmark.yml \
@@ -200,19 +200,7 @@ gh workflow run benchmark.yml \
   -f cache_profile=default
 ```
 
-示例 4：测试当前分支未发布代码（`image_tag=local`）：
-
-```bash
-gh workflow run benchmark.yml \
-  --ref <your-branch> \
-  -f image_tag=local \
-  -f scenario=all \
-  -f cache_profile=default
-```
-
 ### 3. 使用 `gh` CLI 触发 `v0.3.0` 比较与故障演练矩阵
-
-> 以下命令用于发布或预演 `v0.3.0` 时采集对比数据（在正式打标 `0.3.0` 前可将 `-f image_tag=0.3.0` 替换为 `-f image_tag=local --ref main`）：
 
 ```bash
 # 实验 1（防穿透 A/B 对照）：penetration 场景关闭 vs 开启 Redis BitMap 布隆过滤器
