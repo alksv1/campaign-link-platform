@@ -171,13 +171,16 @@ public class RedirectServiceImpl implements RedirectService {
     }
 
     private RouteSnapshot loadFromL2OrDatabase(String shortCode) {
+        long localGeneration = localRouteCache.currentInvalidationGeneration(shortCode);
+
         Optional<RouteSnapshot> cached = redisRouteCache.get(shortCode);
         if (cached.isPresent()) {
             RouteSnapshot snapshot = cached.get();
-            localRouteCache.put(snapshot);
+            localRouteCache.putIfUnchanged(snapshot, localGeneration);
             return snapshot;
         }
 
+        long redisInvalidationVersion = redisRouteCache.currentInvalidationVersion(shortCode);
         RouteSnapshot snapshot = routeDbBacksourceLimiter.execute(
                 shortCode,
                 () -> routeSnapshotMapper.selectByShortCode(shortCode)
@@ -186,8 +189,15 @@ public class RedirectServiceImpl implements RedirectService {
             throw new TrackingLinkNotFoundException(shortCode);
         }
 
-        redisRouteCache.put(snapshot);
-        localRouteCache.put(snapshot);
+        if (localRouteCache.currentInvalidationGeneration(shortCode) != localGeneration) {
+            localRouteCache.putIfUnchanged(snapshot, localGeneration);
+            return snapshot;
+        }
+
+        if (redisRouteCache.putIfUnchanged(snapshot, redisInvalidationVersion)
+                != RedisRouteCache.BackfillStatus.SKIPPED_STALE) {
+            localRouteCache.putIfUnchanged(snapshot, localGeneration);
+        }
         return snapshot;
     }
 

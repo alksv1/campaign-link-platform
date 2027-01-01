@@ -16,9 +16,9 @@
   - 为活动生成 8 位区分大小写的 Base62 短码（SHA-256 + 唯一索引冲突重试），校验并规范化 `http/https` 目标地址；
   - 支持按 ID、活动分页与短码查询，以及独立状态切换（`DRAFT / ACTIVE / PAUSED / DISABLED`）；新建短链提交后同步增量写入 Redis BitMap 布隆过滤器。
 - **HTTP 302 短链跳转与保护链路（Redirect）**：
-  - **L1 本地缓存（`LocalRouteCache`）**：有界 Caffeine 缓存（默认 `max-size=10000`），支持逻辑过期（默认 `30s` + `0–5s` 抖动）与物理保留期（默认 `330s`）。逻辑过期后返回现有快照并提交有界后台线程池异步刷新；在 Redis 故障熔断期间直接复用未物理过期的陈旧条目兜底；
+  - **L1 本地缓存（`LocalRouteCache`）**：有界 Caffeine 缓存（默认 `max-size=10000`），支持逻辑过期（默认 `30s` + `0–5s` 抖动）、物理保留期（默认 `330s`）与 256 分片失效代数回填保护。逻辑过期后返回现有快照并提交有界后台线程池异步刷新；在 Redis 故障熔断期间直接复用未物理过期的陈旧条目兜底；
   - **防缓存穿透（`RouteBloomFilter`）**：基于共享 Redis BitMap + Lua 脚本（默认 `expected-insertions=1000000`、`fpp=0.01`，使用 `ThreadLocal<MessageDigest>` 计算 SHA-256 双重哈希）。不存在的短码按概率边界（约 `1 - fpp`）在过滤器层直接返回 `404`；过滤器未就绪、位图缺失、熔断打开或 Redis 异常时一律 fail-open 放行至下游查询，并在后台按周期尝试重新预热恢复；
-  - **并发合并与 L2 缓存（`RouteSingleflight` + `RedisRouteCache`）**：同 JVM 内对同一短码的并发未命中通过 `RouteSingleflight` 合并回源；L2 Redis 缓存使用简单 `GET` / 带随机抖动 TTL 的 `SET`（默认 `300s + 0–60s`）/ `DEL`；
+  - **并发合并与 L2 缓存（`RouteSingleflight` + `RedisRouteCache`）**：同 JVM 内对同一短码的并发未命中通过 `RouteSingleflight` 合并回源；L2 Redis 使用同槽位 `{shortCode}` Hash-Tag 键（`cl:route:{shortCode}` 与失效计数器 `cl:route:inv:{shortCode}`），正常读走单次 `GET`，写失效通过 Lua 原子删除快照并递增失效版本，冷回源回填通过 Lua 校验版本未变化后带随机抖动 TTL（默认 `300s + 0–60s`）写入；
   - **Redis 熔断器（`RedisCircuitBreaker`）**：基于 `resilience4j-circuitbreaker` 封装，配合 Lettuce 短命令超时（默认 `100ms`），在连续失败达阈值（默认 `5` 次）后打开熔断器（默认冷却 `10s`），冷却期内短路 Redis 访问并在窗口到期后执行有界半开探测（默认 `2` 次，全部成功恢复 `CLOSED`，任意探测失败立即重开 `OPEN`）；
   - **MySQL 回源并发限流（`RouteDbBacksourceLimiter`）**：基于非公平 `Semaphore` 仅包裹真实 MySQL 查询（默认最大并发 `20`、等待超时 `20ms`），超限时快速返回 `503 Service Unavailable`（`Retry-After` + `Cache-Control: no-store`）；
   - **状态校验与响应头**：校验通过后对 `GET` 请求同步调用非阻塞异步点击入队，再返回 `302 Found`、`Location`（ASCII URI）与 `Cache-Control: no-store`；不存在返回 `404`；短链/活动非 `ACTIVE`、活动已封禁（`CAMPAIGN_BLOCKED`）或不在有效时间窗内返回 `410 Gone`（`Cache-Control: no-store`）；404 / 410 / 503 与 `HEAD` 请求不记点击。
@@ -168,7 +168,7 @@ MYSQL_PASSWORD=campaign_pass ./mvnw spring-boot:run
 ## 架构边界与运行约束
 
 - **布隆过滤器概率与容量边界**：`RouteBloomFilter` 按配置 `expected-insertions` 与 `fpp=0.01` 分配 Redis BitMap，存在约 1% 的假阳性率（假阳性会放行至下游缓存与数据库核验，不会误杀合法短链）；标准布隆过滤器不支持按键删除，且在未完成预热、位图缺失或 Redis 熔断期间以 fail-open 模式放行。
-- **跨实例缓存失效与 Cache-Aside 边界**：写事务提交后按「删 L2 -> 删 L1 -> Redis Pub/Sub（`cl:route:invalidate`）广播」清理缓存；Pub/Sub 监听容器启动采用 fail-open 策略，Redis 不可达时不阻断应用启动并在后台重连。在并发读回源与写失效交错的窄窗口内，或网络分区导致 Pub/Sub 广播丢失时，缓存条目按 L1（默认 30s 逻辑 TTL）与 L2 TTL 最终收敛。
+- **跨实例缓存失效与并发回填保护边界**：写事务提交后按「删 L2 并原子递增失效版本 -> 删本机 L1 并推进分片代数 -> Redis Pub/Sub（`cl:route:invalidate`）广播」清理缓存；读回源路径通过 `LocalRouteCache` 256 分片失效代数与 `RedisRouteCache` 同槽位 `{shortCode}` 失效计数器（`cl:route:inv:{shortCode}`）+ Lua 条件回填，防止并发读回源将失效前的旧快照写回 L1/L2。Pub/Sub 监听容器启动采用 fail-open 策略，Redis 不可达时不阻断应用启动并在后台重连；当 Redis 故障/熔断期间无法读取或推进共享失效版本，或网络分区导致跨实例 Pub/Sub 广播丢失时，缓存条目按 L1（默认 30s 逻辑 TTL）与 L2 TTL 最终收敛。
 - **异步点击统计生产者与消费者可靠性边界**：
   - **生产者侧（Best-Effort）**：302 热路径优先保障跳转延迟，当进程遭遇 `SIGKILL`/断电、内存队列满载或进入 `SHEDDING` 过载保护态时，未落盘的点击事件会被主动丢弃；`STATS_ROCKETMQ_ENABLED=false`（直连模式）下遇到瞬时 DB 故障也会丢弃当前批次以维持后台线程运行；
   - **消费者侧（At-Least-Once + 幂等去重）**：RocketMQ 模式下已成功投递至 Broker 的批次由消费者按 `click_batch_dedup` 单事务去重落库；首条消息落库失败返回 `RECONSUME_LATER` 整批重投，批次中间失败时设置 `ackIndex = index - 1` 并返回 `CONSUME_SUCCESS` 仅重投失败位置及后续消息，避免重复累加。

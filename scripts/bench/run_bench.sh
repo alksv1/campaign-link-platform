@@ -1311,7 +1311,7 @@ run_breakdown_invalidator() {
         local redis_keys=()
         local code
         for code in "${targets[@]}"; do
-          redis_keys+=("cl:route:${code}")
+          redis_keys+=("cl:route:{${code}}" "cl:route:${code}")
         done
         if docker compose -f "${COMPOSE_FILE}" exec -T redis redis-cli DEL "${redis_keys[@]}" >/dev/null 2>&1; then
           full_waves=$(( full_waves + 1 ))

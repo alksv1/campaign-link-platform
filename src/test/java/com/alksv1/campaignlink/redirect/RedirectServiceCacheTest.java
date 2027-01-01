@@ -49,6 +49,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.lenient;
@@ -122,6 +123,7 @@ class RedirectServiceCacheTest {
         ));
         verifyNoInteractions(routeBloomFilter, redisRouteCache, routeSnapshotMapper);
         verify(localRouteCache, never()).put(any());
+        verify(localRouteCache, never()).putIfUnchanged(any(), anyLong());
     }
 
     @ParameterizedTest
@@ -179,7 +181,8 @@ class RedirectServiceCacheTest {
         RedirectTarget target = redirectService.resolve("L2Hit001");
 
         assertThat(target.targetUrl()).isEqualTo("https://example.com/target/L2Hit001");
-        verify(localRouteCache).put(fromL2);
+        verify(localRouteCache).putIfUnchanged(fromL2, 0L);
+        verify(redisRouteCache, never()).currentInvalidationVersion(anyString());
         verifyNoInteractions(routeSnapshotMapper);
     }
 
@@ -193,11 +196,58 @@ class RedirectServiceCacheTest {
         RedirectTarget target = redirectService.resolve("DbHit001");
 
         assertThat(target.targetUrl()).isEqualTo("https://example.com/target/DbHit001");
-        InOrder order = inOrder(redisRouteCache, routeSnapshotMapper, localRouteCache);
+        InOrder order = inOrder(localRouteCache, redisRouteCache, routeSnapshotMapper);
+        order.verify(localRouteCache).currentInvalidationGeneration("DbHit001");
         order.verify(redisRouteCache).get("DbHit001");
+        order.verify(redisRouteCache).currentInvalidationVersion("DbHit001");
         order.verify(routeSnapshotMapper).selectByShortCode("DbHit001");
-        order.verify(redisRouteCache).put(fromDb);
-        order.verify(localRouteCache).put(fromDb);
+        order.verify(redisRouteCache).putIfUnchanged(fromDb, 0L);
+        order.verify(localRouteCache).putIfUnchanged(fromDb, 0L);
+    }
+
+    @Test
+    void skipsL1BackfillWhenEvictionRacesWithL2HitOrWhenL2DetectsCrossInstanceInvalidation() {
+        AtomicLong tickerNanos = new AtomicLong(0L);
+        LocalRouteCache realL1 = new LocalRouteCache(
+                new L1RouteCacheProperties(true, 100, 30, true, 300, 0, 4, 256),
+                meterRegistry,
+                tickerNanos::get,
+                max -> 0L
+        );
+        RedirectService service = RedirectServiceTestSupport.builder()
+                .routeSnapshotMapper(routeSnapshotMapper)
+                .localRouteCache(realL1)
+                .routeBloomFilter(routeBloomFilter)
+                .redisRouteCache(redisRouteCache)
+                .routeSingleflight(singleflight)
+                .routeDbBacksourceLimiter(dbBacksourceLimiter)
+                .redisCircuitBreaker(circuitBreaker)
+                .l1RefreshExecutor(Runnable::run)
+                .meterRegistry(meterRegistry)
+                .clock(FIXED_CLOCK)
+                .build();
+
+        // 1. L2 hit races with local L1 eviction -> skips L1 write without extra Redis version lookup
+        RouteSnapshot l2Snapshot = sampleSnapshot("RaceL201", "ACTIVE", "ACTIVE");
+        when(redisRouteCache.get("RaceL201")).thenAnswer(inv -> {
+            realL1.evict("RaceL201");
+            return Optional.of(l2Snapshot);
+        });
+        assertThat(service.resolve("RaceL201").targetUrl()).isEqualTo("https://example.com/target/RaceL201");
+        assertThat(realL1.lookup("RaceL201").status()).isEqualTo(LocalRouteCache.LookupStatus.MISS);
+        verify(redisRouteCache, never()).currentInvalidationVersion("RaceL201");
+        assertThat(meterRegistry.get(LocalRouteCache.BACKFILL_SKIPPED_METRIC).counter().count()).isEqualTo(1.0);
+
+        // 2. DB miss where Redis conditional put detects cross-instance invalidation -> skips L1 too
+        RouteSnapshot staleDb = sampleSnapshot("CrossI01", "ACTIVE", "ACTIVE");
+        when(redisRouteCache.get("CrossI01")).thenReturn(Optional.empty());
+        when(redisRouteCache.currentInvalidationVersion("CrossI01")).thenReturn(0L);
+        when(routeSnapshotMapper.selectByShortCode("CrossI01")).thenReturn(staleDb);
+        when(redisRouteCache.putIfUnchanged(staleDb, 0L))
+                .thenReturn(RedisRouteCache.BackfillStatus.SKIPPED_STALE);
+
+        assertThat(service.resolve("CrossI01").targetUrl()).isEqualTo("https://example.com/target/CrossI01");
+        assertThat(realL1.lookup("CrossI01").status()).isEqualTo(LocalRouteCache.LookupStatus.MISS);
     }
 
     @Test
@@ -231,7 +281,7 @@ class RedirectServiceCacheTest {
                 .isInstanceOf(RedirectUnavailableException.class)
                 .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo("CAMPAIGN_BLOCKED"));
 
-        verify(redisRouteCache).put(blockedDb);
+        verify(redisRouteCache).putIfUnchanged(blockedDb, 0L);
         assertThat(realL1.lookup("Blk00001").status()).isEqualTo(LocalRouteCache.LookupStatus.FRESH_HIT);
         assertThat(realL1.lookup("Blk00001").snapshot().campaignStatus()).isEqualTo("BLOCKED");
 
@@ -274,7 +324,7 @@ class RedirectServiceCacheTest {
 
         RedirectTarget staleTarget = service.resolve("BlkRef01");
         assertThat(staleTarget.targetUrl()).isEqualTo("https://example.com/target/BlkRef01");
-        verify(redisRouteCache).put(blockedDb);
+        verify(redisRouteCache).putIfUnchanged(blockedDb, 0L);
         assertThat(realL1.lookup("BlkRef01").status()).isEqualTo(LocalRouteCache.LookupStatus.FRESH_HIT);
         assertThat(realL1.lookup("BlkRef01").snapshot().campaignStatus()).isEqualTo("BLOCKED");
         assertThat(refreshMetric("success")).isEqualTo(1.0);
@@ -353,7 +403,7 @@ class RedirectServiceCacheTest {
         // 1. Synchronous executor -> refresh succeeds
         RedirectTarget immediate = redirectService.resolve("Ref00001");
         assertThat(immediate.targetUrl()).isEqualTo("https://example.com/target/Ref00001");
-        verify(localRouteCache).put(fresh);
+        verify(localRouteCache).putIfUnchanged(fresh, 0L);
         assertThat(refreshMetric("success")).isEqualTo(1.0);
 
         // 2. Rejected executor -> rejected_queue_full counter increments, 302 still returned
