@@ -119,6 +119,7 @@ SERVER_PORT=8082 MYSQL_USER=campaign MYSQL_PASSWORD="$CAMPAIGN_DB_PASSWORD" \
   SPRING_DATASOURCE_URL="$db/campaign_db?$options" \
   SPRING_DATA_REDIS_HOST=127.0.0.1 SPRING_DATA_REDIS_PORT=6379 \
   SHORT_LINK_BASE_URL=lb://short-link-service \
+  CAMPAIGN_ADMIN_ENABLED="${CAMPAIGN_ADMIN_ENABLED:-true}" \
   LOADBALANCER_CACHE_TTL=2s \
   NACOS_DISCOVERY_ENABLED=true NACOS_SERVER_ADDR=127.0.0.1:8848 NACOS_REGISTER_IP=127.0.0.1 \
   java -jar dist/campaign/*.jar >gateway-campaign.log 2>&1 &
@@ -130,6 +131,7 @@ SERVER_PORT=8080 \
   SPRING_DATA_REDIS_HOST=127.0.0.1 SPRING_DATA_REDIS_PORT=6379 \
   GATEWAY_SHORT_LINK_URI=lb://short-link-service \
   GATEWAY_CAMPAIGN_URI=lb://campaign-service \
+  MANAGEMENT_ENDPOINTS_INCLUDE="${MANAGEMENT_ENDPOINTS_INCLUDE:-health,metrics,prometheus}" \
   LOADBALANCER_CACHE_TTL=2s \
   NACOS_DISCOVERY_ENABLED=true NACOS_SERVER_ADDR=127.0.0.1:8848 NACOS_REGISTER_IP=127.0.0.1 \
   java -jar dist/gateway/*.jar >gateway.log 2>&1 &
@@ -138,7 +140,8 @@ ready_gateway "$gateway" "$gateway_pid"
 
 http -f "$gateway/actuator/health/liveness" | jq -e '.status == "UP"' >/dev/null
 http -f "$gateway/actuator/health/readiness" | jq -e '.status == "UP"' >/dev/null
-http -f "$gateway/actuator/prometheus" | grep -q 'jvm_'
+http -f -o "$tmp/prom" "$gateway/actuator/prometheus"
+grep -q 'jvm_' "$tmp/prom"
 
 wait_nacos_instances short-link-service 2
 wait_nacos_instances campaign-service 1
@@ -155,7 +158,7 @@ tr -d '\r' <"$tmp/headers" | grep -Fxi 'X-Request-Id: gw-smoke-sec-1' >/dev/null
 
 [[ $(http -D "$tmp/headers" -o "$tmp/body" -w '%{http_code}' "$api/campaigns") == 401 ]]
 jq -e '.code == "UNAUTHORIZED"' "$tmp/body" >/dev/null
-tr -d '\r' <"$tmp/headers" | grep -Eiq '^X-Request-Id:[[:space:]]+[^[:space:]]+'
+tr -d '\r' <"$tmp/headers" | grep -Ei '^X-Request-Id:[[:space:]]+[^[:space:]]+' >/dev/null
 
 [[ $(http -X POST -o "$tmp/body" -w '%{http_code}' "$api/auth/login/evil") == 401 ]]
 jq -e '.code == "UNAUTHORIZED"' "$tmp/body" >/dev/null
@@ -191,8 +194,8 @@ redirect_check() {
   local base=$1 ua=$2 expected_loc=$3
   [[ $(http -A "$ua" -o /dev/null -D "$tmp/headers" -w '%{http_code}' "$base/r/$first") == 302 ]]
   tr -d '\r' <"$tmp/headers" | grep -Fxi "Location: $expected_loc" >/dev/null
-  tr -d '\r' <"$tmp/headers" | grep -iq '^Cache-Control:.*no-store'
-  tr -d '\r' <"$tmp/headers" | grep -Eiq '^X-Request-Id:[[:space:]]+[^[:space:]]+'
+  tr -d '\r' <"$tmp/headers" | grep -i '^Cache-Control:.*no-store' >/dev/null
+  tr -d '\r' <"$tmp/headers" | grep -Ei '^X-Request-Id:[[:space:]]+[^[:space:]]+' >/dev/null
 }
 
 mobile='Mozilla/5.0 iPhone Mobile MicroMessenger/8.0'

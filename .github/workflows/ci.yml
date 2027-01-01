@@ -334,6 +334,7 @@ jobs:
           CAMPAIGN_POLICY_SYNC_MODE: rocketmq
           CAMPAIGN_STATS_ROCKETMQ_ENABLED: "true"
           ROCKETMQ_NAMESRV_ADDR: "127.0.0.1:9876"
+          CAMPAIGN_ADMIN_ENABLED: "true"
           CAMPAIGN_ADMIN_USERNAME: smoke-admin
           CAMPAIGN_ADMIN_PASSWORD: ci-smoke-password
           CAMPAIGN_JWT_SECRET: ci-smoke-only-secret-for-campaign-service
@@ -351,9 +352,11 @@ jobs:
           CAMPAIGN_POLICY_SYNC_MODE: rocketmq
           CAMPAIGN_STATS_ROCKETMQ_ENABLED: "true"
           ROCKETMQ_NAMESRV_ADDR: "127.0.0.1:9876"
+          CAMPAIGN_ADMIN_ENABLED: "true"
           CAMPAIGN_ADMIN_USERNAME: smoke-admin
           CAMPAIGN_ADMIN_PASSWORD: ci-smoke-password
           CAMPAIGN_JWT_SECRET: ci-smoke-only-secret-for-campaign-service
+          MANAGEMENT_ENDPOINTS_INCLUDE: "health,metrics,prometheus"
           MANAGEMENT_HEALTH_SHOW_DETAILS: always
           MANAGEMENT_ENDPOINT_HEALTH_SHOW_DETAILS: always
           SHORT_DB_PASSWORD: ci_shortlink_password

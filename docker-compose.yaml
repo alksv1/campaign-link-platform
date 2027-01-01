@@ -213,6 +213,7 @@ services:
     environment:
       <<: *discovery-and-redis
       CAMPAIGN_JWT_SECRET: ${JWT_SECRET:-dev-only-change-this-signing-secret-before-deployment}
+      MANAGEMENT_ENDPOINTS_INCLUDE: ${GATEWAY_MANAGEMENT_ENDPOINTS_INCLUDE:-health,metrics,prometheus}
 
   prometheus:
     image: prom/prometheus:v3.5.0
