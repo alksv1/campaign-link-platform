@@ -3,6 +3,8 @@ package com.alksv1.campaignlink.campaign;
 import com.alksv1.campaignlink.campaign.auth.AdminMapper;
 import com.alksv1.campaignlink.campaign.link.CampaignLink;
 import com.alksv1.campaignlink.campaign.link.CampaignLinkService;
+import com.alksv1.campaignlink.campaign.link.LinkBindings;
+import com.alksv1.campaignlink.campaign.link.LinkMapper;
 import com.alksv1.campaignlink.campaign.link.ShortLinkInternalClient;
 import com.alksv1.campaignlink.campaign.management.Campaign;
 import com.alksv1.campaignlink.campaign.management.CampaignService;
@@ -63,6 +65,7 @@ class CampaignIntegrationTest {
     @Autowired JdbcTemplate jdbc;
     @Autowired CampaignService campaigns;
     @Autowired CampaignLinkService links;
+    @Autowired LinkMapper linkMapper;
     @Autowired ClickStatsService stats;
     @Autowired JwtTokenCodec codec;
     @Autowired OutboxRelayScheduler relay;
@@ -95,8 +98,8 @@ class CampaignIntegrationTest {
     private ShortLinkResponse remote(CreateShortLinkRequest request, String code) {
         assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
         return new ShortLinkResponse(1L, request.requestId(), code, request.targetUrl(), request.status(),
-                ShortLinkPolicyStatus.NORMAL, request.validFrom(), request.validUntil(), request.appId(),
-                request.bizType(), request.bizId(), 0, START, START);
+                request.policyStatus(), request.validFrom(), request.validUntil(), request.appId(),
+                request.bizType(), request.bizId(), request.syncVersion(), START, START);
     }
 
     @Test
@@ -131,8 +134,12 @@ class CampaignIntegrationTest {
         mvc.perform(post(API + "/" + id + "/block").header("Authorization", auth))
                 .andExpect(jsonPath("$.data.syncVersion").value(1));
         assertThat(campaigns.setBlocked(id, true).syncVersion()).isOne();
-        assertThat(campaigns.update(id, input(Campaign.Status.PAUSED)).syncVersion()).isOne();
-        assertThat(campaigns.update(id, input(BLOCKED)).syncVersion()).isOne();
+        mvc.perform(put(API + "/" + id).header("Authorization", auth).contentType("application/json")
+                        .content("""
+                                {"name":"bypass","status":"ACTIVE"}
+                                """))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("CAMPAIGN_CONFLICT"));
+        assertThat(campaigns.find(id).status()).isEqualTo(BLOCKED);
         mvc.perform(post(API + "/" + id + "/unblock").header("Authorization", auth))
                 .andExpect(jsonPath("$.data.syncVersion").value(2));
         assertThat(campaigns.update(id, new Campaign.Input("open", null, ACTIVE, null, null)).syncVersion())
@@ -140,7 +147,11 @@ class CampaignIntegrationTest {
         assertThat(metrics.get("campaign.outbox.pending").gauge().value()).isEqualTo(3);
         relay.poll();
         verify(client).sync(new BatchSyncPolicyRequest("default", "MARKETING", Long.toString(id), 1L,
-                ShortLinkPolicyStatus.BLOCKED, START, START.plusDays(10), true));
+                ShortLinkPolicyStatus.BLOCKED, START, START.plusDays(10), false));
+        verify(client).sync(new BatchSyncPolicyRequest("default", "MARKETING", Long.toString(id), 2L,
+                ShortLinkPolicyStatus.NORMAL, START, START.plusDays(10), false));
+        verify(client).sync(new BatchSyncPolicyRequest("default", "MARKETING", Long.toString(id), 3L,
+                ShortLinkPolicyStatus.NORMAL, null, null, true));
         verify(client, times(3)).sync(any());
         assertThat(metrics.get("campaign.outbox.pending").gauge().value()).isZero();
     }
@@ -179,6 +190,41 @@ class CampaignIntegrationTest {
         verify(client, times(2)).sync(any());
         assertThat(metrics.get("campaign.outbox.dead").gauge().value()).isOne();
         assertThat(jdbc.queryForObject("SELECT retry_count FROM outbox_event", Integer.class)).isEqualTo(2);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = Campaign.Status.class, names = {"DRAFT", "PAUSED"})
+    void createsLinksWithCurrentCampaignPolicyAndVersion(Campaign.Status status) {
+        campaigns.update(id, input(status));
+        when(client.create(any())).thenAnswer(i -> remote(i.getArgument(0), CODE));
+
+        links.create(id, "key", INPUT);
+
+        verify(client).create(new CreateShortLinkRequest("key", "default", "MARKETING", Long.toString(id),
+                URL, START, START.plusDays(10), ShortLinkStatus.ACTIVE, ShortLinkPolicyStatus.BLOCKED, 1L));
+        assertThat(campaigns.find(id).syncVersion()).isOne();
+        relay.poll();
+        verify(client).sync(new BatchSyncPolicyRequest("default", "MARKETING", Long.toString(id), 1L,
+                ShortLinkPolicyStatus.BLOCKED, START, START.plusDays(10), false));
+    }
+
+    @Test
+    void returnsCommittedRetryInsteadOfDisablingItAfterTransactionFailure() {
+        when(client.create(any())).thenAnswer(i -> remote(i.getArgument(0), CODE));
+        var failedTransaction = mock(TransactionTemplate.class);
+        when(failedTransaction.execute(any())).thenAnswer(invocation -> {
+            // Commit the competing request before the first caller observes its failure.
+            links.create(id, "race", INPUT);
+            throw new IllegalStateException("transaction failed");
+        });
+        var first = new CampaignLinkService(campaigns, linkMapper, client, failedTransaction,
+                new LinkBindings(linkMapper), "default");
+
+        var winner = first.create(id, "race", INPUT);
+
+        assertThat(links.list(id)).containsExactly(winner);
+        assertThat(winner.status()).isEqualTo(ShortLinkStatus.ACTIVE);
+        verify(client, never()).updateStatus(any(), any());
     }
 
     @ParameterizedTest

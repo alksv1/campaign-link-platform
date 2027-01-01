@@ -61,14 +61,19 @@ class CommonContractsTest {
         );
         assertThat(defaultsReq.resolvedAppId()).isEqualTo("default");
         assertThat(defaultsReq.resolvedStatus()).isEqualTo(ShortLinkStatus.ACTIVE);
+        assertThat(defaultsReq.policyStatus()).isEqualTo(ShortLinkPolicyStatus.NORMAL);
+        assertThat(defaultsReq.syncVersion()).isZero();
         assertThat(defaultsReq.isTargetUrlValid()).isTrue();
         assertThat(defaultsReq.isValidWindow()).isTrue();
 
         CreateShortLinkRequest customReq = new CreateShortLinkRequest(
-                "req-2", " tenantA ", "MARKETING", "camp-1", "javascript:alert(1)", end, start, ShortLinkStatus.DISABLED
+                "req-2", " tenantA ", "MARKETING", "camp-1", "javascript:alert(1)", end, start,
+                ShortLinkStatus.DISABLED, ShortLinkPolicyStatus.BLOCKED, 2L
         );
         assertThat(customReq.resolvedAppId()).isEqualTo("tenantA");
         assertThat(customReq.resolvedStatus()).isEqualTo(ShortLinkStatus.DISABLED);
+        assertThat(customReq.policyStatus()).isEqualTo(ShortLinkPolicyStatus.BLOCKED);
+        assertThat(customReq.syncVersion()).isEqualTo(2L);
         assertThat(customReq.isTargetUrlValid()).isFalse();
         assertThat(customReq.isValidWindow()).isFalse();
 

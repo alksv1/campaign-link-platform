@@ -48,6 +48,9 @@ public class CampaignService {
     @Transactional
     public Campaign update(long id, Campaign.Input input) {
         Campaign previous = lock(id);
+        if (previous.status() == Campaign.Status.BLOCKED) {
+            throw new ApiException(ErrorCode.CAMPAIGN_CONFLICT);
+        }
         mapper.update(id, input);
         return syncIfChanged(previous);
     }
@@ -64,18 +67,19 @@ public class CampaignService {
 
     private Campaign syncIfChanged(Campaign previous) {
         Campaign current = find(previous.id());
-        if (current.policy() != previous.policy() || current.windowChanged(previous)) {
-            return sync(current);
+        boolean windowChanged = current.windowChanged(previous);
+        if (current.policy() != previous.policy() || windowChanged) {
+            return sync(current, windowChanged);
         }
         return current;
     }
 
     // The caller holds the campaign row lock until both writes commit.
     @Transactional(propagation = Propagation.MANDATORY)
-    public Campaign sync(Campaign current) {
+    public Campaign sync(Campaign current, boolean updateWindow) {
         mapper.incrementVersion(current.id());
         Campaign versioned = find(current.id());
-        outbox.enqueue(versioned);
+        outbox.enqueue(versioned, updateWindow);
         return versioned;
     }
 }

@@ -2,6 +2,7 @@ package com.alksv1.campaignlink.common.contract.shortlink;
 
 import com.alksv1.campaignlink.common.util.TargetUrlValidator;
 import jakarta.validation.constraints.AssertTrue;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
 
@@ -15,9 +16,21 @@ public record CreateShortLinkRequest(
         @NotBlank @Size(max = TargetUrlValidator.MAX_LENGTH) String targetUrl,
         LocalDateTime validFrom,
         LocalDateTime validUntil,
-        ShortLinkStatus status
+        ShortLinkStatus status,
+        ShortLinkPolicyStatus policyStatus,
+        @Min(0) Long syncVersion
 ) {
     public static final String DEFAULT_APP_ID = "default";
+
+    public CreateShortLinkRequest {
+        policyStatus = policyStatus == null ? ShortLinkPolicyStatus.NORMAL : policyStatus;
+        syncVersion = syncVersion == null ? 0L : syncVersion;
+    }
+
+    public CreateShortLinkRequest(String requestId, String appId, String bizType, String bizId, String targetUrl,
+                                  LocalDateTime validFrom, LocalDateTime validUntil, ShortLinkStatus status) {
+        this(requestId, appId, bizType, bizId, targetUrl, validFrom, validUntil, status, null, null);
+    }
 
     public String resolvedAppId() {
         return (appId == null || appId.isBlank()) ? DEFAULT_APP_ID : appId.trim();

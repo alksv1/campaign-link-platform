@@ -39,10 +39,11 @@ public class PolicyOutbox {
         this.executor = executor;
     }
 
-    public void enqueue(Campaign campaign) {
+    public void enqueue(Campaign campaign, boolean updateWindow) {
         String eventId = UUID.randomUUID().toString();
         var message = new BizPolicySyncMessage(eventId, appId, "MARKETING", Long.toString(campaign.id()),
-                campaign.syncVersion(), campaign.policy(), campaign.startTime(), campaign.endTime(), true, clock.instant());
+                campaign.syncVersion(), campaign.policy(), campaign.startTime(), campaign.endTime(),
+                updateWindow, clock.instant());
         mapper.insert(message, json.writeValueAsString(message), LocalDateTime.now(clock).withNano(0));
         String requestId = MDC.get(RequestIdFilter.MDC_KEY);
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
