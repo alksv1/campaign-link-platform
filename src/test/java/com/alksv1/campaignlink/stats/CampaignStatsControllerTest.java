@@ -148,6 +148,142 @@ class CampaignStatsControllerTest {
                 .andExpect(status().isBadRequest());
     }
 
+    @Test
+    void mergesMinuteAndHourBucketsAcrossMidnightWithAnExclusiveEnd() throws Exception {
+        long campaignId = createCampaign("跨日趋势");
+        TrackingLink link = createTrackingLink(campaignId, "WeChat", "Trend001");
+        TrackingLink sibling = createTrackingLink(campaignId, "wechat", "Trend002");
+        LocalDateTime start = LocalDateTime.parse("2026-06-15T23:58:00");
+        LocalDateTime end = start.plusMinutes(3);
+        recordAt(link, start.minusSeconds(1), null);
+        recordAt(link, start, null);
+        recordAt(link, start.plusMinutes(1).plusSeconds(59), null);
+        recordAt(link, end, null);
+        recordAt(sibling, start, null);
+        clickStatsBatchService.persistBatch(new ClickStatsBatch("trend-buckets", List.of(
+                new ClickStatsBucket(campaignId, link.getId(), "WECHAT", start.minusMinutes(1), null, null, 12),
+                new ClickStatsBucket(campaignId, link.getId(), "WECHAT", start, null, null, 3),
+                new ClickStatsBucket(campaignId, link.getId(), "WECHAT", start.plusMinutes(1), null, null, 1),
+                new ClickStatsBucket(campaignId, link.getId(), "WECHAT", start.plusMinutes(2), null, null, 5),
+                new ClickStatsBucket(campaignId, link.getId(), "WECHAT", end, null, null, 12),
+                new ClickStatsBucket(campaignId, sibling.getId(), "wechat", start, null, null, 12)
+        )));
+
+        String path = "/api/campaigns/{campaignId}/stats/trend";
+        mvc.perform(get(path, campaignId).param("from", start.toString()).param("to", end.toString())
+                        .param("channel", " wechat ").param("trackingLinkId", link.getId().toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.campaignId").value(campaignId))
+                .andExpect(jsonPath("$.from").value("2026-06-15T23:58:00"))
+                .andExpect(jsonPath("$.to").value("2026-06-16T00:01:00"))
+                .andExpect(jsonPath("$.totalClicks").value(11))
+                .andExpect(jsonPath("$.points.length()").value(3))
+                .andExpect(jsonPath("$.points[0].bucketStart").value("2026-06-15T23:58:00"))
+                .andExpect(jsonPath("$.points[0].clicks").value(4))
+                .andExpect(jsonPath("$.points[1].clicks").value(2))
+                .andExpect(jsonPath("$.points[2].clicks").value(5));
+
+        mvc.perform(get(path, campaignId).param("from", start.toString()).param("to", end.toString())
+                        .param("granularity", "HOUR").param("trackingLinkId", link.getId().toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.granularity").value("HOUR"))
+                .andExpect(jsonPath("$.totalClicks").value(11))
+                .andExpect(jsonPath("$.points.length()").value(2))
+                .andExpect(jsonPath("$.points[0].bucketStart").value("2026-06-15T23:00:00"))
+                .andExpect(jsonPath("$.points[0].clicks").value(6))
+                .andExpect(jsonPath("$.points[1].bucketStart").value("2026-06-16T00:00:00"))
+                .andExpect(jsonPath("$.points[1].clicks").value(5));
+    }
+
+    @Test
+    void parsesLegacyAgentsAndMergesThemWithFilteredMinuteDimensions() throws Exception {
+        long campaignId = createCampaign("终端分布");
+        TrackingLink link = createTrackingLink(campaignId, "WeChat", "Break001");
+        TrackingLink other = createTrackingLink(campaignId, "Other", "Break002");
+        LocalDateTime start = LocalDateTime.parse("2026-06-15T10:00:00");
+        LocalDateTime end = start.plusHours(1);
+        recordAt(link, start, "iPhone Safari/1");
+        recordAt(link, start.plusSeconds(10), "iPhone Safari/1");
+        recordAt(link, start, null);
+        recordAt(link, start, " ");
+        recordAt(link, end, "curl/1");
+        recordAt(other, start, "curl/1");
+        clickStatsBatchService.persistBatch(new ClickStatsBatch("breakdown-dimensions", List.of(
+                new ClickStatsBucket(campaignId, link.getId(), "WECHAT", start, "MOBILE", "SAFARI", 3),
+                new ClickStatsBucket(campaignId, link.getId(), "WECHAT", start, "DESKTOP", "CHROME", 2),
+                new ClickStatsBucket(campaignId, other.getId(), "Other", start, "BOT", "CURL", 12),
+                new ClickStatsBucket(campaignId, link.getId(), "WECHAT", end, "BOT", "CURL", 12)
+        )));
+
+        String path = "/api/campaigns/{campaignId}/stats/breakdown";
+        mvc.perform(get(path, campaignId).param("from", start.toString()).param("to", end.toString())
+                        .param("channel", " wEcHaT "))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalClicks").value(9))
+                .andExpect(jsonPath("$.deviceStats.length()").value(3))
+                .andExpect(jsonPath("$.deviceStats[0].deviceType").value("MOBILE"))
+                .andExpect(jsonPath("$.deviceStats[0].clicks").value(5))
+                .andExpect(jsonPath("$.deviceStats[1].deviceType").value("DESKTOP"))
+                .andExpect(jsonPath("$.deviceStats[2].deviceType").value("UNKNOWN"))
+                .andExpect(jsonPath("$.deviceStats[2].clicks").value(2))
+                .andExpect(jsonPath("$.browserStats.length()").value(3))
+                .andExpect(jsonPath("$.browserStats[0].browserType").value("SAFARI"))
+                .andExpect(jsonPath("$.browserStats[0].clicks").value(5))
+                .andExpect(jsonPath("$.browserStats[1].browserType").value("CHROME"))
+                .andExpect(jsonPath("$.browserStats[2].browserType").value("UNKNOWN"));
+        mvc.perform(get(path, campaignId).param("from", start.toString()).param("to", end.toString())
+                        .param("channel", "wechat").param("trackingLinkId", other.getId().toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalClicks").value(0))
+                .andExpect(jsonPath("$.deviceStats").isEmpty())
+                .andExpect(jsonPath("$.browserStats").isEmpty());
+    }
+
+    @Test
+    void returnsEmptyAndZeroClickLinksWithMetadata() throws Exception {
+        long campaignId = createCampaign("短链分布");
+        String path = "/api/campaigns/{campaignId}/stats/links";
+        mvc.perform(get(path, campaignId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalClicks").value(0))
+                .andExpect(jsonPath("$.links").isEmpty());
+
+        createTrackingLink(campaignId, "mail", "Links001");
+        TrackingLink active = createTrackingLink(campaignId, "mail", "Links002");
+        recordClick(active, null, null, null);
+        mvc.perform(get(path, campaignId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.campaignId").value(campaignId))
+                .andExpect(jsonPath("$.totalClicks").value(1))
+                .andExpect(jsonPath("$.links.length()").value(2))
+                .andExpect(jsonPath("$.links[0].trackingLinkId").value(active.getId()))
+                .andExpect(jsonPath("$.links[0].shortCode").value("Links002"))
+                .andExpect(jsonPath("$.links[0].channel").value("mail"))
+                .andExpect(jsonPath("$.links[0].targetUrl").value(active.getTargetUrl()))
+                .andExpect(jsonPath("$.links[0].status").value("ACTIVE"))
+                .andExpect(jsonPath("$.links[0].clicks").value(1))
+                .andExpect(jsonPath("$.links[1].clicks").value(0));
+    }
+
+    @Test
+    void documentsDimensionEndpointsAndWindowLimits() throws Exception {
+        String path = "$.paths['/api/campaigns/{campaignId}/stats/";
+        mvc.perform(get("/v3/api-docs"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath(path + "trend'].get.description").value(containsString("Asia/Shanghai")))
+                .andExpect(jsonPath(path + "trend'].get.description").value(containsString("24 小时")))
+                .andExpect(jsonPath(path + "links'].get.responses['404']").exists())
+                .andExpect(jsonPath(path + "breakdown'].get.description").value(containsString("90 天")))
+                .andExpect(jsonPath("$.components.schemas.CampaignTrendResponse.properties.points").exists())
+                .andExpect(jsonPath("$.components.schemas.CampaignLinksResponse.properties.links").exists())
+                .andExpect(jsonPath("$.components.schemas.CampaignBreakdownResponse.properties.deviceStats").exists());
+    }
+
+    private void recordAt(TrackingLink link, LocalDateTime clickedAt, String userAgent) {
+        clickEventRecorder.record(new ClickEventRecordCommand(link.getCampaignId(), link.getId(), link.getShortCode(),
+                link.getChannel(), null, userAgent, null, clickedAt));
+    }
+
     private long createCampaign(String name) {
         Campaign campaign = new Campaign();
         campaign.setName(name);
