@@ -2,8 +2,12 @@ package com.alksv1.campaignlink.stats;
 
 import com.alksv1.campaignlink.campaign.entity.Campaign;
 import com.alksv1.campaignlink.campaign.mapper.CampaignMapper;
+import com.alksv1.campaignlink.stats.dto.CampaignLinksResponse.LinkClickStats;
 import com.alksv1.campaignlink.stats.dto.ChannelClickStats;
+import com.alksv1.campaignlink.stats.entity.ClickEvent;
+import com.alksv1.campaignlink.stats.mapper.CampaignStatsReadMapper;
 import com.alksv1.campaignlink.stats.mapper.ClickBatchDedupMapper;
+import com.alksv1.campaignlink.stats.mapper.ClickEventMapper;
 import com.alksv1.campaignlink.stats.mapper.ClickStatsMinuteMapper;
 import com.alksv1.campaignlink.stats.model.ClickStatsBucket;
 import com.alksv1.campaignlink.trackinglink.entity.TrackingLink;
@@ -42,6 +46,12 @@ class ClickStatsMapperTest {
 
     @Autowired
     private ClickStatsMinuteMapper clickStatsMinuteMapper;
+
+    @Autowired
+    private ClickEventMapper clickEventMapper;
+
+    @Autowired
+    private CampaignStatsReadMapper readMapper;
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
@@ -136,6 +146,36 @@ class ClickStatsMapperTest {
         assertThatThrownBy(() -> clickStatsMinuteMapper.batchUpsert(List.of(
                 new ClickStatsBucket(campaignId, 999_999L, "wechat", minute, "MOBILE", "CHROME", 1L)
         ))).isInstanceOf(DataIntegrityViolationException.class);
+    }
+
+    @Test
+    void aggregatesEachSourceBeforeJoiningLinksAndBreaksTiesById() {
+        long campaignId = createCampaign("按短链汇总");
+        TrackingLink unused = createTrackingLink(campaignId, "mail", "Link0001");
+        TrackingLink both = createTrackingLink(campaignId, "mail", "Link0002");
+        TrackingLink async = createTrackingLink(campaignId, "mail", "Link0003");
+        TrackingLink other = createTrackingLink(createCampaign("隔离活动"), "mail", "Link0004");
+        LocalDateTime minute = LocalDateTime.parse("2026-06-16T09:00:00");
+        for (TrackingLink link : List.of(both, both, other)) {
+            ClickEvent event = new ClickEvent();
+            event.setCampaignId(link.getCampaignId());
+            event.setTrackingLinkId(link.getId());
+            event.setChannel(link.getChannel());
+            event.setShortCode(link.getShortCode());
+            clickEventMapper.insert(event);
+        }
+        clickStatsMinuteMapper.batchUpsert(List.of(
+                new ClickStatsBucket(campaignId, both.getId(), "mail", minute, null, null, 3),
+                new ClickStatsBucket(campaignId, both.getId(), "mail", minute.plusMinutes(1), null, null, 4),
+                new ClickStatsBucket(campaignId, async.getId(), "mail", minute, null, null, 9),
+                new ClickStatsBucket(other.getCampaignId(), other.getId(), "mail", minute, null, null, 20)
+        ));
+
+        List<LinkClickStats> rows = readMapper.selectLinkStats(campaignId);
+
+        assertThat(rows).extracting(LinkClickStats::trackingLinkId)
+                .containsExactly(both.getId(), async.getId(), unused.getId());
+        assertThat(rows).extracting(LinkClickStats::clicks).containsExactly(9L, 9L, 0L);
     }
 
     private long createCampaign(String name) {

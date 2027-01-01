@@ -5,10 +5,17 @@ import com.alksv1.campaignlink.campaign.exception.CampaignNotFoundException;
 import com.alksv1.campaignlink.campaign.mapper.CampaignMapper;
 import com.alksv1.campaignlink.stats.config.AsyncStatsProperties;
 import com.alksv1.campaignlink.stats.config.StatsDegradationProperties;
+import com.alksv1.campaignlink.stats.dto.CampaignBreakdownResponse.BrowserClickStats;
+import com.alksv1.campaignlink.stats.dto.CampaignBreakdownResponse.DeviceClickStats;
 import com.alksv1.campaignlink.stats.dto.CampaignStatsResponse;
+import com.alksv1.campaignlink.stats.dto.CampaignTrendResponse.TrendPoint;
 import com.alksv1.campaignlink.stats.dto.ChannelClickStats;
 import com.alksv1.campaignlink.stats.dto.ClickEventRecordCommand;
+import com.alksv1.campaignlink.stats.dto.StatsFilter;
+import com.alksv1.campaignlink.stats.dto.TrendGranularity;
 import com.alksv1.campaignlink.stats.entity.ClickEvent;
+import com.alksv1.campaignlink.stats.mapper.CampaignStatsReadMapper;
+import com.alksv1.campaignlink.stats.mapper.CampaignStatsReadMapper.DimensionCount;
 import com.alksv1.campaignlink.stats.mapper.ClickEventMapper;
 import com.alksv1.campaignlink.stats.mapper.ClickStatsMinuteMapper;
 import com.alksv1.campaignlink.stats.model.ClickStatsBatch;
@@ -21,12 +28,16 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
@@ -36,11 +47,16 @@ import java.util.stream.Collectors;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
 class CampaignStatsServiceTest {
+
+    private static final Clock CLOCK = Clock.fixed(Instant.parse("2026-06-15T16:30:00Z"), ZoneId.of("Asia/Shanghai"));
+    private static final LocalDateTime NOW = LocalDateTime.parse("2026-06-16T00:30:00");
+    private static final StatsFilter DEFAULT_FILTER = new StatsFilter(1, null, null, null, null);
 
     @Mock
     private CampaignMapper campaignMapper;
@@ -51,6 +67,9 @@ class CampaignStatsServiceTest {
     @Mock
     private ClickStatsMinuteMapper clickStatsMinuteMapper;
 
+    @Mock
+    private CampaignStatsReadMapper readMapper;
+
     private CampaignStatsServiceImpl campaignStatsService;
 
     @BeforeEach
@@ -58,8 +77,105 @@ class CampaignStatsServiceTest {
         campaignStatsService = new CampaignStatsServiceImpl(
                 campaignMapper,
                 clickEventMapper,
-                clickStatsMinuteMapper
+                clickStatsMinuteMapper,
+                readMapper,
+                CLOCK
         );
+    }
+
+    @Test
+    void checksCampaignBeforeReadingAnyDimensions() {
+        assertThatThrownBy(() -> campaignStatsService.getTrend(DEFAULT_FILTER, TrendGranularity.MINUTE))
+                .isInstanceOf(CampaignNotFoundException.class);
+        assertThatThrownBy(() -> campaignStatsService.getLinkStats(1))
+                .isInstanceOf(CampaignNotFoundException.class);
+        assertThatThrownBy(() -> campaignStatsService.getBreakdown(DEFAULT_FILTER))
+                .isInstanceOf(CampaignNotFoundException.class);
+        verifyNoInteractions(readMapper);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"MINUTE,1,7", "HOUR,7,90"})
+    void boundsTrendInTheApplicationTimeZone(TrendGranularity granularity, int defaultDays, int maxDays) {
+        when(campaignMapper.selectById(1L)).thenReturn(new Campaign());
+
+        var result = campaignStatsService.getTrend(DEFAULT_FILTER, granularity);
+
+        assertThat(result.granularity()).isEqualTo(granularity);
+        assertThat(result.from()).isEqualTo(NOW.minusDays(defaultDays));
+        assertThat(result.to()).isEqualTo(NOW);
+        assertThat(result.totalClicks()).isZero();
+        assertThat(result.points()).isEmpty();
+        var limit = new StatsFilter(1, NOW.minusDays(maxDays), null, " ", null);
+        assertThat(campaignStatsService.getTrend(limit, granularity).from()).isEqualTo(limit.from());
+        var tooWide = new StatsFilter(1, limit.from().minusNanos(1), NOW, null, null);
+        assertThatThrownBy(() -> campaignStatsService.getTrend(tooWide, granularity))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void combinesAndOrdersBucketsWithNormalizedFiltersAndAnExplicitEnd() {
+        when(campaignMapper.selectById(1L)).thenReturn(new Campaign());
+        LocalDateTime end = NOW.minusDays(30);
+        StatsFilter filter = new StatsFilter(1, null, end, " WeChat ", 2L);
+        StatsFilter range = new StatsFilter(1, end.minusDays(1), end, "wechat", 2L);
+        TrendPoint first = new TrendPoint(end.minusMinutes(5), 1);
+        TrendPoint last = new TrendPoint(end.minusMinutes(1), 2);
+        when(readMapper.countEventBuckets(range, false)).thenReturn(List.of(last, first));
+        when(readMapper.sumMinuteBuckets(range, false)).thenReturn(List.of(
+                new TrendPoint(last.bucketStart(), 4), new TrendPoint(end.minusMinutes(2), 0)));
+
+        var result = campaignStatsService.getTrend(filter, TrendGranularity.MINUTE);
+
+        assertThat(result.points()).containsExactly(first, new TrendPoint(last.bucketStart(), 6));
+        assertThat(result.totalClicks()).isEqualTo(7);
+        assertThat(result.from()).isEqualTo(range.from());
+        assertThat(result.to()).isEqualTo(end);
+    }
+
+    @Test
+    void normalizesDimensionsAndSortsTiesWithUnknownValues() {
+        when(campaignMapper.selectById(1L)).thenReturn(new Campaign());
+        var range = new StatsFilter(1, NOW.minusDays(7), NOW, null, null);
+        when(readMapper.sumByDimensions(range)).thenReturn(List.of(
+                new DimensionCount(" mobile ", "Safari", 2),
+                new DimensionCount("MOBILE", " safari ", 3),
+                new DimensionCount("desktop", "chrome", 5),
+                new DimensionCount(null, " ", 1),
+                new DimensionCount(" ", null, 2),
+                new DimensionCount("ignored", "ignored", 0)));
+
+        var result = campaignStatsService.getBreakdown(DEFAULT_FILTER);
+
+        assertThat(result.from()).isEqualTo(range.from());
+        assertThat(result.to()).isEqualTo(NOW);
+        assertThat(result.totalClicks()).isEqualTo(13);
+        assertThat(result.deviceStats()).containsExactly(new DeviceClickStats("DESKTOP", 5),
+                new DeviceClickStats("MOBILE", 5), new DeviceClickStats("UNKNOWN", 3));
+        assertThat(result.browserStats()).containsExactly(new BrowserClickStats("CHROME", 5),
+                new BrowserClickStats("SAFARI", 5), new BrowserClickStats("UNKNOWN", 3));
+    }
+
+    @Test
+    void allowsEmptyWindowsAndTreatsBlankChannelAsUnfiltered() {
+        when(campaignMapper.selectById(1L)).thenReturn(new Campaign());
+        var filter = new StatsFilter(1, NOW, NOW, "  ", null);
+        var result = campaignStatsService.getBreakdown(filter);
+        verify(readMapper).sumByDimensions(new StatsFilter(1, NOW, NOW, null, null));
+        assertThat(result.totalClicks()).isZero();
+        assertThat(result.deviceStats()).isEmpty();
+        assertThat(result.browserStats()).isEmpty();
+    }
+
+    @Test
+    void rejectsInvalidBreakdownWindowsBeforeQuerying() {
+        when(campaignMapper.selectById(1L)).thenReturn(new Campaign());
+        for (LocalDateTime start : List.of(NOW.plusSeconds(1), NOW.minusDays(91))) {
+            var filter = new StatsFilter(1, start, NOW, null, null);
+            assertThatThrownBy(() -> campaignStatsService.getBreakdown(filter))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        verifyNoInteractions(readMapper);
     }
 
     @Test
