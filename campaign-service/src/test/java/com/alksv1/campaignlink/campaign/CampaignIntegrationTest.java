@@ -17,6 +17,7 @@ import com.alksv1.campaignlink.common.auth.JwtTokenCodec;
 import com.alksv1.campaignlink.common.contract.shortlink.*;
 import com.alksv1.campaignlink.common.event.ClickStatsBatchMessage;
 import com.alksv1.campaignlink.common.event.ClickStatsBucketItem;
+import com.zaxxer.hikari.HikariDataSource;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -34,6 +35,7 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import javax.sql.DataSource;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.List;
@@ -50,6 +52,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "spring.datasource.username=sa",
         "spring.datasource.password=",
         "campaign.policy-sync.poll-ms=3600000",
+        "campaign.auth.bootstrap.enabled=true",
         "campaign.auth.bootstrap.username=admin",
         "campaign.auth.bootstrap.password=secret"
 })
@@ -62,6 +65,7 @@ class CampaignIntegrationTest {
     private static final CampaignLink.Input INPUT = new CampaignLink.Input("  WeChat ", URL, null, null);
 
     @Autowired MockMvc mvc;
+    @Autowired DataSource dataSource;
     @Autowired JdbcTemplate jdbc;
     @Autowired CampaignService campaigns;
     @Autowired CampaignLinkService links;
@@ -86,6 +90,7 @@ class CampaignIntegrationTest {
         jdbc.update("DELETE FROM campaign_link");
         jdbc.update("DELETE FROM outbox_event");
         jdbc.update("DELETE FROM campaign");
+        relay.refreshCounts();
         Instant now = Instant.now();
         auth = "Bearer " + codec.sign(new JwtClaims("test", 1L, "admin", now, now.plusSeconds(60)));
         id = campaigns.create(input(ACTIVE)).id();
@@ -144,6 +149,7 @@ class CampaignIntegrationTest {
                 .andExpect(jsonPath("$.data.syncVersion").value(2));
         assertThat(campaigns.update(id, new Campaign.Input("open", null, ACTIVE, null, null)).syncVersion())
                 .isEqualTo(3);
+        relay.refreshCounts();
         assertThat(metrics.get("campaign.outbox.pending").gauge().value()).isEqualTo(3);
         relay.poll();
         verify(client).sync(new BatchSyncPolicyRequest("default", "MARKETING", Long.toString(id), 1L,
@@ -367,5 +373,30 @@ class CampaignIntegrationTest {
                 .andExpect(status().isBadRequest());
         mvc.perform(get(path + "/breakdown?from=2026-01-01T00:00&to=2026-05-01T00:00").header("Authorization", auth))
                 .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void statsEndpointsReturn404ForMissingCampaign() throws Exception {
+        String missing = API + "/999999/stats";
+        for (String endpoint : List.of(missing, missing + "/links", missing + "/trend", missing + "/breakdown")) {
+            mvc.perform(get(endpoint).header("Authorization", auth))
+                    .andExpect(status().isNotFound())
+                    .andExpect(jsonPath("$.code").value("CAMPAIGN_NOT_FOUND"));
+        }
+    }
+
+    @Test
+    void configuresHikariPoolAndMySqlSocketTimeouts() {
+        assertThat(dataSource).isInstanceOf(HikariDataSource.class);
+        var hikari = (HikariDataSource) dataSource;
+        assertThat(hikari.getPoolName()).isEqualTo("campaign-hikari");
+        assertThat(hikari.getMaximumPoolSize()).isEqualTo(20);
+        assertThat(hikari.getMinimumIdle()).isEqualTo(5);
+        assertThat(hikari.getConnectionTimeout()).isEqualTo(3000L);
+        assertThat(hikari.getValidationTimeout()).isEqualTo(2000L);
+        assertThat(hikari.getIdleTimeout()).isEqualTo(300_000L);
+        assertThat(hikari.getMaxLifetime()).isEqualTo(1_800_000L);
+        assertThat(String.valueOf(hikari.getDataSourceProperties().get("connectTimeout"))).isEqualTo("2000");
+        assertThat(String.valueOf(hikari.getDataSourceProperties().get("socketTimeout"))).isEqualTo("5000");
     }
 }

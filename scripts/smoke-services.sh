@@ -53,6 +53,7 @@ SERVER_PORT=8081 MYSQL_USER=shortlink MYSQL_PASSWORD="$SHORT_DB_PASSWORD" \
   SPRING_DATASOURCE_URL="$db/short_link_db?$options" java -jar dist/short/*.jar >short.log 2>&1 &
 short_pid=$!
 SERVER_PORT=8082 MYSQL_USER=campaign MYSQL_PASSWORD="$CAMPAIGN_DB_PASSWORD" \
+  CAMPAIGN_ADMIN_ENABLED="${CAMPAIGN_ADMIN_ENABLED:-true}" \
   SPRING_DATASOURCE_URL="$db/campaign_db?$options" java -jar dist/campaign/*.jar >campaign.log 2>&1 &
 campaign_pid=$!
 ready "$short" "$short_pid"
