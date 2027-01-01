@@ -1,39 +1,32 @@
 # syntax=docker/dockerfile:1
-
-FROM eclipse-temurin:21-jdk-jammy AS builder
+FROM --platform=$BUILDPLATFORM eclipse-temurin:21-jdk-jammy AS builder
 WORKDIR /workspace
-
-# Copy Maven wrapper and POM first to leverage Docker layer caching for dependencies
 COPY .mvn/ .mvn/
-COPY mvnw pom.xml ./
-RUN sed -i 's/\r$//' mvnw \
-    && chmod +x mvnw \
-    && ./mvnw -B dependency:go-offline
+COPY --chmod=755 mvnw ./
+COPY pom.xml ./
+COPY campaign-link-common/ campaign-link-common/
+COPY short-link-service/ short-link-service/
+COPY campaign-service/ campaign-service/
+COPY gateway/ gateway/
+# Build the reactor once. All three Compose builds share this layer.
+RUN --mount=type=cache,target=/root/.m2,sharing=locked \
+    ./mvnw -B -ntp -Dmaven.test.skip=true package
 
-# Copy source code and build the executable Spring Boot JAR
-COPY src/ src/
-RUN ./mvnw -B -DskipTests package \
-    && JAR_FILES="$(find target -maxdepth 1 -type f -name '*.jar' ! -name '*.original')" \
-    && [ "$(printf '%s\n' "${JAR_FILES}" | wc -l)" -eq 1 ] \
-    && [ -f "${JAR_FILES}" ] \
-    && cp "${JAR_FILES}" /workspace/app.jar
-
-FROM eclipse-temurin:21-jre-alpine AS runtime
+FROM eclipse-temurin:21-jre-alpine AS runtime-base
+RUN apk add --no-cache curl tzdata \
+    && addgroup -S app && adduser -S -G app -h /app -H app
 WORKDIR /app
-
-ENV TZ=Asia/Shanghai
-RUN apk add --no-cache tzdata
-
-# Create a non-root system user and group
-RUN addgroup -S app && adduser -S -G app -h /app -H app
-
-COPY --from=builder --chown=app:app /workspace/app.jar /app/app.jar
-
+ARG SERVICE_MODULE=short-link-service
+ENV TZ=Asia/Shanghai SERVER_PORT=8080
 USER app
-
 EXPOSE 8080
+HEALTHCHECK --interval=10s --timeout=5s --start-period=60s --retries=5 \
+    CMD curl -fsS "http://127.0.0.1:${SERVER_PORT}/actuator/health" || exit 1
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75.0", "-jar", "/app/app.jar"]
 
-HEALTHCHECK --interval=15s --timeout=5s --start-period=30s --retries=5 \
-    CMD wget -q -O /dev/null http://127.0.0.1:8080/actuator/health || exit 1
+# Tag builds use the same verified JARs distributed on GitHub Releases.
+FROM runtime-base AS release
+COPY release-assets/${SERVICE_MODULE}-*.jar /app/app.jar
 
-ENTRYPOINT ["java", "-jar", "/app/app.jar"]
+FROM runtime-base AS runtime
+COPY --from=builder /workspace/${SERVICE_MODULE}/target/*.jar /app/app.jar

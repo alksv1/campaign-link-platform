@@ -34,37 +34,24 @@ jobs:
       - name: Build and verify
         run: ./mvnw -B verify
 
-      - name: Prepare executable JAR and SHA-256 checksum
+      - name: Collect service JARs and SHA-256 checksums
         run: |
           set -euo pipefail
-          mkdir -p release-assets
           shopt -s nullglob
-
-          JARS=()
-          for candidate in target/*.jar; do
-            case "${candidate}" in
-              *.original) continue ;;
-            esac
-            JARS+=("${candidate}")
+          mkdir release-assets
+          for service in short-link-service campaign-service gateway; do
+            jars=("$service"/target/"$service"-*.jar)
+            if (( ${#jars[@]} != 1 )); then
+              echo "Expected one executable JAR for $service, found ${#jars[@]}" >&2
+              exit 1
+            fi
+            cp "${jars[0]}" release-assets/
           done
-
-          if [ "${#JARS[@]}" -ne 1 ] || [ ! -f "${JARS[0]}" ]; then
-            echo "Expected exactly one executable JAR in target/ (excluding *.original), found ${#JARS[@]}:"
-            ls -la target/
-            exit 1
-          fi
-
-          JAR_PATH="${JARS[0]}"
-          JAR_NAME="$(basename "${JAR_PATH}")"
-          cp "${JAR_PATH}" "release-assets/${JAR_NAME}"
-
-          (
-            cd release-assets
-            sha256sum "${JAR_NAME}" > "${JAR_NAME}.sha256"
-            sha256sum -c "${JAR_NAME}.sha256"
-          )
-
-          ls -la release-assets/
+          cd release-assets
+          for jar in *.jar; do
+            sha256sum "$jar" > "$jar.sha256"
+            sha256sum -c "$jar.sha256"
+          done
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
@@ -72,7 +59,6 @@ jobs:
           name: release-assets
           path: |
             release-assets/*.jar
-            !release-assets/*.original
             release-assets/*.sha256
           retention-days: 1
           if-no-files-found: error
@@ -82,22 +68,29 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: release-surefire-reports
-          path: target/surefire-reports/**
+          path: "**/target/surefire-reports/**"
           retention-days: 7
           if-no-files-found: ignore
 
   publish-image:
-    name: publish-image
+    name: publish-image (${{ matrix.service }})
+    strategy:
+      matrix:
+        service: [short-link-service, campaign-service, gateway]
     needs: verify-and-package
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
-    outputs:
-      image_version: ${{ steps.meta.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Download verified JARs
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -117,7 +110,8 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ghcr.io/${{ github.repository }}/${{ matrix.service }}
+          flavor: latest=false
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
@@ -129,12 +123,14 @@ jobs:
         with:
           context: .
           file: ./Dockerfile
+          target: release
+          build-args: SERVICE_MODULE=${{ matrix.service }}
           platforms: linux/amd64,linux/arm64
           push: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
 
   publish-release:
     name: publish-release
@@ -156,71 +152,39 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
-          IMAGE_VERSION: ${{ needs.publish-image.outputs.image_version }}
         run: |
           set -euo pipefail
           shopt -s nullglob
 
-          JARS=()
-          for candidate in release-assets/*.jar; do
-            case "${candidate}" in
-              *.original) continue ;;
-            esac
-            JARS+=("${candidate}")
+          cd release-assets
+          assets=()
+          image_repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          for service in short-link-service campaign-service gateway; do
+            jars=("$service"-*.jar)
+            [[ ${#jars[@]} == 1 ]]
+            jar=${jars[0]}
+            sha256sum -c "$jar.sha256"
+            assets+=("$jar" "$jar.sha256")
           done
 
-          if [ "${#JARS[@]}" -ne 1 ] || [ ! -f "${JARS[0]}" ]; then
-            echo "Expected exactly one executable JAR in release-assets/, found ${#JARS[@]}:"
-            ls -la release-assets/
-            exit 1
-          fi
-
-          JAR_FILE="${JARS[0]}"
-          JAR_NAME="$(basename "${JAR_FILE}")"
-          SHA_FILE="${JAR_FILE}.sha256"
-
-          if [ ! -f "${SHA_FILE}" ]; then
-            echo "Expected checksum file ${SHA_FILE} to exist."
-            ls -la release-assets/
-            exit 1
-          fi
-
-          (
-            cd release-assets
-            sha256sum -c "${JAR_NAME}.sha256"
-          )
-
-          IMAGE_REPO="ghcr.io/$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
-          VERSION="${IMAGE_VERSION:-${TAG#v}}"
-
           {
-            printf '## Container Image (GHCR)\n\n'
-            printf 'Multi-architecture image (`linux/amd64`, `linux/arm64`):\n\n'
-            printf '```bash\n'
-            printf 'docker pull %s:%s\n' "${IMAGE_REPO}" "${VERSION}"
-            printf '```\n\n'
-            printf '## Checksum Verification\n\n'
-            printf '```bash\n'
-            printf 'sha256sum -c %s.sha256\n' "${JAR_NAME}"
-            printf '```\n'
+            echo '## GHCR images (linux/amd64 and linux/arm64)'
+            echo
+            echo '```bash'
+            for service in short-link-service campaign-service gateway; do
+              echo "docker pull $image_repo/$service:${TAG#v}"
+            done
+            echo '```'
+            echo
+            echo 'Verify the downloaded JARs with `sha256sum -c *.jar.sha256`.'
           } > release-notes.md
 
-          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            echo "Release ${TAG} already exists; uploading assets with --clobber."
-            gh release upload "${TAG}" "${JAR_FILE}" "${SHA_FILE}" \
-              --clobber \
-              --repo "${GITHUB_REPOSITORY}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber --repo "$GITHUB_REPOSITORY"
           else
-            CREATE_ARGS=(
-              --repo "${GITHUB_REPOSITORY}"
-              --title "${TAG}"
-              --verify-tag
-              --generate-notes
-              --notes "$(cat release-notes.md)"
-            )
-            if [[ "${TAG}" == *-* ]]; then
-              CREATE_ARGS+=(--prerelease)
+            args=(--repo "$GITHUB_REPOSITORY" --title "$TAG" --verify-tag --generate-notes --notes-file release-notes.md)
+            if [[ "$TAG" == *-* ]]; then
+              args+=(--prerelease)
             fi
-
-            gh release create "${TAG}" "${JAR_FILE}" "${SHA_FILE}" "${CREATE_ARGS[@]}"
+            gh release create "$TAG" "${assets[@]}" "${args[@]}"
           fi

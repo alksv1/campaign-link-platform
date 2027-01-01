@@ -1,3 +1,4 @@
+# Historical monolith only. seed.py and run_bench.sh require its API and metrics.
 services:
   mysql:
     image: mysql:8.4
@@ -64,7 +65,7 @@ services:
       start_period: 10s
 
   app:
-    image: ${APP_IMAGE:-ghcr.io/alksv1/campaign-link-platform:0.1.0}
+    image: ${APP_IMAGE:-ghcr.io/alksv1/campaign-link-platform:0.6.0}
     ports:
       - "127.0.0.1:8080:8080"
     depends_on:
