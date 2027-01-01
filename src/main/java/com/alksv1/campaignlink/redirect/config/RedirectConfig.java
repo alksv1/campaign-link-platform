@@ -168,16 +168,30 @@ public class RedirectConfig {
             }
             try {
                 super.start();
+                if (isListening()) {
+                    return;
+                }
+                log.warn(
+                        "Redis Pub/Sub L1 失效监听器启动阶段尚未就绪，已 fail-open 放行启动并在后台重试: channel={}",
+                        channel
+                );
             } catch (RuntimeException exception) {
                 log.warn(
                         "Redis Pub/Sub L1 失效监听器启动阶段连接 Redis 失败，已 fail-open 放行启动并在后台重试: channel={}",
                         channel,
                         exception
                 );
-                if (!isRunning()) {
-                    scheduleRetryStart();
-                }
             }
+            stopQuietly();
+            if (!destroyed.get()) {
+                scheduleRetryStart();
+            }
+        }
+
+        @Override
+        public void stop() {
+            shutdownRetryScheduler();
+            super.stop();
         }
 
         private void scheduleRetryStart() {
@@ -200,18 +214,33 @@ public class RedirectConfig {
         }
 
         private void retryStartOnce() {
-            if (destroyed.get() || isRunning()) {
+            if (destroyed.get() || isListening()) {
                 shutdownRetryScheduler();
                 return;
             }
             try {
                 super.start();
-                if (isRunning()) {
+                if (destroyed.get()) {
+                    stopQuietly();
+                    shutdownRetryScheduler();
+                    return;
+                }
+                if (isListening()) {
                     log.info("Redis Pub/Sub L1 失效监听器后台重连成功: channel={}", channel);
                     shutdownRetryScheduler();
+                    return;
                 }
             } catch (RuntimeException exception) {
                 log.debug("Redis Pub/Sub L1 失效监听器后台重试启动仍未连通，将继续等待下次重试: channel={}", channel, exception);
+            }
+            stopQuietly();
+        }
+
+        private void stopQuietly() {
+            try {
+                super.stop();
+            } catch (RuntimeException ignored) {
+                // Reset container started flag before scheduling or repeating retry
             }
         }
 

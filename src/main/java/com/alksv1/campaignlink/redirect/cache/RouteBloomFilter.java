@@ -276,9 +276,9 @@ public class RouteBloomFilter {
             return true;
         } catch (RuntimeException exception) {
             markDirty();
-            invalidateSharedReadiness();
             circuitBreaker.onFailure(exception);
             writeFailedCounter.increment();
+            invalidateSharedReadiness();
             log.warn(
                     "写入 Redis 布隆过滤器失败，已降级为 not_ready（fail-open）以避免新短码出现假阴性: shortCode={}, key={}",
                     shortCode,
@@ -306,9 +306,14 @@ public class RouteBloomFilter {
     }
 
     private void invalidateSharedReadiness() {
+        if (!circuitBreaker.tryAcquirePermission()) {
+            return;
+        }
         try {
             stringRedisTemplate.delete(List.of(readySentinelKey, generationKey));
+            circuitBreaker.onSuccess();
         } catch (RuntimeException exception) {
+            circuitBreaker.onFailure(exception);
             log.warn("Redis 布隆过滤器失效通知失败，将在恢复预热前重试: key={}", properties.key(), exception);
         }
     }

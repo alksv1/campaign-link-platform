@@ -159,11 +159,8 @@ docker compose -f docker-compose.infra.yaml up -d
 # 如需宿主机联调 RocketMQ，追加宿主机编排文件：
 docker compose -f docker-compose.infra.yaml -f docker-compose.rocketmq-host.yaml up -d
 
-# application.yaml 默认连接 3307（对应 docker-compose.yaml 宿主机端口），
-# 在宿主机 IDE/命令行对接 docker-compose.infra.yaml（3306）时需覆盖 JDBC URL：
-SPRING_DATASOURCE_URL="jdbc:mysql://localhost:3306/campaign_link?useUnicode=true&characterEncoding=utf8" \
-MYSQL_PASSWORD=campaign_pass \
-  ./mvnw spring-boot:run
+# 宿主机启动应用（默认连接 localhost:3306 与 localhost:6379）
+MYSQL_PASSWORD=campaign_pass ./mvnw spring-boot:run
 ```
 
 ---

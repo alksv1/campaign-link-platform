@@ -32,10 +32,13 @@ public record ClickStatsBucket(
         if (trackingLinkId == null || trackingLinkId <= 0) {
             throw new IllegalArgumentException("trackingLinkId must be positive");
         }
-        if (channel == null || channel.isBlank()) {
+        if (channel == null) {
             throw new IllegalArgumentException("channel must not be blank");
         }
         channel = channel.trim();
+        if (channel.isBlank()) {
+            throw new IllegalArgumentException("channel must not be blank");
+        }
         if (channel.length() > MAX_CHANNEL_LENGTH) {
             throw new IllegalArgumentException("channel length must not exceed " + MAX_CHANNEL_LENGTH);
         }

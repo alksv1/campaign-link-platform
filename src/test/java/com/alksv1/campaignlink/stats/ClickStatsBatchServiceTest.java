@@ -106,6 +106,10 @@ class ClickStatsBatchServiceTest {
                     .isInstanceOf(IllegalArgumentException.class);
             assertThatThrownBy(() -> new ClickStatsBucket(1L, 2L, "   ", unaligned, null, null, 1L))
                     .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> new ClickStatsBucket(1L, 2L, "\u0001", unaligned, null, null, 1L))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> new ClickStatsBucket(1L, 2L, " \u0007 \u3000 ", unaligned, null, null, 1L))
+                    .isInstanceOf(IllegalArgumentException.class);
             assertThatThrownBy(() -> new ClickStatsBucket(1L, 2L, "c".repeat(65), unaligned, null, null, 1L))
                     .isInstanceOf(IllegalArgumentException.class);
             assertThatThrownBy(() -> new ClickStatsBucket(1L, 2L, "wechat", null, null, null, 1L))

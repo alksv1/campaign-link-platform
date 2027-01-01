@@ -262,6 +262,27 @@ class RouteBloomFilterTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    void skipsSharedReadinessInvalidationWhenAddFailureTripsCircuitBreaker() {
+        RedisCircuitBreaker singleFailureBreaker = new RedisCircuitBreaker(
+                new RedisCircuitBreakerProperties(true, 1, Duration.ofSeconds(10), 1),
+                meterRegistry,
+                Clock.fixed(Instant.parse("2026-06-15T04:00:00Z"), ZoneOffset.UTC)
+        );
+        BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1_000_000L, 0.01, false, 1000);
+        RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, singleFailureBreaker, meterRegistry);
+
+        when(stringRedisTemplate.execute(same(RouteBloomFilter.ADD_BITS_SCRIPT), anyList(), any(Object[].class)))
+                .thenThrow(new RedisConnectionFailureException("Redis dead"));
+
+        assertThat(filter.add("TripAdd1")).isFalse();
+        assertThat(singleFailureBreaker.isOpen()).isTrue();
+        assertThat(filter.isReady()).isFalse();
+        assertThat(filter.isDirty()).isTrue();
+        verify(stringRedisTemplate, never()).delete(anyList());
+    }
+
+    @Test
     void missingBitmapWithReadySentinelFailsOpenBeforeReadingBits() {
         String lookup = RouteBloomFilter.CHECK_BITS_SCRIPT.getScriptAsString();
         assertThat(lookup).containsSubsequence("redis.call('GET', KEYS[2]) ~= '1' or redis.call('EXISTS', KEYS[1]) == 0",

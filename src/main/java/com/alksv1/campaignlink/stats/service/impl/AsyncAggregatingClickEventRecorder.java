@@ -77,6 +77,7 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
     private final Counter droppedQueueFullCounter;
     private final Counter droppedShutdownCounter;
     private final Counter droppedDegradedCounter;
+    private final Counter droppedMalformedCounter;
     private final Counter flushSuccessCounter;
     private final Counter flushFailedCounter;
 
@@ -113,6 +114,7 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
         this.droppedQueueFullCounter = registerEventsCounter(meterRegistry, "dropped_queue_full");
         this.droppedShutdownCounter = registerEventsCounter(meterRegistry, "dropped_shutdown");
         this.droppedDegradedCounter = registerEventsCounter(meterRegistry, "dropped_degraded");
+        this.droppedMalformedCounter = registerEventsCounter(meterRegistry, "dropped_malformed");
         this.flushSuccessCounter = registerFlushesCounter(meterRegistry, "success");
         this.flushFailedCounter = registerFlushesCounter(meterRegistry, "failed");
         Gauge.builder(QUEUE_SIZE_METRIC, this.approximateQueueSize, value -> Math.max(0, value.get()))
@@ -123,12 +125,15 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
     @Override
     public void record(ClickEventRecordCommand command) {
         if (command == null) {
+            droppedMalformedCounter.increment();
             log.warn("忽略空的点击事件记录命令");
             return;
         }
+        String normalizedChannel = normalizeChannel(command.channel());
         if (command.campaignId() == null || command.campaignId() <= 0
                 || command.trackingLinkId() == null || command.trackingLinkId() <= 0
-                || command.channel() == null || command.channel().isBlank()) {
+                || normalizedChannel.isBlank()) {
+            droppedMalformedCounter.increment();
             log.warn(
                     "忽略字段不完整的点击事件记录命令: campaignId={}, trackingLinkId={}, channel={}",
                     command.campaignId(),
@@ -155,7 +160,7 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
         QueuedClickEvent event = new QueuedClickEvent(
                 command.campaignId(),
                 command.trackingLinkId(),
-                command.channel(),
+                normalizedChannel,
                 command.userAgent(),
                 explicitClickedAt,
                 fallbackClickedInstant
@@ -353,6 +358,7 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
                 degradationController.evaluate(queueSize(), properties.queueCapacity());
             }
         } finally {
+            running.set(false);
             workerExited = true;
             completeWaiters(pollAllFlushWaiters());
         }
@@ -376,11 +382,23 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
             int maxBatchEvents,
             int maxBatchBuckets
     ) {
-        if (batchState.isEmpty()) {
-            batchState.windowStartNanos = System.nanoTime();
+        try {
+            if (batchState.isEmpty()) {
+                batchState.windowStartNanos = System.nanoTime();
+            }
+            aggregateEvent(event, batchState.pendingMap);
+            batchState.bufferedEvents++;
+        } catch (RuntimeException exception) {
+            droppedMalformedCounter.increment();
+            log.warn(
+                    "聚合异常点击事件失败，已丢弃以维持后台线程运行: campaignId={}, trackingLinkId={}, channel={}",
+                    event.campaignId(),
+                    event.trackingLinkId(),
+                    event.channel(),
+                    exception
+            );
+            return;
         }
-        aggregateEvent(event, batchState.pendingMap);
-        batchState.bufferedEvents++;
         if (batchState.bufferedEvents >= maxBatchEvents || batchState.pendingMap.size() >= maxBatchBuckets) {
             flushPendingIfNotEmpty(batchState);
         }
@@ -472,12 +490,11 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
                 : LocalDateTime.ofInstant(event.fallbackClickedInstant(), clock.getZone())
                         .truncatedTo(ChronoUnit.MINUTES);
         UserAgentParser.ParsedUserAgent parsedUa = UserAgentParser.parse(event.userAgent());
-        String channel = normalizeChannel(event.channel());
 
         BucketKey key = new BucketKey(
                 event.campaignId(),
                 event.trackingLinkId(),
-                channel,
+                event.channel(),
                 statMinute,
                 parsedUa.deviceType(),
                 parsedUa.browserType()
@@ -491,12 +508,28 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
         }
         List<ClickStatsBucket> buckets = new ArrayList<>(pendingMap.size());
         long totalClicks = 0L;
-        for (Map.Entry<BucketKey, Long> entry : pendingMap.entrySet()) {
-            long clickCount = entry.getValue();
-            buckets.add(entry.getKey().toBucket(clickCount));
-            totalClicks += clickCount;
+        try {
+            for (Map.Entry<BucketKey, Long> entry : pendingMap.entrySet()) {
+                long clickCount = entry.getValue();
+                try {
+                    buckets.add(entry.getKey().toBucket(clickCount));
+                    totalClicks += clickCount;
+                } catch (RuntimeException exception) {
+                    droppedMalformedCounter.increment();
+                    log.warn(
+                            "构建点击统计聚合桶失败，已跳过该异常桶以维持后台线程运行: key={}, clickCount={}",
+                            entry.getKey(),
+                            clickCount,
+                            exception
+                    );
+                }
+            }
+        } finally {
+            pendingMap.clear();
         }
-        pendingMap.clear();
+        if (buckets.isEmpty()) {
+            return;
+        }
 
         String batchId = UUID.randomUUID().toString();
         ClickStatsBatch batch = new ClickStatsBatch(batchId, buckets);
@@ -555,15 +588,18 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
     }
 
     private static String normalizeChannel(String rawChannel) {
+        if (rawChannel == null) {
+            return "";
+        }
         String trimmed = rawChannel.trim();
-        if (trimmed.length() <= ClickStatsBucket.MAX_CHANNEL_LENGTH) {
-            return trimmed;
+        if (trimmed.length() > ClickStatsBucket.MAX_CHANNEL_LENGTH) {
+            int endIndex = ClickStatsBucket.MAX_CHANNEL_LENGTH;
+            if (Character.isHighSurrogate(trimmed.charAt(endIndex - 1))) {
+                endIndex--;
+            }
+            trimmed = trimmed.substring(0, endIndex).trim();
         }
-        int endIndex = ClickStatsBucket.MAX_CHANNEL_LENGTH;
-        if (Character.isHighSurrogate(trimmed.charAt(endIndex - 1))) {
-            endIndex--;
-        }
-        return trimmed.substring(0, endIndex);
+        return trimmed;
     }
 
     private static Counter registerEventsCounter(MeterRegistry meterRegistry, String result) {

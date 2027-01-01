@@ -305,15 +305,24 @@ class AsyncAggregatingClickEventRecorderTest {
             recorder.record(new ClickEventRecordCommand(1L, 0L, "Bad00004", "wechat", null, null, null));
             recorder.record(new ClickEventRecordCommand(1L, 10L, "Bad00005", null, null, null, null));
             recorder.record(new ClickEventRecordCommand(1L, 10L, "Bad00006", "   ", null, null, null));
+            recorder.record(new ClickEventRecordCommand(1L, 10L, "Bad00007", "\u0001", null, null, null));
+            recorder.record(new ClickEventRecordCommand(1L, 10L, "Bad00008", " \u0007 \u3000 ", null, null, null));
 
             String longChannel = "c".repeat(ClickStatsBucket.MAX_CHANNEL_LENGTH - 1) + "\uD83D\uDE00tail";
             recorder.record(new ClickEventRecordCommand(1L, 10L, "OkLong01", longChannel, null, null, null));
             recorder.flushNow();
+
+            assertThat(recorder.isRunning()).isTrue();
+            recorder.record(new ClickEventRecordCommand(1L, 10L, "OkNext02", "  wechat  ", null, null, null));
+            recorder.flushNow();
         }
 
-        assertThat(counter(registry, AsyncAggregatingClickEventRecorder.EVENTS_METRIC, "enqueued")).isEqualTo(1.0);
+        assertThat(counter(registry, AsyncAggregatingClickEventRecorder.EVENTS_METRIC, "enqueued")).isEqualTo(2.0);
+        assertThat(counter(registry, AsyncAggregatingClickEventRecorder.EVENTS_METRIC, "dropped_malformed")).isEqualTo(9.0);
+        assertThat(dispatched).hasSize(2);
         assertThat(dispatched.get(0).buckets().get(0).channel())
                 .isEqualTo("c".repeat(ClickStatsBucket.MAX_CHANNEL_LENGTH - 1));
+        assertThat(dispatched.get(1).buckets().get(0).channel()).isEqualTo("wechat");
     }
 
     @Test
