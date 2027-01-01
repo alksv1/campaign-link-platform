@@ -1,6 +1,8 @@
 package com.alksv1.campaignlink.shortlink.controller;
 
 import com.alksv1.campaignlink.common.api.InternalHeaders;
+import com.alksv1.campaignlink.shortlink.web.InternalTokenAuthFilter;
+import jakarta.servlet.FilterChain;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -8,10 +10,16 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
+
+import java.net.URI;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.matchesPattern;
@@ -39,6 +47,9 @@ class InternalShortLinkControllerAndFilterTest {
 
     @Autowired
     private MockMvc mvc;
+
+    @Autowired
+    private InternalTokenAuthFilter internalTokenAuthFilter;
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
@@ -87,6 +98,140 @@ class InternalShortLinkControllerAndFilterTest {
                 .andReturn();
         String responseRequestId = sanitized.getResponse().getHeader(InternalHeaders.REQUEST_ID);
         assertThat(responseRequestId).isNotBlank().doesNotContain("bad header");
+    }
+
+    @Test
+    void blocksMatrixEncodedDoubleSlashUppercaseAndMalformedInternalBypassAttempts() throws Exception {
+        String createBody = """
+                {
+                  "requestId": "req-bypass-attempt",
+                  "appId": "default",
+                  "bizType": "MARKETING",
+                  "bizId": "camp-bypass",
+                  "targetUrl": "https://example.com/landing?v=bypass"
+                }
+                """;
+        String updateBody = """
+                {"targetUrl":"https://example.com/landing?v=hijacked"}
+                """;
+        String batchSyncBody = """
+                {
+                  "appId": "default",
+                  "bizType": "MARKETING",
+                  "bizId": "camp-bypass",
+                  "syncVersion": 1,
+                  "policyStatus": "BLOCKED",
+                  "updateWindow": false
+                }
+                """;
+
+        MvcResult matrixResult = mvc.perform(post(URI.create("/internal;x=1/v1/links"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(createBody))
+                .andExpect(status().isUnauthorized())
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
+                .andExpect(jsonPath("$.code").value("INTERNAL_AUTH_FAILED"))
+                .andReturn();
+        assertThat(matrixResult.getRequest().getRequestURI()).isEqualTo("/internal;x=1/v1/links");
+
+        MvcResult encodedResult = mvc.perform(post(URI.create("/%69nternal/v1/links"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(createBody))
+                .andExpect(status().isUnauthorized())
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
+                .andExpect(jsonPath("$.code").value("INTERNAL_AUTH_FAILED"))
+                .andReturn();
+        assertThat(encodedResult.getRequest().getRequestURI()).isEqualTo("/%69nternal/v1/links");
+
+        MvcResult doubleSlashMatrixResult = mvc.perform(
+                        put(URI.create("http://localhost//internal;a=b/v1/links/aB3x9Kp2/target-url"))
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(updateBody))
+                .andExpect(status().isUnauthorized())
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
+                .andExpect(jsonPath("$.code").value("INTERNAL_AUTH_FAILED"))
+                .andReturn();
+        assertThat(doubleSlashMatrixResult.getRequest().getRequestURI())
+                .isEqualTo("//internal;a=b/v1/links/aB3x9Kp2/target-url");
+
+        MvcResult uppercaseResult = mvc.perform(post(URI.create("/INTERNAL/v1/links/batch-sync"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(batchSyncBody))
+                .andExpect(status().isUnauthorized())
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
+                .andExpect(jsonPath("$.code").value("INTERNAL_AUTH_FAILED"))
+                .andReturn();
+        assertThat(uppercaseResult.getRequest().getRequestURI()).isEqualTo("/INTERNAL/v1/links/batch-sync");
+
+        for (String bypassPath : new String[]{
+                "/a/../%69nternal/v1/links",
+                "/a/%2e%2e/%69nternal;x=1/v1/links",
+                "/%2569nternal/v1/links",
+                "/internal%3bx=1/v1/links",
+                "/;x=1/internal/v1/links",
+                "/%2finternal/v1/links"
+        }) {
+            mvc.perform(post(URI.create(bypassPath))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(createBody))
+                    .andExpect(status().isUnauthorized())
+                    .andExpect(jsonPath("$.code").value("INTERNAL_AUTH_FAILED"));
+        }
+
+        // Fail closed on malformed percent-encoding, null-byte, and backslash paths reaching the filter
+        for (String malformedUri : new String[]{
+                "/internal/%ZZ",
+                "/%ZZnternal/v1/links",
+                "/internal%2",
+                "/internal%00/v1/links",
+                "/\\internal/v1/links",
+                "/internal/.."
+        }) {
+            MockHttpServletRequest req = new MockHttpServletRequest("POST", malformedUri);
+            MockHttpServletResponse res = new MockHttpServletResponse();
+            AtomicBoolean chainCalled = new AtomicBoolean(false);
+            FilterChain chain = (servletReq, servletRes) -> chainCalled.set(true);
+            internalTokenAuthFilter.doFilter(req, res, chain);
+            assertThat(chainCalled).isFalse();
+            assertThat(res.getStatus()).isEqualTo(401);
+            assertThat(res.getHeader(HttpHeaders.CACHE_CONTROL)).isEqualTo("no-store");
+            assertThat(res.getContentAsString()).contains("\"code\":\"INTERNAL_AUTH_FAILED\"");
+        }
+
+        assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM short_link", Integer.class)).isZero();
+
+        // Valid X-Internal-Token still passes on /internal/v1/links
+        MvcResult created = mvc.perform(post("/internal/v1/links")
+                        .header(InternalHeaders.INTERNAL_TOKEN, VALID_TOKEN)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(createBody))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.code").value("OK"))
+                .andReturn();
+        String shortCode = extractField(created.getResponse().getContentAsString(), "shortCode");
+
+        // Normal GET /r/{code} and non-internal public routes still work without X-Internal-Token
+        mvc.perform(get("/r/{shortCode}", shortCode))
+                .andExpect(status().isFound())
+                .andExpect(header().string(HttpHeaders.LOCATION, "https://example.com/landing?v=bypass"));
+
+        mvc.perform(get("/r/internal"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("SHORT_LINK_NOT_FOUND"));
+
+        mvc.perform(get(URI.create("/r/100%25off")))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("SHORT_LINK_NOT_FOUND"));
+
+        mvc.perform(get("/actuator/health"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("UP"));
+
+        mvc.perform(get("/v3/api-docs"))
+                .andExpect(status().isOk());
+
+        MvcResult scalarResult = mvc.perform(get("/scalar")).andReturn();
+        assertThat(scalarResult.getResponse().getStatus()).isBetween(200, 399);
     }
 
     @Test

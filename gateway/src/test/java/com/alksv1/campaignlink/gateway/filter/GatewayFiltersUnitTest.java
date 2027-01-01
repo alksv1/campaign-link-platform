@@ -10,6 +10,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.cloud.gateway.filter.GatewayFilterChain;
 import org.springframework.data.redis.core.ReactiveStringRedisTemplate;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
@@ -17,6 +18,7 @@ import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
 import tools.jackson.databind.json.JsonMapper;
 
+import java.net.URI;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -85,6 +87,64 @@ class GatewayFiltersUnitTest {
         assertThat(called).isFalse();
         assertThat(exchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
         assertThat(exchange.getResponse().getBodyAsString().block()).contains("\"code\":\"FORBIDDEN\"");
+    }
+
+    @Test
+    void internalPathBlockCatchesPercentEncodedMatrixTraversalAndMalformedPaths() {
+        assertThat(InternalPathBlockGatewayFilter.startsWithInternalSegment("/%69nternal/v1/links")).isTrue();
+        assertThat(InternalPathBlockGatewayFilter.startsWithInternalSegment("/%49nternal;x=1/v1/links")).isTrue();
+        assertThat(InternalPathBlockGatewayFilter.startsWithInternalSegment("/internal;foo=bar/v1/links")).isTrue();
+        assertThat(InternalPathBlockGatewayFilter.startsWithInternalSegment("/a/../%69nternal/v1/links")).isTrue();
+        assertThat(InternalPathBlockGatewayFilter.startsWithInternalSegment("/a/%2e%2e/%69nternal;x=1/v1/links"))
+                .isTrue();
+        assertThat(InternalPathBlockGatewayFilter.startsWithInternalSegment("/%2569nternal/v1/links")).isTrue();
+        assertThat(InternalPathBlockGatewayFilter.startsWithInternalSegment("/internal%3bx=1/v1/links")).isTrue();
+        assertThat(InternalPathBlockGatewayFilter.startsWithInternalSegment("/;x=1/internal/v1/links")).isTrue();
+        assertThat(InternalPathBlockGatewayFilter.startsWithInternalSegment("/%2finternal/v1/links")).isTrue();
+        assertThat(InternalPathBlockGatewayFilter.startsWithInternalSegment("/internal%2fv1/links")).isTrue();
+        assertThat(InternalPathBlockGatewayFilter.startsWithInternalSegment("/\\internal/v1/links")).isTrue();
+        assertThat(InternalPathBlockGatewayFilter.startsWithInternalSegment("/%5cinternal/v1/links")).isTrue();
+        assertThat(InternalPathBlockGatewayFilter.startsWithInternalSegment("/internal/..")).isTrue();
+        assertThat(InternalPathBlockGatewayFilter.startsWithInternalSegment("/%ZZ/v1/links")).isTrue();
+        assertThat(InternalPathBlockGatewayFilter.startsWithInternalSegment("/%69nternal/%2")).isTrue();
+        assertThat(InternalPathBlockGatewayFilter.startsWithInternalSegment("/internal%00/v1/links")).isTrue();
+        assertThat(InternalPathBlockGatewayFilter.startsWithInternalSegment("/r/100%25off")).isFalse();
+        assertThat(InternalPathBlockGatewayFilter.startsWithInternalSegment("/r/internal")).isFalse();
+        assertThat(InternalPathBlockGatewayFilter.startsWithInternalSegment("/actuator/health")).isFalse();
+
+        var filter = new InternalPathBlockGatewayFilter(errorWriter);
+        for (String bypassPath : new String[]{
+                "/%69nternal/v1/links",
+                "/%49nternal;x=1/v1/links",
+                "/internal;foo=bar/v1/links",
+                "/a/../%69nternal/v1/links",
+                "/%2569nternal/v1/links",
+                "/a/%2e%2e/%69nternal;x=1/v1/links"
+        }) {
+            var exchange = MockServerWebExchange.from(
+                    MockServerHttpRequest.method(HttpMethod.GET, URI.create(bypassPath))
+                            .header(InternalHeaders.REQUEST_ID, "req-encoded-block"));
+            assertThat(exchange.getRequest().getURI().getRawPath()).isEqualTo(bypassPath);
+            AtomicBoolean called = new AtomicBoolean(false);
+            filter.filter(exchange, ex -> {
+                called.set(true);
+                return Mono.empty();
+            }).block();
+            assertThat(called).isFalse();
+            assertThat(exchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+            assertThat(exchange.getResponse().getHeaders().getFirst(HttpHeaders.CACHE_CONTROL)).isEqualTo("no-store");
+            assertThat(exchange.getResponse().getBodyAsString().block()).contains("\"code\":\"FORBIDDEN\"");
+        }
+
+        // Valid percent-encoded non-internal path passes cleanly
+        var allowedExchange = MockServerWebExchange.from(
+                MockServerHttpRequest.method(HttpMethod.GET, URI.create("/r/100%25off")));
+        AtomicBoolean allowedCalled = new AtomicBoolean(false);
+        filter.filter(allowedExchange, ex -> {
+            allowedCalled.set(true);
+            return Mono.empty();
+        }).block();
+        assertThat(allowedCalled).isTrue();
     }
 
     @Test

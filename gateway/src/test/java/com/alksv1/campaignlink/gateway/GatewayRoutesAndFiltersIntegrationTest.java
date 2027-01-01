@@ -24,6 +24,7 @@ import reactor.core.publisher.Mono;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
@@ -145,6 +146,54 @@ class GatewayRoutesAndFiltersIntegrationTest {
                     .jsonPath("$.code").isEqualTo("FORBIDDEN")
                     .jsonPath("$.requestId").isEqualTo("trace-internal");
         }
+        assertThat(INTERNAL_DOWNSTREAM_HITS.get()).isZero();
+        assertThat(LAST_SHORT_LINK_REQUEST.get()).isNull();
+        assertThat(LAST_CAMPAIGN_REQUEST.get()).isNull();
+        verifyNoInteractions(redisTemplate);
+    }
+
+    @Test
+    void blocksPercentEncodedMatrixAndTraversalInternalPathsAtGatewayWith403() {
+        for (String path : new String[]{
+                "/%69nternal/v1/links",
+                "/%49nternal;x=1/v1/links",
+                "/internal;foo=bar/v1/links",
+                "/a/../%69nternal/v1/links",
+                "/a/%2e%2e/%69nternal;x=1/v1/links",
+                "/%2569nternal/v1/links",
+                "/internal%3bx=1/v1/links"
+        }) {
+            webTestClient.get()
+                    .uri(URI.create("http://127.0.0.1:" + port + path))
+                    .header(InternalHeaders.REQUEST_ID, "trace-internal-bypass")
+                    .header(InternalHeaders.INTERNAL_TOKEN, "valid-token")
+                    .exchange()
+                    .expectStatus().isForbidden()
+                    .expectHeader().contentTypeCompatibleWith(MediaType.APPLICATION_JSON)
+                    .expectHeader().valueEquals(HttpHeaders.CACHE_CONTROL, "no-store")
+                    .expectHeader().values(InternalHeaders.REQUEST_ID,
+                            values -> assertThat(values).containsExactly("trace-internal-bypass"))
+                    .expectBody()
+                    .jsonPath("$.code").isEqualTo("FORBIDDEN")
+                    .jsonPath("$.requestId").isEqualTo("trace-internal-bypass");
+        }
+
+        webTestClient.post()
+                .uri(URI.create("http://127.0.0.1:" + port + "/%69nternal/v1/links"))
+                .contentType(MediaType.APPLICATION_JSON)
+                .header(InternalHeaders.REQUEST_ID, "trace-internal-post")
+                .header(InternalHeaders.INTERNAL_TOKEN, "valid-token")
+                .bodyValue("{\"requestId\":\"req-1\",\"bizType\":\"MARKETING\",\"bizId\":\"c1\",\"targetUrl\":\"https://example.com\"}")
+                .exchange()
+                .expectStatus().isForbidden()
+                .expectHeader().contentTypeCompatibleWith(MediaType.APPLICATION_JSON)
+                .expectHeader().valueEquals(HttpHeaders.CACHE_CONTROL, "no-store")
+                .expectHeader().values(InternalHeaders.REQUEST_ID,
+                        values -> assertThat(values).containsExactly("trace-internal-post"))
+                .expectBody()
+                .jsonPath("$.code").isEqualTo("FORBIDDEN")
+                .jsonPath("$.requestId").isEqualTo("trace-internal-post");
+
         assertThat(INTERNAL_DOWNSTREAM_HITS.get()).isZero();
         assertThat(LAST_SHORT_LINK_REQUEST.get()).isNull();
         assertThat(LAST_CAMPAIGN_REQUEST.get()).isNull();
