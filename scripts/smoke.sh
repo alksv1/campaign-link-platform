@@ -280,16 +280,22 @@ printf '%s' "${PAUSED_CACHE_CONTROL_HEADER}" | grep -iq "no-store"
 PAUSED_BODY=$(printf '%s\n' "${PAUSED_CAMPAIGN_REDIRECT_RESPONSE}" | awk 'found {print} /^$/ {found=1}')
 printf '%s' "${PAUSED_BODY}" | jq -e '.code == "CAMPAIGN_PAUSED"' > /dev/null
 
-# Verify missing short code returns 404 (intercepted by Redis BitMap Bloom filter)
-MISSING_REDIRECT_RESPONSE=$(curl_with_timeout -sS -i "${BASE_URL}/r/zzNonExist99" | tr -d '\r')
-echo "GET /r/zzNonExist99 response:"
-printf '%s\n' "${MISSING_REDIRECT_RESPONSE}"
-MISSING_STATUS_LINE=$(printf '%s\n' "${MISSING_REDIRECT_RESPONSE}" | head -n 1)
-printf '%s' "${MISSING_STATUS_LINE}" | grep -Eq '^HTTP/[0-9.]+ 404([[:space:]]|$)'
-MISSING_LOCATION_HEADER=$(printf '%s\n' "${MISSING_REDIRECT_RESPONSE}" | awk 'tolower($0) ~ /^location:/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')
-test -z "${MISSING_LOCATION_HEADER}"
-MISSING_BODY=$(printf '%s\n' "${MISSING_REDIRECT_RESPONSE}" | awk 'found {print} /^$/ {found=1}')
-printf '%s' "${MISSING_BODY}" | jq -e '.code == "TRACKING_LINK_NOT_FOUND"' > /dev/null
+# Exercise both local format rejection and a valid-format miss eligible for Bloom filtering.
+MISSING_CODE=zz000001
+if [ "${SHORT_CODE}" = "${MISSING_CODE}" ]; then
+  MISSING_CODE=zz000002
+fi
+for code in zzNonExist99 "${MISSING_CODE}"; do
+  MISSING_REDIRECT_RESPONSE=$(curl_with_timeout -sS -i "${BASE_URL}/r/${code}" | tr -d '\r')
+  echo "GET /r/${code} response:"
+  printf '%s\n' "${MISSING_REDIRECT_RESPONSE}"
+  MISSING_STATUS_LINE=$(printf '%s\n' "${MISSING_REDIRECT_RESPONSE}" | head -n 1)
+  printf '%s' "${MISSING_STATUS_LINE}" | grep -Eq '^HTTP/[0-9.]+ 404([[:space:]]|$)'
+  MISSING_LOCATION_HEADER=$(printf '%s\n' "${MISSING_REDIRECT_RESPONSE}" | awk 'tolower($0) ~ /^location:/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')
+  test -z "${MISSING_LOCATION_HEADER}"
+  MISSING_BODY=$(printf '%s\n' "${MISSING_REDIRECT_RESPONSE}" | awk 'found {print} /^$/ {found=1}')
+  printf '%s' "${MISSING_BODY}" | jq -e '.code == "TRACKING_LINK_NOT_FOUND"' > /dev/null
+done
 
 wait_for_campaign_stats "${CREATED_ID}" 4 "douyin"
 

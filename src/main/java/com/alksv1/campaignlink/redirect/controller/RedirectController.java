@@ -13,8 +13,6 @@ import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.responses.ApiResponses;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.servlet.http.HttpServletRequest;
-import jakarta.validation.constraints.NotBlank;
-import jakarta.validation.constraints.Size;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.CacheControl;
@@ -59,13 +57,8 @@ public class RedirectController {
                     content = @Content
             ),
             @ApiResponse(
-                    responseCode = "400",
-                    description = "短码参数非法",
-                    content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class))
-            ),
-            @ApiResponse(
                     responseCode = "404",
-                    description = "短码或所属活动不存在（code: TRACKING_LINK_NOT_FOUND / CAMPAIGN_NOT_FOUND），不会记录点击",
+                    description = "短码格式错误（须为 8 位 Base62）、短码或所属活动不存在（code: TRACKING_LINK_NOT_FOUND / CAMPAIGN_NOT_FOUND），不会记录点击",
                     content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class))
             ),
             @ApiResponse(
@@ -85,7 +78,7 @@ public class RedirectController {
     })
     @GetMapping("/r/{shortCode}")
     public ResponseEntity<Void> redirect(
-            @PathVariable @NotBlank @Size(max = 64) String shortCode,
+            @PathVariable String shortCode,
             HttpServletRequest request
     ) {
         RedirectTarget target = redirectService.resolve(shortCode);

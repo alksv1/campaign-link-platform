@@ -14,8 +14,6 @@ import java.util.Objects;
 @Component
 public class Sha256Base62ShortCodeGenerator implements ShortCodeGenerator {
 
-    public static final int SHORT_CODE_LENGTH = 8;
-    public static final String BASE62_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     private static final int SALT_BYTES = 16;
 
     private final SecureRandom secureRandom = new SecureRandom();

@@ -9,6 +9,7 @@ import com.alksv1.campaignlink.trackinglink.mapper.TrackingLinkMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
@@ -251,10 +252,18 @@ class RedirectControllerTest {
                 .andExpect(jsonPath("$.code").value("TRACKING_LINK_PAUSED"));
     }
 
-    @Test
-    void rejectsBlankShortCode() throws Exception {
-        mvc.perform(get("/r/   "))
-                .andExpect(status().isBadRequest());
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "   ", "short", "zzMiss000001", "bad!code", " AbCd1234", "AbCd1234 ",
+            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz123"
+    })
+    void returns404ForMalformedShortCodeWithoutRecordingClicks(String shortCode) throws Exception {
+        mvc.perform(get("/r/{shortCode}", shortCode))
+                .andExpect(status().isNotFound())
+                .andExpect(header().doesNotExist(HttpHeaders.LOCATION))
+                .andExpect(jsonPath("$.code").value("TRACKING_LINK_NOT_FOUND"));
+
+        assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM click_event", Integer.class)).isZero();
     }
 
     @Test

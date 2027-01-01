@@ -22,6 +22,8 @@ local hot_ratio = 80
 local cold_valid_cutoff = 95
 local alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 local alphabet_len = #alphabet
+local miss_prefix = "zz"
+local seeded_miss_candidates = {}
 
 local function load_codes(path)
   local file, err = io.open(path, "r")
@@ -34,6 +36,10 @@ local function load_codes(path)
     local trimmed = line:gsub("[\r\n]", ""):match("^%s*(.-)%s*$")
     if trimmed and #trimmed > 0 then
       list[#list + 1] = trimmed
+      -- Each wrk thread needs only the seeded codes that a synthetic miss could match.
+      if trimmed:sub(1, #miss_prefix) == miss_prefix then
+        seeded_miss_candidates[trimmed] = true
+      end
     end
   end
   file:close()
@@ -45,20 +51,15 @@ local function load_codes(path)
 end
 
 local function generate_miss_code()
-  -- Real short codes are strictly 8-char Base62; 12-char "zzMiss" + 6 random chars never collides.
-  local c1 = math.random(1, alphabet_len)
-  local c2 = math.random(1, alphabet_len)
-  local c3 = math.random(1, alphabet_len)
-  local c4 = math.random(1, alphabet_len)
-  local c5 = math.random(1, alphabet_len)
-  local c6 = math.random(1, alphabet_len)
-  return "zzMiss"
-    .. alphabet:sub(c1, c1)
-    .. alphabet:sub(c2, c2)
-    .. alphabet:sub(c3, c3)
-    .. alphabet:sub(c4, c4)
-    .. alphabet:sub(c5, c5)
-    .. alphabet:sub(c6, c6)
+  local code
+  repeat
+    code = miss_prefix
+    for i = #miss_prefix + 1, 8 do
+      local index = math.random(1, alphabet_len)
+      code = code .. alphabet:sub(index, index)
+    end
+  until not seeded_miss_candidates[code]
+  return code
 end
 
 local function parse_ratio(env_name, default_value, min_value, max_value)
