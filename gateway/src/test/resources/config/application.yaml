@@ -1,0 +1,7 @@
+# Enable metrics/prometheus for the gateway test suite while src/main/resources/application.yaml
+# defaults to safe health-only actuator exposure.
+management:
+  endpoints:
+    web:
+      exposure:
+        include: ${MANAGEMENT_ENDPOINTS_INCLUDE:health,metrics,prometheus}

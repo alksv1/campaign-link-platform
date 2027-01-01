@@ -14,6 +14,7 @@ import tools.jackson.databind.ObjectMapper;
 
 import java.time.Clock;
 import java.time.LocalDateTime;
+import java.util.concurrent.atomic.AtomicLong;
 
 @Component
 public class OutboxRelayScheduler {
@@ -23,6 +24,8 @@ public class OutboxRelayScheduler {
     private final ObjectMapper json;
     private final PolicyPublisher publisher;
     private final TransactionTemplate transaction;
+    private final AtomicLong pendingCount = new AtomicLong();
+    private final AtomicLong deadCount = new AtomicLong();
     private final Counter published;
     private final Counter failed;
     private final Counter dead;
@@ -36,8 +39,8 @@ public class OutboxRelayScheduler {
         this.transaction = new TransactionTemplate(manager);
         // Avoid range locks blocking concurrent outbox inserts while the relay sends.
         transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
-        metrics.gauge("campaign.outbox.pending", mapper, m -> m.count("PENDING"));
-        metrics.gauge("campaign.outbox.dead", mapper, m -> m.count("DEAD"));
+        metrics.gauge("campaign.outbox.pending", pendingCount);
+        metrics.gauge("campaign.outbox.dead", deadCount);
         published = metrics.counter("campaign.outbox.delivery", "result", "published");
         failed = metrics.counter("campaign.outbox.delivery", "result", "failed");
         dead = metrics.counter("campaign.outbox.delivery", "result", "dead");
@@ -51,6 +54,16 @@ public class OutboxRelayScheduler {
             if (!deliver(null)) {
                 break;
             }
+        }
+        refreshCounts();
+    }
+
+    public void refreshCounts() {
+        try {
+            pendingCount.set(mapper.count("PENDING"));
+            deadCount.set(mapper.count("DEAD"));
+        } catch (RuntimeException failure) {
+            log.warn("Failed to refresh outbox backlog gauges", failure);
         }
     }
 
