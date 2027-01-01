@@ -33,50 +33,79 @@ jobs:
           cache: maven
 
       - name: Build and verify
-        run: ./mvnw -B verify
+        run: |
+          chmod +x ./mvnw
+          ./mvnw -B verify
 
       - name: Publish JaCoCo coverage summary
         run: |
-          python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          python3 - <<'EOF' | tee -a "$GITHUB_STEP_SUMMARY"
+          import glob
+          import os
+          import sys
           import xml.etree.ElementTree as ET
 
-          tree = ET.parse("target/site/jacoco/jacoco.xml")
-          root = tree.getroot()
-          counters = {c.attrib["type"]: c.attrib for c in root.findall("counter")}
+          report_paths = sorted(glob.glob("**/target/site/jacoco/jacoco.xml", recursive=True))
+          if not report_paths:
+              print("ERROR: No JaCoCo XML reports found!", file=sys.stderr)
+              sys.exit(1)
 
-          print("## JaCoCo Test Coverage Summary\n")
-          print("| Metric | Covered | Missed | Total | Coverage |")
-          print("| --- | ---: | ---: | ---: | ---: |")
-          for metric, label in [
+          metrics = [
               ("INSTRUCTION", "Instruction"),
               ("LINE", "Line"),
               ("BRANCH", "Branch"),
-          ]:
-              data = counters.get(metric)
-              if not data:
-                  continue
-              covered = int(data["covered"])
-              missed = int(data["missed"])
+          ]
+          totals = {m: [0, 0] for m, _ in metrics}
+
+          print("## JaCoCo Test Coverage Summary\n")
+          print("### Per-Module Breakdown\n")
+          print("| Module | Instruction | Line | Branch |")
+          print("| --- | ---: | ---: | ---: |")
+
+          for path in report_paths:
+              module = path.split(os.sep)[0]
+              root = ET.parse(path).getroot()
+              counters = {c.attrib["type"]: c.attrib for c in root.findall("counter")}
+              row = []
+              for metric, _ in metrics:
+                  data = counters.get(metric)
+                  if data:
+                      covered = int(data["covered"])
+                      missed = int(data["missed"])
+                      totals[metric][0] += covered
+                      totals[metric][1] += missed
+                      total = covered + missed
+                      pct = f"{(covered / total * 100):.2f}%" if total > 0 else "N/A"
+                      row.append(f"{covered}/{total} ({pct})")
+                  else:
+                      row.append("N/A")
+              print(f"| {module} | {row[0]} | {row[1]} | {row[2]} |")
+
+          print("\n### Combined Coverage\n")
+          print("| Metric | Covered | Missed | Total | Coverage |")
+          print("| --- | ---: | ---: | ---: | ---: |")
+          for metric, label in metrics:
+              covered, missed = totals[metric]
               total = covered + missed
               pct = f"{(covered / total * 100):.2f}%" if total > 0 else "N/A"
               print(f"| {label} | {covered} | {missed} | {total} | {pct} |")
           EOF
 
-      - name: Upload JaCoCo coverage report
+      - name: Upload JaCoCo coverage reports
         uses: actions/upload-artifact@v4
         with:
           name: jacoco-coverage-report
-          path: target/site/jacoco/**
+          path: "**/target/site/jacoco/**"
           retention-days: 7
           if-no-files-found: error
 
-      - name: Upload application JAR
+      - name: Upload short-link-service JAR
         uses: actions/upload-artifact@v4
         with:
-          name: app-jar
+          name: short-link-service-jar
           path: |
-            target/*.jar
-            !target/*.original
+            short-link-service/target/*.jar
+            !short-link-service/target/*.original
           retention-days: 1
           if-no-files-found: error
 
@@ -85,7 +114,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: surefire-reports
-          path: target/surefire-reports/**
+          path: "**/target/surefire-reports/**"
           retention-days: 7
           if-no-files-found: ignore
 
@@ -98,14 +127,14 @@ jobs:
       mysql:
         image: mysql:8.4
         env:
-          MYSQL_DATABASE: campaign_link
-          MYSQL_USER: campaign
-          MYSQL_PASSWORD: ci_campaign_password
+          MYSQL_DATABASE: short_link_db
+          MYSQL_USER: shortlink
+          MYSQL_PASSWORD: ci_shortlink_password
           MYSQL_ROOT_PASSWORD: ci_root_password
         ports:
           - 3306:3306
         options: >-
-          --health-cmd="mysqladmin ping -h 127.0.0.1 -u campaign -pci_campaign_password --silent"
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -u shortlink -pci_shortlink_password --silent"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=24
@@ -130,10 +159,10 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Download application JAR
+      - name: Download short-link-service JAR
         uses: actions/download-artifact@v4
         with:
-          name: app-jar
+          name: short-link-service-jar
           path: dist
 
       - name: Start RocketMQ 5.3.2 containers for integration smoke
@@ -198,23 +227,31 @@ jobs:
             exit 1
           fi
 
-          docker exec -e JAVA_OPT_EXT="-Xms128m -Xmx128m -Xmn64m" ci-rocketmq-broker \
-            sh mqadmin updateTopic -n ci-rocketmq-namesrv:9876 -c DefaultCluster -t campaign-link-click-stats -r 4 -w 4
-          echo "RocketMQ 5.3.2 ready and topic campaign-link-click-stats pre-created."
+          for topic in short-link-click-stats short-link-policy-sync; do
+            docker exec -e JAVA_OPT_EXT="-Xms128m -Xmx128m -Xmn64m" ci-rocketmq-broker \
+              sh mqadmin updateTopic -n ci-rocketmq-namesrv:9876 -c DefaultCluster -t "${topic}" -r 4 -w 4
+          done
+          echo "RocketMQ 5.3.2 ready and topics short-link-click-stats & short-link-policy-sync pre-created."
 
-      - name: Run integration smoke test
+      - name: Run short-link-service integration smoke test
         env:
-          SPRING_DATASOURCE_URL: jdbc:mysql://127.0.0.1:3306/campaign_link?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
-          MYSQL_PASSWORD: ci_campaign_password
+          SERVER_PORT: "8081"
+          BASE_URL: "http://127.0.0.1:8081"
+          SPRING_DATASOURCE_URL: jdbc:mysql://127.0.0.1:3306/short_link_db?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
+          MYSQL_USER: shortlink
+          MYSQL_PASSWORD: ci_shortlink_password
           SPRING_DATA_REDIS_HOST: 127.0.0.1
           SPRING_DATA_REDIS_PORT: "6379"
           CACHE_INVALIDATION_PUBSUB_ENABLED: "true"
           SPRING_FLYWAY_ENABLED: "true"
-          STATS_ROCKETMQ_ENABLED: "true"
-          STATS_ROCKETMQ_NAMESRV_ADDR: "127.0.0.1:9876"
-          MANAGEMENT_ENDPOINTS_INCLUDE: "health,metrics"
+          SHORT_LINK_INTERNAL_TOKEN: "ci-smoke-internal-token"
+          SHORT_LINK_CLICK_EVENTS_MODE: "rocketmq"
+          CLICK_EVENTS_FLUSH_INTERVAL: "300ms"
+          POLICY_SYNC_ROCKETMQ_ENABLED: "true"
+          ROCKETMQ_NAMESRV_ADDR: "127.0.0.1:9876"
+          MANAGEMENT_ENDPOINTS_INCLUDE: "health,metrics,prometheus"
           MANAGEMENT_HEALTH_SHOW_DETAILS: "always"
-        run: bash ./scripts/smoke.sh
+        run: bash ./scripts/smoke-short-link.sh
 
       - name: Dump RocketMQ logs on failure
         if: failure()

@@ -1,0 +1,101 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.alksv1.campaignlink.shortlink.mapper.ShortLinkMapper">
+    <resultMap id="shortLinkMap" type="com.alksv1.campaignlink.shortlink.entity.ShortLink">
+        <id column="id" property="id"/>
+        <result column="request_id" property="requestId"/>
+        <result column="short_code" property="shortCode"/>
+        <result column="target_url" property="targetUrl"/>
+        <result column="status" property="status"/>
+        <result column="policy_status" property="policyStatus"/>
+        <result column="valid_from" property="validFrom"/>
+        <result column="valid_until" property="validUntil"/>
+        <result column="app_id" property="appId"/>
+        <result column="biz_type" property="bizType"/>
+        <result column="biz_id" property="bizId"/>
+        <result column="sync_version" property="syncVersion"/>
+        <result column="created_at" property="createdAt"/>
+        <result column="updated_at" property="updatedAt"/>
+    </resultMap>
+
+    <sql id="shortLinkColumns">
+        id, request_id, short_code, target_url, status, policy_status,
+        valid_from, valid_until, app_id, biz_type, biz_id, sync_version,
+        created_at, updated_at
+    </sql>
+
+    <insert id="insert" useGeneratedKeys="true" keyProperty="id">
+        INSERT INTO short_link (
+            request_id, short_code, target_url, status, policy_status,
+            valid_from, valid_until, app_id, biz_type, biz_id, sync_version
+        ) VALUES (
+            #{requestId}, #{shortCode}, #{targetUrl}, #{status}, #{policyStatus},
+            #{validFrom}, #{validUntil}, #{appId}, #{bizType}, #{bizId}, #{syncVersion}
+        )
+    </insert>
+
+    <select id="findById" resultMap="shortLinkMap">
+        SELECT <include refid="shortLinkColumns"/>
+        FROM short_link
+        WHERE id = #{id}
+    </select>
+
+    <select id="findByRequestId" resultMap="shortLinkMap">
+        SELECT <include refid="shortLinkColumns"/>
+        FROM short_link
+        WHERE request_id = #{requestId}
+    </select>
+
+    <select id="findByShortCode" resultMap="shortLinkMap">
+        SELECT <include refid="shortLinkColumns"/>
+        FROM short_link
+        WHERE short_code = #{shortCode}
+    </select>
+
+    <update id="updateTargetUrlByShortCode">
+        UPDATE short_link
+        SET target_url = #{targetUrl},
+            updated_at = CURRENT_TIMESTAMP
+        WHERE short_code = #{shortCode}
+    </update>
+
+    <update id="updateStatusByShortCode">
+        UPDATE short_link
+        SET status = #{status},
+            updated_at = CURRENT_TIMESTAMP
+        WHERE short_code = #{shortCode}
+    </update>
+
+    <select id="findShortCodesForPolicySync" resultType="string">
+        SELECT short_code
+        FROM short_link
+        WHERE app_id = #{appId}
+          AND biz_type = #{bizType}
+          AND biz_id = #{bizId}
+          AND sync_version &lt; #{syncVersion}
+    </select>
+
+    <update id="batchSyncPolicy">
+        UPDATE short_link
+        SET policy_status = #{policyStatus},
+            <if test="updateWindow">
+            valid_from = #{validFrom},
+            valid_until = #{validUntil},
+            </if>
+            sync_version = #{syncVersion},
+            updated_at = CURRENT_TIMESTAMP
+        WHERE app_id = #{appId}
+          AND biz_type = #{bizType}
+          AND biz_id = #{bizId}
+          AND sync_version &lt; #{syncVersion}
+    </update>
+
+    <select id="selectShortCodePageAfterId" resultMap="shortLinkMap">
+        SELECT id, short_code
+        FROM short_link
+        WHERE id &gt; #{afterId}
+        ORDER BY id ASC
+        LIMIT #{limit}
+    </select>
+</mapper>
