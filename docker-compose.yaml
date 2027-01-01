@@ -59,12 +59,22 @@ services:
       retries: 20
       start_period: 5s
 
+  # A fresh named volume is root-owned. Only this one-shot setup runs as root.
+  rocketmq-store-init:
+    image: apache/rocketmq:5.3.2
+    user: "0"
+    entrypoint: ["chown", "rocketmq:rocketmq", "/home/rocketmq/store"]
+    volumes:
+      - broker-data:/home/rocketmq/store
+
   rocketmq-broker:
     image: apache/rocketmq:5.3.2
     command: sh mqbroker -n rocketmq-namesrv:9876 -c /home/rocketmq/rocketmq-5.3.2/conf/broker.conf
     ports:
       - "127.0.0.1:10911:10911"
     depends_on:
+      rocketmq-store-init:
+        condition: service_completed_successfully
       rocketmq-namesrv:
         condition: service_healthy
     environment:
