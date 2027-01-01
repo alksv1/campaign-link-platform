@@ -25,6 +25,7 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -101,7 +102,7 @@ class ClickStatsRocketMqConsumerTest {
     }
 
     @Test
-    void returnsReconsumeLaterOnTransientPersistenceFailureIncludingMixedBatch() {
+    void honorsRocketMqAckIndexContractOnPartialAndFirstMessagePersistenceFailures() {
         ClickStatsBatchService batchService = mock(ClickStatsBatchService.class);
         RocketMqConsumerClient client = mock(RocketMqConsumerClient.class);
         SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
@@ -116,26 +117,42 @@ class ClickStatsRocketMqConsumerTest {
                 properties, codec, batchService, client, meterRegistry
         );
 
+        // 1. Mid-batch failure (index > 0): RocketMQ honors ackIndex only when returning CONSUME_SUCCESS
         MessageExt okMsg = toMessage("msg-ok", okBatch);
         MessageExt badMsg = toMessage("msg-fail", failingBatch);
         MessageExt trailingMsg = toMessage("msg-after-fail", sampleBatch("batch-trailing"));
         badMsg.setReconsumeTimes(2);
-        ConsumeConcurrentlyContext context = mock(ConsumeConcurrentlyContext.class);
+        ConsumeConcurrentlyContext mixedContext = mock(ConsumeConcurrentlyContext.class);
 
-        ConsumeConcurrentlyStatus status = consumer.consumeMessages(
+        ConsumeConcurrentlyStatus mixedStatus = consumer.consumeMessages(
                 List.of(okMsg, badMsg, trailingMsg),
-                context
+                mixedContext
         );
 
-        assertThat(status).isEqualTo(ConsumeConcurrentlyStatus.RECONSUME_LATER);
-        verify(context).setAckIndex(0);
+        assertThat(mixedStatus).isEqualTo(ConsumeConcurrentlyStatus.CONSUME_SUCCESS);
+        verify(mixedContext).setAckIndex(0);
         verify(batchService).persistBatch(okBatch);
         verify(batchService).persistBatch(failingBatch);
         verify(batchService, times(2)).persistBatch(any());
+
+        // 2. First-message failure (index == 0): returns RECONSUME_LATER without mutating ackIndex
+        ConsumeConcurrentlyContext firstFailContext = mock(ConsumeConcurrentlyContext.class);
+        ConsumeConcurrentlyStatus firstFailStatus = consumer.consumeMessages(
+                List.of(badMsg, trailingMsg),
+                firstFailContext
+        );
+
+        assertThat(firstFailStatus).isEqualTo(ConsumeConcurrentlyStatus.RECONSUME_LATER);
+        verify(firstFailContext, never()).setAckIndex(anyInt());
+
+        // 3. Mid-batch failure with null context falls back to RECONSUME_LATER safely
+        assertThat(consumer.consumeMessages(List.of(okMsg, badMsg), null))
+                .isEqualTo(ConsumeConcurrentlyStatus.RECONSUME_LATER);
+
         assertThat(meterRegistry.get(ClickStatsRocketMqConsumer.CONSUME_METRIC)
-                .tag(ClickStatsRocketMqConsumer.RESULT_TAG, "applied").counter().count()).isEqualTo(1.0);
+                .tag(ClickStatsRocketMqConsumer.RESULT_TAG, "applied").counter().count()).isEqualTo(2.0);
         assertThat(meterRegistry.get(ClickStatsRocketMqConsumer.CONSUME_METRIC)
-                .tag(ClickStatsRocketMqConsumer.RESULT_TAG, "retry").counter().count()).isEqualTo(1.0);
+                .tag(ClickStatsRocketMqConsumer.RESULT_TAG, "retry").counter().count()).isEqualTo(3.0);
 
         // Empty / null list returns CONSUME_SUCCESS safely
         assertThat(consumer.consumeMessages(null, null)).isEqualTo(ConsumeConcurrentlyStatus.CONSUME_SUCCESS);

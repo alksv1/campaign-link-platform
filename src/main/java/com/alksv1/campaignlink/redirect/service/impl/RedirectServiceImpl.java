@@ -146,8 +146,12 @@ public class RedirectServiceImpl implements RedirectService {
                 refreshSkippedCircuitOpenCounter.increment();
                 return;
             }
-            routeSingleflight.execute(shortCode, () -> loadFromL2OrDatabase(shortCode));
-            refreshSuccessCounter.increment();
+            RouteSnapshot refreshed = routeSingleflight.execute(shortCode, () -> loadFromL2OrDatabase(shortCode));
+            if (STATUS_BLOCKED.equals(refreshed.campaignStatus())) {
+                refreshEvictedCounter.increment();
+            } else {
+                refreshSuccessCounter.increment();
+            }
         } catch (TrackingLinkNotFoundException notFoundException) {
             localRouteCache.evict(shortCode);
             refreshEvictedCounter.increment();
@@ -170,7 +174,10 @@ public class RedirectServiceImpl implements RedirectService {
         Optional<RouteSnapshot> cached = redisRouteCache.get(shortCode);
         if (cached.isPresent()) {
             RouteSnapshot snapshot = cached.get();
-            if (!STATUS_BLOCKED.equals(snapshot.campaignStatus())) {
+            if (STATUS_BLOCKED.equals(snapshot.campaignStatus())) {
+                redisRouteCache.evict(shortCode);
+                localRouteCache.evict(shortCode);
+            } else {
                 localRouteCache.put(snapshot);
             }
             return snapshot;
@@ -184,7 +191,9 @@ public class RedirectServiceImpl implements RedirectService {
             throw new TrackingLinkNotFoundException(shortCode);
         }
 
-        if (!STATUS_BLOCKED.equals(snapshot.campaignStatus())) {
+        if (STATUS_BLOCKED.equals(snapshot.campaignStatus())) {
+            localRouteCache.evict(shortCode);
+        } else {
             redisRouteCache.put(snapshot);
             localRouteCache.put(snapshot);
         }

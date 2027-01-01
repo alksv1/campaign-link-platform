@@ -116,6 +116,51 @@ class RedisCircuitBreakerTest {
     }
 
     @Test
+    void reopensImmediatelyWhenAnyProbeFailsWithMultipleHalfOpenProbes() {
+        RedisCircuitBreakerProperties props = new RedisCircuitBreakerProperties(
+                true, 2, Duration.ofSeconds(5), 2
+        );
+        RedisCircuitBreaker breaker = new RedisCircuitBreaker(props, meterRegistry, clock);
+
+        // Trip CLOSED -> OPEN
+        breaker.tryAcquirePermission();
+        breaker.onFailure();
+        breaker.tryAcquirePermission();
+        breaker.onFailure();
+        assertThat(breaker.state()).isEqualTo(RedisCircuitBreaker.State.OPEN);
+
+        // Case 1: probe 1 fails, probe 2 succeeds -> must reopen immediately on probe 1 and stay OPEN
+        clock.advance(Duration.ofSeconds(5).plusMillis(1));
+        assertThat(breaker.tryAcquirePermission()).isTrue();
+        assertThat(breaker.tryAcquirePermission()).isTrue();
+        assertThat(breaker.state()).isEqualTo(RedisCircuitBreaker.State.HALF_OPEN);
+
+        breaker.onFailure(new RuntimeException("probe 1 failed"));
+        assertThat(breaker.state()).isEqualTo(RedisCircuitBreaker.State.OPEN);
+        assertThat(breaker.isOpen()).isTrue();
+        assertThat(transitionCount("half_open", "open")).isEqualTo(1.0);
+        assertThat(transitionCount("half_open", "closed")).isZero();
+
+        breaker.onSuccess();
+        assertThat(breaker.state()).isEqualTo(RedisCircuitBreaker.State.OPEN);
+        assertThat(transitionCount("half_open", "closed")).isZero();
+
+        // Case 2: probe 1 succeeds, probe 2 fails -> must reopen instead of closing
+        clock.advance(Duration.ofSeconds(5).plusMillis(1));
+        assertThat(breaker.tryAcquirePermission()).isTrue();
+        assertThat(breaker.tryAcquirePermission()).isTrue();
+        assertThat(breaker.state()).isEqualTo(RedisCircuitBreaker.State.HALF_OPEN);
+
+        breaker.onSuccess();
+        assertThat(breaker.state()).isEqualTo(RedisCircuitBreaker.State.HALF_OPEN);
+        breaker.onFailure(new RuntimeException("probe 2 failed"));
+        assertThat(breaker.state()).isEqualTo(RedisCircuitBreaker.State.OPEN);
+        assertThat(breaker.isOpen()).isTrue();
+        assertThat(transitionCount("half_open", "open")).isEqualTo(2.0);
+        assertThat(transitionCount("half_open", "closed")).isZero();
+    }
+
+    @Test
     void bypassesCircuitBreakerCompletelyWhenDisabled() {
         RedisCircuitBreakerProperties disabledProps = new RedisCircuitBreakerProperties(
                 false, 1, Duration.ofSeconds(10), 1

@@ -156,8 +156,4 @@ public class RouteCacheInvalidationBroadcaster implements MessageListener {
         localRouteCache.evictAll(shortCodes);
         receiveEvictedCounter.increment();
     }
-
-    String instanceId() {
-        return instanceId;
-    }
 }

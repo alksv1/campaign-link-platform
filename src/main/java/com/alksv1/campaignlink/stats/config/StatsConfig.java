@@ -18,7 +18,7 @@ import org.springframework.core.convert.converter.Converter;
 import java.util.Locale;
 
 /**
- * 点击统计模块配置，注册异步点击聚合、三级降级与 RocketMQ 管道属性绑定。
+ * 点击统计模块配置，注册异步点击聚合、二态过载保护与 RocketMQ 管道属性绑定。
  */
 @Configuration
 @EnableConfigurationProperties({

@@ -34,7 +34,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *       64 位 {@code h1}、{@code h2}，按双重哈希公式 {@code h_i(x) = (h1 + i * h2) mod m}（使用无符号余数避免
  *       {@code Math.abs(Long.MIN_VALUE)} 溢出）派生 {@code k} 个确定性位偏移；</li>
  *   <li><b>只存在假阳性、绝不允许假阴性（Zero False Negatives）</b>：若某位为 0 则短码一定不存在，可直接返回
- *       404 阻断缓存穿透；若全部位为 1 则短码“可能存在”，继续走 Singleflight / L2 / 分布式锁 / MySQL 核验。
+ *       404 阻断缓存穿透；若全部位为 1 则短码“可能存在”，继续走 Singleflight / L2 / MySQL 核验。
  *       标准布隆过滤器不支持删除操作——处于 DISABLED/PAUSED 等非活跃状态（返回 410）的真实短链仍保留在过滤器中，
  *       放行后由下游路由快照状态校验精准返回 410；</li>
  *   <li><b>严格 fail-open 兜底</b>：当功能开关关闭、启动预热尚未完成（{@code ready == false}）、Redis 重启/清空或

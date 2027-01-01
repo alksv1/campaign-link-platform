@@ -2,6 +2,7 @@ package com.alksv1.campaignlink.redirect.cache;
 
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
+import io.github.resilience4j.circuitbreaker.IllegalStateTransitionException;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -19,7 +20,8 @@ import java.util.concurrent.TimeUnit;
  * <p>
  * 使用计数滑动窗口（窗口大小与最小调用数均等于 {@code failureThreshold}，失败率阈值 100%）：
  * 连续失败达阈值时进入 {@link State#OPEN} 并在 {@code openDuration} 冷却期内短路所有 Redis 调用；
- * 冷却期满后进入 {@link State#HALF_OPEN} 放行有界探测，成功则恢复 {@link State#CLOSED}，失败则重新打开。
+ * 冷却期满后进入 {@link State#HALF_OPEN} 放行有界探测，全部探测成功则恢复 {@link State#CLOSED}，
+ * 任意探测失败则立即重新打开 {@link State#OPEN}。
  */
 @Component
 public class RedisCircuitBreaker {
@@ -37,7 +39,8 @@ public class RedisCircuitBreaker {
     private final RedisCircuitBreakerProperties properties;
     private final Clock clock;
     private final CircuitBreaker delegate;
-    private volatile Instant openUntil = Instant.EPOCH;
+    private final Object stateLock = new Object();
+    private volatile Instant openUntil;
 
     private final Counter callsPermittedCounter;
     private final Counter callsProbePermittedCounter;
@@ -88,7 +91,7 @@ public class RedisCircuitBreaker {
             if (transition.getToState() == CircuitBreaker.State.OPEN) {
                 this.openUntil = this.clock.instant().plus(properties.openDuration());
             } else {
-                this.openUntil = Instant.EPOCH;
+                this.openUntil = null;
             }
             recordTransition(transition);
         });
@@ -99,12 +102,13 @@ public class RedisCircuitBreaker {
             callsBypassCounter.increment();
             return true;
         }
+        CircuitBreaker.State before = delegate.getState();
         boolean permitted = delegate.tryAcquirePermission();
         if (!permitted) {
             callsShortCircuitedCounter.increment();
             return false;
         }
-        if (delegate.getState() == CircuitBreaker.State.HALF_OPEN) {
+        if (before == CircuitBreaker.State.OPEN || before == CircuitBreaker.State.HALF_OPEN) {
             callsProbePermittedCounter.increment();
         } else {
             callsPermittedCounter.increment();
@@ -116,7 +120,9 @@ public class RedisCircuitBreaker {
         if (!properties.enabled()) {
             return;
         }
-        delegate.onSuccess(0L, TimeUnit.NANOSECONDS);
+        synchronized (stateLock) {
+            delegate.onSuccess(0L, TimeUnit.NANOSECONDS);
+        }
     }
 
     public void onFailure() {
@@ -127,7 +133,18 @@ public class RedisCircuitBreaker {
         if (!properties.enabled()) {
             return;
         }
-        delegate.onError(0L, TimeUnit.NANOSECONDS, throwable != null ? throwable : DEFAULT_FAILURE);
+        Throwable cause = throwable != null ? throwable : DEFAULT_FAILURE;
+        synchronized (stateLock) {
+            if (delegate.getState() == CircuitBreaker.State.HALF_OPEN) {
+                try {
+                    delegate.transitionToOpenState();
+                } catch (IllegalStateTransitionException ignored) {
+                    // Concurrent probe already transitioned out of HALF_OPEN
+                }
+                return;
+            }
+            delegate.onError(0L, TimeUnit.NANOSECONDS, cause);
+        }
     }
 
     public State state() {
@@ -148,7 +165,15 @@ public class RedisCircuitBreaker {
         if (!properties.enabled()) {
             return false;
         }
-        return delegate.getState() == CircuitBreaker.State.OPEN && !clock.instant().isAfter(openUntil);
+        CircuitBreaker.State current = delegate.getState();
+        if (current == CircuitBreaker.State.FORCED_OPEN) {
+            return true;
+        }
+        if (current != CircuitBreaker.State.OPEN) {
+            return false;
+        }
+        Instant deadline = this.openUntil;
+        return deadline == null || !clock.instant().isAfter(deadline);
     }
 
     public boolean isEnabled() {

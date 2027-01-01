@@ -223,10 +223,6 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
         return Math.max(0, approximateQueueSize.get());
     }
 
-    public int queueCapacity() {
-        return properties.queueCapacity();
-    }
-
     @Override
     public void start() {
         synchronized (lifecycleLock) {
@@ -294,13 +290,11 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
         final int maxBatchBuckets = properties.maxBatchBuckets();
         final int drainChunkSize = Math.min(maxBatchEvents, MAX_DRAIN_CHUNK_SIZE);
 
-        Map<BucketKey, Long> pendingMap = new HashMap<>();
+        PendingBatchState batchState = new PendingBatchState();
         List<QueuedClickEvent> drainBuffer = new ArrayList<>(drainChunkSize);
-        int bufferedEvents = 0;
-        long windowStartNanos = 0L;
 
         try {
-            while (running.get() || !queue.isEmpty() || !pendingMap.isEmpty() || !pendingFlushWaiters.isEmpty()) {
+            while (running.get() || !queue.isEmpty() || !batchState.isEmpty() || !pendingFlushWaiters.isEmpty()) {
                 List<CompletableFuture<Void>> flushWaiters = pollAllFlushWaiters();
                 if (!flushWaiters.isEmpty()) {
                     int targetDrain = queue.size();
@@ -313,22 +307,9 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
                             break;
                         }
                         drainedTotal += drained;
-                        for (int i = 0; i < drained; i++) {
-                            if (pendingMap.isEmpty()) {
-                                windowStartNanos = System.nanoTime();
-                            }
-                            aggregateEvent(drainBuffer.get(i), pendingMap);
-                            bufferedEvents++;
-                            if (bufferedEvents >= maxBatchEvents || pendingMap.size() >= maxBatchBuckets) {
-                                flushPending(pendingMap);
-                                bufferedEvents = 0;
-                            }
-                        }
+                        processDrainedEvents(drainBuffer, drained, batchState, maxBatchEvents, maxBatchBuckets);
                     }
-                    if (!pendingMap.isEmpty()) {
-                        flushPending(pendingMap);
-                        bufferedEvents = 0;
-                    }
+                    flushPendingIfNotEmpty(batchState);
                     degradationController.evaluate(queueSize(), properties.queueCapacity());
                     completeWaiters(flushWaiters);
                     continue;
@@ -338,34 +319,20 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
                     drainBuffer.clear();
                     int drained = drainQueue(drainBuffer, drainChunkSize);
                     if (drained > 0) {
-                        for (int i = 0; i < drained; i++) {
-                            if (pendingMap.isEmpty()) {
-                                windowStartNanos = System.nanoTime();
-                            }
-                            aggregateEvent(drainBuffer.get(i), pendingMap);
-                            bufferedEvents++;
-                            if (bufferedEvents >= maxBatchEvents || pendingMap.size() >= maxBatchBuckets) {
-                                flushPending(pendingMap);
-                                bufferedEvents = 0;
-                            }
-                        }
+                        processDrainedEvents(drainBuffer, drained, batchState, maxBatchEvents, maxBatchBuckets);
                         continue;
                     }
-                    if (!pendingMap.isEmpty()) {
-                        flushPending(pendingMap);
-                        bufferedEvents = 0;
-                    }
+                    flushPendingIfNotEmpty(batchState);
                     continue;
                 }
 
                 long waitNanos;
-                if (pendingMap.isEmpty()) {
+                if (batchState.isEmpty()) {
                     waitNanos = flushIntervalNanos;
                 } else {
-                    long elapsedNanos = System.nanoTime() - windowStartNanos;
+                    long elapsedNanos = System.nanoTime() - batchState.windowStartNanos;
                     if (elapsedNanos >= flushIntervalNanos) {
-                        flushPending(pendingMap);
-                        bufferedEvents = 0;
+                        flushPendingIfNotEmpty(batchState);
                         continue;
                     }
                     waitNanos = flushIntervalNanos - elapsedNanos;
@@ -373,34 +340,14 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
 
                 QueuedClickEvent first = pollNextEvent(waitNanos);
                 if (first != null) {
-                    if (pendingMap.isEmpty()) {
-                        windowStartNanos = System.nanoTime();
-                    }
-                    aggregateEvent(first, pendingMap);
-                    bufferedEvents++;
-                    if (bufferedEvents >= maxBatchEvents || pendingMap.size() >= maxBatchBuckets) {
-                        flushPending(pendingMap);
-                        bufferedEvents = 0;
-                    }
-
+                    processSingleEvent(first, batchState, maxBatchEvents, maxBatchBuckets);
                     drainBuffer.clear();
                     int drained = drainQueue(drainBuffer, drainChunkSize);
-                    for (int i = 0; i < drained; i++) {
-                        if (pendingMap.isEmpty()) {
-                            windowStartNanos = System.nanoTime();
-                        }
-                        aggregateEvent(drainBuffer.get(i), pendingMap);
-                        bufferedEvents++;
-                        if (bufferedEvents >= maxBatchEvents || pendingMap.size() >= maxBatchBuckets) {
-                            flushPending(pendingMap);
-                            bufferedEvents = 0;
-                        }
-                    }
+                    processDrainedEvents(drainBuffer, drained, batchState, maxBatchEvents, maxBatchBuckets);
                 }
 
-                if (!pendingMap.isEmpty() && (System.nanoTime() - windowStartNanos) >= flushIntervalNanos) {
-                    flushPending(pendingMap);
-                    bufferedEvents = 0;
+                if (!batchState.isEmpty() && (System.nanoTime() - batchState.windowStartNanos) >= flushIntervalNanos) {
+                    flushPendingIfNotEmpty(batchState);
                 }
 
                 degradationController.evaluate(queueSize(), properties.queueCapacity());
@@ -408,6 +355,41 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
         } finally {
             workerExited = true;
             completeWaiters(pollAllFlushWaiters());
+        }
+    }
+
+    private void processDrainedEvents(
+            List<QueuedClickEvent> events,
+            int count,
+            PendingBatchState batchState,
+            int maxBatchEvents,
+            int maxBatchBuckets
+    ) {
+        for (int i = 0; i < count; i++) {
+            processSingleEvent(events.get(i), batchState, maxBatchEvents, maxBatchBuckets);
+        }
+    }
+
+    private void processSingleEvent(
+            QueuedClickEvent event,
+            PendingBatchState batchState,
+            int maxBatchEvents,
+            int maxBatchBuckets
+    ) {
+        if (batchState.isEmpty()) {
+            batchState.windowStartNanos = System.nanoTime();
+        }
+        aggregateEvent(event, batchState.pendingMap);
+        batchState.bufferedEvents++;
+        if (batchState.bufferedEvents >= maxBatchEvents || batchState.pendingMap.size() >= maxBatchBuckets) {
+            flushPendingIfNotEmpty(batchState);
+        }
+    }
+
+    private void flushPendingIfNotEmpty(PendingBatchState batchState) {
+        if (!batchState.isEmpty()) {
+            flushPending(batchState.pendingMap);
+            batchState.bufferedEvents = 0;
         }
     }
 
@@ -596,6 +578,16 @@ public class AsyncAggregatingClickEventRecorder implements ClickEventRecorder, S
                 .description("Number of async click stats batch flushes grouped by result")
                 .tag(RESULT_TAG, result)
                 .register(meterRegistry);
+    }
+
+    private static final class PendingBatchState {
+        private final Map<BucketKey, Long> pendingMap = new HashMap<>();
+        private int bufferedEvents;
+        private long windowStartNanos;
+
+        private boolean isEmpty() {
+            return pendingMap.isEmpty();
+        }
     }
 
     private record QueuedClickEvent(

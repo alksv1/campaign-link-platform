@@ -2,6 +2,8 @@
 
 本目录记录 `campaign-link-platform` 的可复现性能压测方案、固定控制变量、触发方式及跨版本性能演进对照表。
 
+> **架构演进说明**：下文 `v0.1.0`–`v0.5.0` 的历史实验矩阵完整保留各发布里程碑的原始配置与对比基线（含历史版本曾包含的分布式锁、三级降级 `LEVEL_1` 采样、HeavyKeeper `/api/hotkeys` 与风控封禁注册表）。当前分支的精简生产架构已移除上述子系统，[`scripts/bench/run_bench.sh`](../../scripts/bench/run_bench.sh) 与 [`.github/workflows/benchmark.yml`](../../.github/workflows/benchmark.yml) 现对应二态过载保护（`NORMAL`/`SHEDDING`）、Resilience4j 熔断器与 DB + Redis DEL + Pub/Sub 跨实例封禁失效。
+
 ---
 
 ## 一、固定控制变量（Control Variables）

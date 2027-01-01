@@ -13,7 +13,6 @@
             <arg column="campaign_status" javaType="java.lang.String"/>
             <arg column="start_at" javaType="java.time.LocalDateTime"/>
             <arg column="end_at" javaType="java.time.LocalDateTime"/>
-            <arg column="ban_version" javaType="_long"/>
         </constructor>
     </resultMap>
 
@@ -26,8 +25,7 @@
                tl.status AS link_status,
                c.status AS campaign_status,
                c.start_at AS start_at,
-               c.end_at AS end_at,
-               c.ban_version AS ban_version
+               c.end_at AS end_at
         FROM tracking_link tl
         INNER JOIN campaign c ON c.id = tl.campaign_id
         WHERE tl.short_code = #{shortCode}

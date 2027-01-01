@@ -19,13 +19,13 @@
   - **L1 本地缓存（`LocalRouteCache`）**：有界 Caffeine 缓存（默认 `max-size=10000`），支持逻辑过期（默认 `30s` + `0–5s` 抖动）与物理保留期（默认 `330s`）。逻辑过期后返回现有快照并提交有界后台线程池异步刷新；在 Redis 故障熔断期间直接复用未物理过期的陈旧条目兜底；
   - **防缓存穿透（`RouteBloomFilter`）**：基于共享 Redis BitMap + Lua 脚本（默认 `expected-insertions=1000000`、`fpp=0.01`，使用 `ThreadLocal<MessageDigest>` 计算 SHA-256 双重哈希）。不存在的短码按概率边界（约 `1 - fpp`）在过滤器层直接返回 `404`；过滤器未就绪、位图缺失、熔断打开或 Redis 异常时一律 fail-open 放行至下游查询，并在后台按周期尝试重新预热恢复；
   - **并发合并与 L2 缓存（`RouteSingleflight` + `RedisRouteCache`）**：同 JVM 内对同一短码的并发未命中通过 `RouteSingleflight` 合并回源；L2 Redis 缓存使用简单 `GET` / 带随机抖动 TTL 的 `SET`（默认 `300s + 0–60s`）/ `DEL`；
-  - **Redis 熔断器（`RedisCircuitBreaker`）**：基于 `resilience4j-circuitbreaker` 封装，配合 Lettuce 短命令超时（默认 `100ms`），在连续失败达阈值（默认 `5` 次）后打开熔断器（默认冷却 `10s`），冷却期内短路 Redis 访问并在窗口到期后执行有界半开探测（默认 `2` 次）；
+  - **Redis 熔断器（`RedisCircuitBreaker`）**：基于 `resilience4j-circuitbreaker` 封装，配合 Lettuce 短命令超时（默认 `100ms`），在连续失败达阈值（默认 `5` 次）后打开熔断器（默认冷却 `10s`），冷却期内短路 Redis 访问并在窗口到期后执行有界半开探测（默认 `2` 次，全部成功恢复 `CLOSED`，任意探测失败立即重开 `OPEN`）；
   - **MySQL 回源并发限流（`RouteDbBacksourceLimiter`）**：基于非公平 `Semaphore` 仅包裹真实 MySQL 查询（默认最大并发 `20`、等待超时 `20ms`），超限时快速返回 `503 Service Unavailable`（`Retry-After` + `Cache-Control: no-store`）；
-  - **状态校验与响应头**：校验通过返回 `302 Found`、`Location`（ASCII URI）与 `Cache-Control: no-store`；不存在返回 `404`；短链/活动非 `ACTIVE`、活动已封禁（`CAMPAIGN_BLOCKED`）或不在有效时间窗内返回 `410 Gone`（`Cache-Control: no-store`）；404 / 410 / 503 与 `HEAD` 请求不记点击。
+  - **状态校验与响应头**：校验通过后对 `GET` 请求同步调用非阻塞异步点击入队，再返回 `302 Found`、`Location`（ASCII URI）与 `Cache-Control: no-store`；不存在返回 `404`；短链/活动非 `ACTIVE`、活动已封禁（`CAMPAIGN_BLOCKED`）或不在有效时间窗内返回 `410 Gone`（`Cache-Control: no-store`）；404 / 410 / 503 与 `HEAD` 请求不记点击。
 - **异步点击聚合与统计查询（Stats）**：
-  - **有界异步预聚合（`AsyncAggregatingClickEventRecorder`）**：302 跳转热路径通过无锁 `AtomicInteger` 近似队列计数评估二态过载保护后执行 O(1) 非阻塞 `ArrayBlockingQueue.offer`；单后台守护线程按分钟与低基数设备/浏览器维度内存聚合，按时间窗（`1000ms`）、事件数（`10000`）或桶数（`500`）触发批量派发；实现 `SmartLifecycle` 优雅停机排空；也支持 `STATS_ASYNC_ENABLED=false` 回退同步写 `click_event`；
+  - **有界异步预聚合（`AsyncAggregatingClickEventRecorder`）**：`RedirectController` 在返回 `302` 响应前通过无锁 `AtomicInteger` 近似队列计数评估二态过载保护并执行 O(1) 非阻塞 `ArrayBlockingQueue.offer`（任何异常均捕获隔离，不影响 302 返回）；单后台守护线程按分钟与低基数设备/浏览器维度内存聚合，按时间窗（`1000ms`）、事件数（`10000`）或桶数（`500`）触发批量派发；实现 `SmartLifecycle` 优雅停机排空；也支持 `STATS_ASYNC_ENABLED=false` 回退同步写 `click_event`；
   - **二态过载保护（`StatsDegradationController`）**：仅保留 `NORMAL` / `SHEDDING` 两种状态。队列占用率达上限（默认 `0.85`）或连续派发失败达阈值（默认 `3` 次）时切入 `SHEDDING` 在入口丢弃统计事件以保护 302 跳转延迟；故障冷却到期或队列水位回落至滞回阈值（默认 `0.50`）以下且满足恢复冷却后自动恢复 `NORMAL`；
-  - **RocketMQ 5.3.2 削峰与幂等落库**：启用 `STATS_ROCKETMQ_ENABLED=true` 时由 `RocketMqClickBatchDispatcher` 发送批次消息至 `campaign-link-click-stats`，`ClickStatsRocketMqConsumer` 消费并调用 `ClickStatsBatchServiceImpl` 在单事务内执行 `click_batch_dedup` 去重与按 `utf8mb4_0900_ai_ci` 一致的大小写不敏感顺序分块 `UPSERT`（消费批次部分失败时通过 `ackIndex` 仅重投未成功消息）；关闭时通过 `DirectClickBatchDispatcher` 直连入库；
+  - **RocketMQ 5.3.2 削峰与幂等落库**：启用 `STATS_ROCKETMQ_ENABLED=true` 时由 `RocketMqClickBatchDispatcher` 发送批次消息至 `campaign-link-click-stats`，`ClickStatsRocketMqConsumer` 消费并调用 `ClickStatsBatchServiceImpl` 在单事务内执行 `click_batch_dedup` 去重与按 `utf8mb4_0900_ai_ci` 一致的大小写不敏感顺序分块 `UPSERT`（首条消息失败返回 `RECONSUME_LATER` 整批重投，批次中间失败时按 RocketMQ 协议设置 `ackIndex = index - 1` 并返回 `CONSUME_SUCCESS` 仅重投未成功消息）；关闭时通过 `DirectClickBatchDispatcher` 直连入库；
   - **统计查询**：`GET /api/campaigns/{campaignId}/stats` 合并查询历史 `click_event` 与分钟聚合表 `click_stats_minute`。
 
 ---
@@ -60,7 +60,7 @@ flowchart LR
     Client -->|"GET /r/{shortCode}"| RC --> RS
     RS -->|"L1 Miss -> Bloom / L2\n(经 Resilience4j CB 保护)"| Redis
     RS -->|"L2 Miss -> Semaphore\n单 SQL JOIN 回源 (超限 503)"| MySQL
-    RC -->|"GET 302 后非阻塞入队"| AGG
+    RC -->|"GET 返回 302 前非阻塞入队"| AGG
     AGG -->|"RocketMQ 模式"| RocketMQ --> MQC --> MySQL
     AGG -.->|"直连模式"| MySQL
     RC -->|"302 Found / 404 / 410 / 503"| Client
@@ -76,8 +76,8 @@ flowchart LR
 | 语言与框架 | Java 21、Spring Boot 4.1（Web MVC、Validation、Actuator、Micrometer） |
 | 缓存与保护 | Caffeine（L1）、Spring Data Redis（L2、BitMap 布隆过滤器、Pub/Sub）、Singleflight、`resilience4j-circuitbreaker`、MySQL 回源 `Semaphore` |
 | 异步统计与队列 | 有界 `ArrayBlockingQueue` 内存分钟聚合、二态 `NORMAL/SHEDDING` 过载保护、Apache RocketMQ 5.3.2 |
-| 数据访问与迁移 | MyBatis 4.1、HikariCP、Flyway（`V1`–`V5`）、MySQL 8.4、Redis 7.4 |
-| API 文档与测试 | springdoc-openapi 3.3 + Scalar、JUnit 5、Mockito、MockMvc、H2（`MODE=MySQL`）、JaCoCo |
+| 数据访问与迁移 | MyBatis Spring Boot Starter 4.1、HikariCP、Flyway（`V1`–`V5`）、MySQL 8.4、Redis 7.4 |
+| API 文档与测试 | springdoc-openapi 3.3 + Scalar、JUnit 6、Mockito、MockMvc、H2（`MODE=MySQL`）、JaCoCo |
 
 ---
 
@@ -158,6 +158,12 @@ docker compose -f docker-compose.infra.yaml up -d
 
 # 如需宿主机联调 RocketMQ，追加宿主机编排文件：
 docker compose -f docker-compose.infra.yaml -f docker-compose.rocketmq-host.yaml up -d
+
+# application.yaml 默认连接 3307（对应 docker-compose.yaml 宿主机端口），
+# 在宿主机 IDE/命令行对接 docker-compose.infra.yaml（3306）时需覆盖 JDBC URL：
+SPRING_DATASOURCE_URL="jdbc:mysql://localhost:3306/campaign_link?useUnicode=true&characterEncoding=utf8" \
+MYSQL_PASSWORD=campaign_pass \
+  ./mvnw spring-boot:run
 ```
 
 ---
@@ -165,8 +171,8 @@ docker compose -f docker-compose.infra.yaml -f docker-compose.rocketmq-host.yaml
 ## 架构边界与运行约束
 
 - **布隆过滤器概率与容量边界**：`RouteBloomFilter` 按配置 `expected-insertions` 与 `fpp=0.01` 分配 Redis BitMap，存在约 1% 的假阳性率（假阳性会放行至下游缓存与数据库核验，不会误杀合法短链）；标准布隆过滤器不支持按键删除，且在未完成预热、位图缺失或 Redis 熔断期间以 fail-open 模式放行。
-- **跨实例缓存失效与 Pub/Sub 边界**：写事务提交后先删共享 L2、再删本机 L1，并通过 Redis Pub/Sub（`cl:route:invalidate`）广播给对等实例驱逐 L1。Pub/Sub 为尽力投递（无持久化回放）：正常网络下对等实例近实时收敛；若遇网络分区或 Redis 短暂故障丢失广播，对等实例按 L1 逻辑/物理 TTL 最终收敛。
+- **跨实例缓存失效与 Cache-Aside 边界**：写事务提交后先删共享 L2、再删本机 L1，并通过 Redis Pub/Sub（`cl:route:invalidate`）广播给对等实例驱逐 L1（监听容器启动采用 fail-open 策略，Redis 不可达时不阻断应用启动并在后台重连）。为保持读写路径简洁，本服务采用标准 Cache-Aside（不维护重型 L2 Lua 版本号补丁链）：在极窄的并发读回源与写失效交错窗口、或网络分区导致 Pub/Sub 广播丢失时，缓存条目按较短的 L1 逻辑/物理 TTL 与 L2 TTL 最终收敛。
 - **异步点击统计生产者与消费者可靠性边界**：
   - **生产者侧（Best-Effort）**：302 热路径优先保障跳转延迟，当进程遭遇 `SIGKILL`/断电、内存队列满载或进入 `SHEDDING` 过载保护态时，未落盘的点击事件会被主动丢弃；`STATS_ROCKETMQ_ENABLED=false`（直连模式）下遇到瞬时 DB 故障也会丢弃当前批次以维持后台线程运行；
-  - **消费者侧（At-Least-Once + 幂等去重）**：RocketMQ 模式下已成功投递至 Broker 的批次由消费者按 `click_batch_dedup` 单事务去重落库，瞬态 DB 故障时通过 `ackIndex` 仅重投失败位置及后续消息，避免重复累加。
+  - **消费者侧（At-Least-Once + 幂等去重）**：RocketMQ 模式下已成功投递至 Broker 的批次由消费者按 `click_batch_dedup` 单事务去重落库；首条消息落库失败返回 `RECONSUME_LATER` 整批重投，批次中间失败时设置 `ackIndex = index - 1` 并返回 `CONSUME_SUCCESS` 仅重投失败位置及后续消息，避免重复累加。
 - **安全配置提醒**：默认 Compose 凭据、免鉴权 `/api/**` 与开启的 Scalar 文档仅适用于本地开发与测试；生产部署请在网关层接入管理面认证授权、通过外部 Secret 注入数据库凭据，并按需关闭 `SPRINGDOC_ENABLED` / `SCALAR_ENABLED` 与限制 `/actuator/**` 内网访问。
