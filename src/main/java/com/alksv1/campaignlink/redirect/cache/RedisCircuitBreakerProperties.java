@@ -10,10 +10,10 @@ import org.springframework.validation.annotation.Validated;
 import java.time.Duration;
 
 /**
- * 跳转链路 Redis 零依赖熔断器配置（保护布隆过滤器、L2 Redis 路由缓存与跨实例分布式锁）。
+ * 跳转链路基于 Resilience4j 的 Redis 熔断器配置（保护布隆过滤器、L2 Redis 路由缓存与失效广播）。
  * <p>
  * 配合 Lettuce 短命令超时（如 {@code 100ms}）使用：当 Redis 持续超时或不可达达到连续失败阈值时，
- * 熔断器快速打开并在熔断窗口内 ~0ms 短路所有 Redis 访问（统一 fail-open 降级至下游链路），
+ * 熔断器快速打开并在冷却窗口内短路所有 Redis 访问（统一 fail-open 降级至下游链路），
  * 避免每个请求都重复阻塞在命令超时上拖垮 Tomcat 线程池。
  */
 @Validated

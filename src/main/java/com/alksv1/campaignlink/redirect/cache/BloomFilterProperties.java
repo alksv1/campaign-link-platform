@@ -10,7 +10,7 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
 import org.springframework.validation.annotation.Validated;
 
 /**
- * Redis BitMap 布隆过滤器配置（用于 L1 未命中后前置拦截不存在短码，防止缓存穿透打穿 L2/分布式锁/MySQL）。
+ * Redis BitMap 布隆过滤器配置（用于 L1 未命中后前置拦截不存在短码，防止缓存穿透打穿 L2/MySQL）。
  */
 @Validated
 @ConfigurationProperties(prefix = "campaign-link.cache.bloom")

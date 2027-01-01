@@ -22,8 +22,7 @@ public class OpenApiConfig {
                         new Tag().name("Campaigns").description("营销活动管理：创建、查询与更新活动及其状态与有效时间窗口"),
                         new Tag().name("Tracking Links").description("渠道短链管理：为活动生成 8 位区分大小写短码、查询短链及切换短链状态"),
                         new Tag().name("Redirect").description("短链 302 跳转：校验短链与活动状态及时间窗口，返回 302 Found 并记录点击事件"),
-                        new Tag().name("Campaign Stats").description("点击统计：按活动查询总点击数及各渠道点击分布"),
-                        new Tag().name("Hotkeys").description("实时热点观测：查询 HeavyKeeper Top-K 热点短码、估算访问频次与 L1 自动晋升滞回状态")
+                        new Tag().name("Campaign Stats").description("点击统计：按活动查询总点击数及各渠道点击分布")
                 ));
     }
 }

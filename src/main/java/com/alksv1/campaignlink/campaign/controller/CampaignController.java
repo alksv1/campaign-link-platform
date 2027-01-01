@@ -148,7 +148,7 @@ public class CampaignController {
 
     @Operation(
             summary = "风控紧急封禁营销活动",
-            description = "原子递增 banVersion 并置状态为 BLOCKED，事务提交后立即写入双层封禁闸门、强制清理 L2/L1 路由缓存并将热点短码移出 HOT_L1 延长缓存态。"
+            description = "将活动状态置为 BLOCKED 并记录封禁原因与时间，事务提交后清理 L2/L1 路由缓存并经 Redis Pub/Sub 广播对等实例失效 L1。"
     )
     @ApiResponses({
             @ApiResponse(
@@ -174,7 +174,7 @@ public class CampaignController {
 
     @Operation(
             summary = "解除活动风控封禁",
-            description = "原子递增 banVersion、清空封禁原因与封禁时间并恢复为目标状态（默认 PAUSED，可选 ACTIVE），事务提交后同步解封双层闸门并失效相关路由缓存。"
+            description = "清空封禁原因与封禁时间并恢复为目标状态（默认 PAUSED，可选 ACTIVE），事务提交后清理 L2/L1 路由缓存并经 Redis Pub/Sub 广播对等实例失效 L1。"
     )
     @ApiResponses({
             @ApiResponse(

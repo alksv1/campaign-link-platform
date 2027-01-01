@@ -159,11 +159,11 @@ jobs:
           CACHE_DB_BACKSOURCE_LIMITER_MAX_CONCURRENT="20"
           CACHE_DB_BACKSOURCE_LIMITER_ACQUIRE_TIMEOUT="20ms"
 
-          # Default v0.4.0 async stats, degradation & RocketMQ flags
+          # Default async stats, 2-state overload guard & RocketMQ flags
           STATS_ASYNC_ENABLED="true"
           STATS_ASYNC_FLUSH_INTERVAL="1000ms"
           STATS_DEGRADATION_ENABLED="true"
-          STATS_DEGRADATION_CONSECUTIVE_FAILURES_TO_LEVEL2="3"
+          STATS_DEGRADATION_CONSECUTIVE_FAILURES_TO_SHED="3"
           STATS_DEGRADATION_FAILURE_COOLDOWN="15s"
           STATS_DEGRADATION_RECOVERY_COOLDOWN="5s"
           STATS_ROCKETMQ_ENABLED="false"
@@ -174,7 +174,6 @@ jobs:
               CACHE_L1_ENABLED="true"
               CACHE_L2_ENABLED="true"
               SINGLEFLIGHT_ENABLED="true"
-              CACHE_LOCK_ENABLED="true"
               STATS_ASYNC_ENABLED="true"
               STATS_ROCKETMQ_ENABLED="true"
               STATS_DEGRADATION_ENABLED="true"
@@ -183,7 +182,6 @@ jobs:
               CACHE_L1_ENABLED="true"
               CACHE_L2_ENABLED="true"
               SINGLEFLIGHT_ENABLED="true"
-              CACHE_LOCK_ENABLED="true"
               STATS_ASYNC_ENABLED="false"
               STATS_ROCKETMQ_ENABLED="false"
               ;;
@@ -191,7 +189,6 @@ jobs:
               CACHE_L1_ENABLED="true"
               CACHE_L2_ENABLED="true"
               SINGLEFLIGHT_ENABLED="true"
-              CACHE_LOCK_ENABLED="true"
               STATS_ASYNC_ENABLED="true"
               STATS_ROCKETMQ_ENABLED="false"
               ;;
@@ -199,13 +196,12 @@ jobs:
               CACHE_L1_ENABLED="true"
               CACHE_L2_ENABLED="true"
               SINGLEFLIGHT_ENABLED="true"
-              CACHE_LOCK_ENABLED="true"
               STATS_ASYNC_ENABLED="true"
               STATS_ASYNC_FLUSH_INTERVAL="500ms"
               STATS_ROCKETMQ_ENABLED="true"
               STATS_ROCKETMQ_SEND_TIMEOUT="1000ms"
               STATS_DEGRADATION_ENABLED="true"
-              STATS_DEGRADATION_CONSECUTIVE_FAILURES_TO_LEVEL2="3"
+              STATS_DEGRADATION_CONSECUTIVE_FAILURES_TO_SHED="3"
               STATS_DEGRADATION_FAILURE_COOLDOWN="5s"
               STATS_DEGRADATION_RECOVERY_COOLDOWN="3s"
               ;;
@@ -213,25 +209,21 @@ jobs:
               CACHE_L1_ENABLED="false"
               CACHE_L2_ENABLED="true"
               SINGLEFLIGHT_ENABLED="false"
-              CACHE_LOCK_ENABLED="false"
               ;;
             l2-protected)
               CACHE_L1_ENABLED="false"
               CACHE_L2_ENABLED="true"
               SINGLEFLIGHT_ENABLED="true"
-              CACHE_LOCK_ENABLED="true"
               ;;
             l1-l2-unprotected)
               CACHE_L1_ENABLED="true"
               CACHE_L2_ENABLED="true"
               SINGLEFLIGHT_ENABLED="false"
-              CACHE_LOCK_ENABLED="false"
               ;;
             mysql-only)
               CACHE_L1_ENABLED="false"
               CACHE_L2_ENABLED="false"
               SINGLEFLIGHT_ENABLED="false"
-              CACHE_LOCK_ENABLED="false"
               CACHE_BLOOM_ENABLED="false"
               CACHE_DB_BACKSOURCE_LIMITER_ENABLED="false"
               ;;
@@ -239,7 +231,6 @@ jobs:
               CACHE_L1_ENABLED="true"
               CACHE_L2_ENABLED="true"
               SINGLEFLIGHT_ENABLED="true"
-              CACHE_LOCK_ENABLED="true"
               CACHE_BLOOM_ENABLED="false"
               STATS_ROCKETMQ_ENABLED="true"
               ;;
@@ -247,7 +238,6 @@ jobs:
               CACHE_L1_ENABLED="true"
               CACHE_L2_ENABLED="true"
               SINGLEFLIGHT_ENABLED="true"
-              CACHE_LOCK_ENABLED="true"
               CACHE_L1_LOGICAL_EXPIRE_ENABLED="false"
               STATS_ROCKETMQ_ENABLED="true"
               ;;
@@ -255,7 +245,6 @@ jobs:
               CACHE_L1_ENABLED="true"
               CACHE_L2_ENABLED="true"
               SINGLEFLIGHT_ENABLED="true"
-              CACHE_LOCK_ENABLED="true"
               CACHE_L1_TTL_SECONDS="5"
               CACHE_L1_LOGICAL_TTL_JITTER_SECONDS="0"
               CACHE_L1_STALE_TTL_SECONDS="300"
@@ -296,7 +285,6 @@ jobs:
             printf 'CACHE_L1_LOGICAL_TTL_JITTER_SECONDS=%s\n' "${CACHE_L1_LOGICAL_TTL_JITTER_SECONDS}"
             printf 'CACHE_L2_ENABLED=%s\n' "${CACHE_L2_ENABLED}"
             printf 'SINGLEFLIGHT_ENABLED=%s\n' "${SINGLEFLIGHT_ENABLED}"
-            printf 'CACHE_LOCK_ENABLED=%s\n' "${CACHE_LOCK_ENABLED}"
             printf 'CACHE_BLOOM_ENABLED=%s\n' "${CACHE_BLOOM_ENABLED}"
             printf 'CACHE_REDIS_CB_ENABLED=%s\n' "${CACHE_REDIS_CB_ENABLED}"
             printf 'CACHE_REDIS_CB_OPEN_DURATION=%s\n' "${CACHE_REDIS_CB_OPEN_DURATION}"
@@ -306,7 +294,7 @@ jobs:
             printf 'STATS_ASYNC_ENABLED=%s\n' "${STATS_ASYNC_ENABLED}"
             printf 'STATS_ASYNC_FLUSH_INTERVAL=%s\n' "${STATS_ASYNC_FLUSH_INTERVAL}"
             printf 'STATS_DEGRADATION_ENABLED=%s\n' "${STATS_DEGRADATION_ENABLED}"
-            printf 'STATS_DEGRADATION_CONSECUTIVE_FAILURES_TO_LEVEL2=%s\n' "${STATS_DEGRADATION_CONSECUTIVE_FAILURES_TO_LEVEL2}"
+            printf 'STATS_DEGRADATION_CONSECUTIVE_FAILURES_TO_SHED=%s\n' "${STATS_DEGRADATION_CONSECUTIVE_FAILURES_TO_SHED}"
             printf 'STATS_DEGRADATION_FAILURE_COOLDOWN=%s\n' "${STATS_DEGRADATION_FAILURE_COOLDOWN}"
             printf 'STATS_DEGRADATION_RECOVERY_COOLDOWN=%s\n' "${STATS_DEGRADATION_RECOVERY_COOLDOWN}"
             printf 'STATS_ROCKETMQ_ENABLED=%s\n' "${STATS_ROCKETMQ_ENABLED}"
@@ -320,7 +308,7 @@ jobs:
 
           echo "Resolved APP_IMAGE=${APP_IMAGE}"
           echo "Resolved SCENARIOS=${SCENARIOS} (fault_delay=${FAULT_DELAY_SECONDS}s, fault_duration=${FAULT_DURATION_SECONDS}s)"
-          echo "Resolved CACHE_PROFILE=${CACHE_PROFILE} (L1=${CACHE_L1_ENABLED}, L1_TTL=${CACHE_L1_TTL_SECONDS}s, LOGICAL_EXPIRE=${CACHE_L1_LOGICAL_EXPIRE_ENABLED}, L2=${CACHE_L2_ENABLED}, SF=${SINGLEFLIGHT_ENABLED}, LOCK=${CACHE_LOCK_ENABLED}, BLOOM=${CACHE_BLOOM_ENABLED}, CB_OPEN=${CACHE_REDIS_CB_OPEN_DURATION}, DB_LIMITER=${CACHE_DB_BACKSOURCE_LIMITER_ENABLED}, DB_MAX_CONC=${CACHE_DB_BACKSOURCE_LIMITER_MAX_CONCURRENT}, STATS_ASYNC=${STATS_ASYNC_ENABLED}, STATS_MQ=${STATS_ROCKETMQ_ENABLED}, FLUSH=${STATS_ASYNC_FLUSH_INTERVAL}, MQ_TIMEOUT=${STATS_ROCKETMQ_SEND_TIMEOUT}, FAIL_COOLDOWN=${STATS_DEGRADATION_FAILURE_COOLDOWN}, REC_COOLDOWN=${STATS_DEGRADATION_RECOVERY_COOLDOWN})"
+          echo "Resolved CACHE_PROFILE=${CACHE_PROFILE} (L1=${CACHE_L1_ENABLED}, L1_TTL=${CACHE_L1_TTL_SECONDS}s, LOGICAL_EXPIRE=${CACHE_L1_LOGICAL_EXPIRE_ENABLED}, L2=${CACHE_L2_ENABLED}, SF=${SINGLEFLIGHT_ENABLED}, BLOOM=${CACHE_BLOOM_ENABLED}, CB_OPEN=${CACHE_REDIS_CB_OPEN_DURATION}, DB_LIMITER=${CACHE_DB_BACKSOURCE_LIMITER_ENABLED}, DB_MAX_CONC=${CACHE_DB_BACKSOURCE_LIMITER_MAX_CONCURRENT}, STATS_ASYNC=${STATS_ASYNC_ENABLED}, STATS_MQ=${STATS_ROCKETMQ_ENABLED}, FLUSH=${STATS_ASYNC_FLUSH_INTERVAL}, MQ_TIMEOUT=${STATS_ROCKETMQ_SEND_TIMEOUT}, FAIL_COOLDOWN=${STATS_DEGRADATION_FAILURE_COOLDOWN}, REC_COOLDOWN=${STATS_DEGRADATION_RECOVERY_COOLDOWN})"
 
       - name: Install wrk
         run: |

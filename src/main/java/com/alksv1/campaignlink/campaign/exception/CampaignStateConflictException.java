@@ -1,4 +1,4 @@
-package com.alksv1.campaignlink.risk.exception;
+package com.alksv1.campaignlink.campaign.exception;
 
 /**
  * 活动状态冲突异常（映射为 {@code 409 Conflict}），用于防止常规编辑覆盖已封禁活动，或对未封禁活动重复解封。

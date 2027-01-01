@@ -1,11 +1,14 @@
 package com.alksv1.campaignlink.redirect;
 
+import com.alksv1.campaignlink.campaign.dto.CampaignBlockRequest;
+import com.alksv1.campaignlink.campaign.dto.CampaignUnblockRequest;
 import com.alksv1.campaignlink.campaign.dto.CampaignUpdateRequest;
 import com.alksv1.campaignlink.campaign.entity.Campaign;
 import com.alksv1.campaignlink.campaign.mapper.CampaignMapper;
 import com.alksv1.campaignlink.campaign.service.CampaignService;
 import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
+import com.alksv1.campaignlink.redirect.cache.RouteCacheInvalidationBroadcaster;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkResponse;
 import com.alksv1.campaignlink.trackinglink.dto.TrackingLinkStatusUpdateRequest;
 import com.alksv1.campaignlink.trackinglink.entity.TrackingLink;
@@ -22,6 +25,8 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import javax.sql.DataSource;
+import java.sql.Connection;
 import java.util.Collection;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -37,7 +42,11 @@ import static org.mockito.Mockito.verifyNoInteractions;
         "spring.datasource.url=jdbc:h2:mem:route_cache_invalidation_tx;MODE=MySQL",
         "spring.datasource.driver-class-name=org.h2.Driver",
         "spring.datasource.username=sa",
-        "spring.datasource.password="
+        "spring.datasource.password=",
+        "spring.datasource.hikari.maximum-pool-size=2",
+        "spring.datasource.hikari.minimum-idle=2",
+        "spring.datasource.hikari.connection-timeout=1000",
+        "spring.datasource.hikari.validation-timeout=500"
 })
 class RouteCacheInvalidationTransactionTest {
 
@@ -59,11 +68,17 @@ class RouteCacheInvalidationTransactionTest {
     @Autowired
     private JdbcTemplate jdbcTemplate;
 
+    @Autowired
+    private DataSource dataSource;
+
     @MockitoBean
     private RedisRouteCache redisRouteCache;
 
     @MockitoBean
     private LocalRouteCache localRouteCache;
+
+    @MockitoBean
+    private RouteCacheInvalidationBroadcaster invalidationBroadcaster;
 
     @AfterEach
     void tearDown() {
@@ -152,6 +167,38 @@ class RouteCacheInvalidationTransactionTest {
 
         verifyNoInteractions(redisRouteCache, localRouteCache);
         assertThat(campaignService.getById(campaignId).status()).isEqualTo("ACTIVE");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void blockAndUnblockEvictAndBroadcastWithoutDeadlockingWhenOnlyOneConnectionRemains() throws Exception {
+        long campaignId = insertCampaign("单连接池封禁解封活动", "ACTIVE");
+        insertTrackingLink(campaignId, "wechat", "PoolBlk1", "ACTIVE");
+        insertTrackingLink(campaignId, "douyin", "PoolBlk2", "ACTIVE");
+
+        // Occupy 1 of the 2 pool connections so only 1 connection remains available for block/unblock + AFTER_COMMIT
+        try (Connection ignored = dataSource.getConnection()) {
+            campaignService.block(campaignId, new CampaignBlockRequest("pool-size-1-check"));
+            campaignService.unblock(campaignId, new CampaignUnblockRequest("ACTIVE"));
+        }
+
+        ArgumentCaptor<Collection<String>> l2Captor = ArgumentCaptor.forClass(Collection.class);
+        ArgumentCaptor<Collection<String>> l1Captor = ArgumentCaptor.forClass(Collection.class);
+        ArgumentCaptor<Collection<String>> pubSubCaptor = ArgumentCaptor.forClass(Collection.class);
+        InOrder order = inOrder(redisRouteCache, localRouteCache, invalidationBroadcaster);
+        order.verify(redisRouteCache).evictAll(l2Captor.capture());
+        order.verify(localRouteCache).evictAll(l1Captor.capture());
+        order.verify(invalidationBroadcaster).publish(pubSubCaptor.capture());
+        order.verify(redisRouteCache).evictAll(l2Captor.capture());
+        order.verify(localRouteCache).evictAll(l1Captor.capture());
+        order.verify(invalidationBroadcaster).publish(pubSubCaptor.capture());
+
+        assertThat(l2Captor.getAllValues().get(0)).containsExactlyInAnyOrder("PoolBlk1", "PoolBlk2");
+        assertThat(l1Captor.getAllValues().get(0)).containsExactlyInAnyOrder("PoolBlk1", "PoolBlk2");
+        assertThat(pubSubCaptor.getAllValues().get(0)).containsExactlyInAnyOrder("PoolBlk1", "PoolBlk2");
+        assertThat(l2Captor.getAllValues().get(1)).containsExactlyInAnyOrder("PoolBlk1", "PoolBlk2");
+        assertThat(l1Captor.getAllValues().get(1)).containsExactlyInAnyOrder("PoolBlk1", "PoolBlk2");
+        assertThat(pubSubCaptor.getAllValues().get(1)).containsExactlyInAnyOrder("PoolBlk1", "PoolBlk2");
     }
 
     @Test

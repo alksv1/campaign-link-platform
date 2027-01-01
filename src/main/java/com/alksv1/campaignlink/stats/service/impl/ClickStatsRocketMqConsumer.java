@@ -34,8 +34,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * 消费端采取 At-Least-Once + {@code click_batch_dedup} 幂等去重语义：
  * <ul>
  *   <li>反序列化损坏或业务不变式非法的毒丸消息直接记录指标并跳过，避免无限重试阻塞队列；</li>
- *   <li>持久化阶段发生瞬态数据库异常时返回 {@link ConsumeConcurrentlyStatus#RECONSUME_LATER}，
- *       依赖 RocketMQ 退避重投与 {@link ClickStatsBatchService} 幂等去重保障零重复累加。</li>
+ *   <li>持久化阶段发生瞬态数据库异常时：若首条消息失败（{@code index == 0}）或上下文为空，返回
+ *       {@link ConsumeConcurrentlyStatus#RECONSUME_LATER} 触发整批退避重投；若批次中间失败（{@code index > 0}），
+ *       遵循 RocketMQ 协议设置 {@code context.setAckIndex(index - 1)} 并返回
+ *       {@link ConsumeConcurrentlyStatus#CONSUME_SUCCESS}，使已落库的 {@code [0..index-1]} 完成 ACK、
+ *       仅将 {@code [index..size-1]} 退回 Broker 重投，配合 {@link ClickStatsBatchService} 幂等去重保障零重复累加。</li>
  * </ul></p>
  */
 @Service
@@ -92,8 +95,8 @@ public class ClickStatsRocketMqConsumer implements SmartLifecycle, AutoCloseable
             return ConsumeConcurrentlyStatus.CONSUME_SUCCESS;
         }
 
-        boolean retryRequired = false;
-        for (MessageExt message : messages) {
+        for (int index = 0; index < messages.size(); index++) {
+            MessageExt message = messages.get(index);
             if (message == null) {
                 continue;
             }
@@ -127,20 +130,23 @@ public class ClickStatsRocketMqConsumer implements SmartLifecycle, AutoCloseable
                 consumeLatencyTimer.record(System.nanoTime() - startNanos, TimeUnit.NANOSECONDS);
             } catch (RuntimeException exception) {
                 retryCounter.increment();
-                retryRequired = true;
                 log.warn(
-                        "消费点击统计批次落库失败，将由 RocketMQ 重试投递: msgId={}, batchId={}, reconsumeTimes={}",
+                        "消费点击统计批次落库失败，将由 RocketMQ 从失败位置重试投递: msgId={}, batchId={}, failedIndex={}, reconsumeTimes={}",
                         msgId,
                         batch.batchId(),
+                        index,
                         message.getReconsumeTimes(),
                         exception
                 );
+                if (index > 0 && context != null) {
+                    context.setAckIndex(index - 1);
+                    return ConsumeConcurrentlyStatus.CONSUME_SUCCESS;
+                }
+                return ConsumeConcurrentlyStatus.RECONSUME_LATER;
             }
         }
 
-        return retryRequired
-                ? ConsumeConcurrentlyStatus.RECONSUME_LATER
-                : ConsumeConcurrentlyStatus.CONSUME_SUCCESS;
+        return ConsumeConcurrentlyStatus.CONSUME_SUCCESS;
     }
 
     @Override

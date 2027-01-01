@@ -1,8 +1,5 @@
 package com.alksv1.campaignlink.redirect;
 
-import com.alksv1.campaignlink.hotkey.service.HotkeyDetector;
-import com.alksv1.campaignlink.hotkey.service.HotkeyPromotionManager;
-import com.alksv1.campaignlink.hotkey.service.impl.DefaultHotkeyPromotionManager;
 import com.alksv1.campaignlink.redirect.cache.LocalRouteCache;
 import com.alksv1.campaignlink.stats.entity.ClickEvent;
 import com.alksv1.campaignlink.stats.mapper.ClickEventMapper;
@@ -50,7 +47,6 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "spring.datasource.password=",
         "campaign-link.cache.bloom.enabled=false",
         "campaign-link.cache.l2.enabled=false",
-        "campaign-link.cache.lock.enabled=false",
         "campaign-link.stats.async.flush-interval=60s"
 })
 @AutoConfigureMockMvc
@@ -88,12 +84,6 @@ class RedirectStatsEndToEndTest {
 
     @Autowired
     private MeterRegistry meterRegistry;
-
-    @Autowired
-    private HotkeyDetector hotkeyDetector;
-
-    @Autowired
-    private HotkeyPromotionManager hotkeyPromotionManager;
 
     @Autowired
     private ClickEventMapper clickEventMapper;
@@ -498,12 +488,12 @@ class RedirectStatsEndToEndTest {
     }
 
     @Test
-    void returns302WithoutErrorsAndShedsStatsWhenDegradationIsForcedToLevel2() throws Exception {
+    void returns302WithoutErrorsAndShedsStatsWhenOverloadGuardIsForcedToShedding() throws Exception {
         MvcResult campaignResult = mvc.perform(post("/api/campaigns")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
-                                  "name": "Level 2 熔断保护端到端活动",
+                                  "name": "SHEDDING 过载保护端到端活动",
                                   "status": "ACTIVE",
                                   "startAt": "2026-06-14T00:00:00",
                                   "endAt": "2026-06-20T23:59:59"
@@ -518,7 +508,7 @@ class RedirectStatsEndToEndTest {
                         .content("""
                                 {
                                   "channel": "douyin",
-                                  "targetUrl": "https://example.com/degraded-level2",
+                                  "targetUrl": "https://example.com/degraded-shedding",
                                   "status": "ACTIVE"
                                 }
                                 """))
@@ -531,13 +521,13 @@ class RedirectStatsEndToEndTest {
                 .counter()
                 .count();
 
-        statsDegradationController.setManualOverride(StatsDegradationLevel.LEVEL_2);
+        statsDegradationController.setManualOverride(StatsDegradationLevel.SHEDDING);
 
         for (int i = 0; i < 3; i++) {
             mvc.perform(get("/r/{shortCode}", shortCode)
                             .header(HttpHeaders.USER_AGENT, "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) Mobile/15E148 Safari/604.1"))
                     .andExpect(status().isFound())
-                    .andExpect(header().string(HttpHeaders.LOCATION, "https://example.com/degraded-level2"))
+                    .andExpect(header().string(HttpHeaders.LOCATION, "https://example.com/degraded-shedding"))
                     .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"));
         }
 
@@ -559,133 +549,6 @@ class RedirectStatsEndToEndTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.totalClicks").value(0))
                 .andExpect(jsonPath("$.channelStats").isEmpty());
-    }
-
-    @Test
-    void preservesExactPvWithUnknownUaDimensionsWhenDegradationIsForcedToLevel1() throws Exception {
-        MvcResult campaignResult = mvc.perform(post("/api/campaigns")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {
-                                  "name": "Level 1 轻量化降级端到端活动",
-                                  "status": "ACTIVE",
-                                  "startAt": "2026-06-14T00:00:00",
-                                  "endAt": "2026-06-20T23:59:59"
-                                }
-                                """))
-                .andExpect(status().isCreated())
-                .andReturn();
-        long campaignId = extractLongField(campaignResult.getResponse().getContentAsString(), "id");
-
-        MvcResult linkResult = mvc.perform(post("/api/campaigns/{campaignId}/tracking-links", campaignId)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {
-                                  "channel": "wechat",
-                                  "targetUrl": "https://example.com/degraded-level1",
-                                  "status": "ACTIVE"
-                                }
-                                """))
-                .andExpect(status().isCreated())
-                .andReturn();
-        String shortCode = extractStringField(linkResult.getResponse().getContentAsString(), "shortCode");
-
-        statsDegradationController.setManualOverride(StatsDegradationLevel.LEVEL_1);
-
-        for (int i = 0; i < 10; i++) {
-            mvc.perform(get("/r/{shortCode}", shortCode)
-                            .header(HttpHeaders.USER_AGENT, "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) Mobile/15E148 MicroMessenger/8.0"))
-                    .andExpect(status().isFound())
-                    .andExpect(header().string(HttpHeaders.LOCATION, "https://example.com/degraded-level1"))
-                    .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"));
-        }
-
-        asyncClickEventRecorder.flushNow();
-
-        mvc.perform(get("/api/campaigns/{campaignId}/stats", campaignId))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.campaignId").value(campaignId))
-                .andExpect(jsonPath("$.totalClicks").value(10));
-
-        List<Map<String, Object>> buckets = jdbcTemplate.queryForList(
-                "SELECT channel, device_type, browser_type, click_count FROM click_stats_minute WHERE campaign_id = ? ORDER BY channel ASC",
-                campaignId
-        );
-        assertThat(buckets).hasSize(2);
-        assertThat(buckets).allSatisfy(row -> {
-            assertThat(row).containsEntry("DEVICE_TYPE", "UNKNOWN");
-            assertThat(row).containsEntry("BROWSER_TYPE", "UNKNOWN");
-        });
-        assertThat(buckets.get(0))
-                .containsEntry("CHANNEL", StatsDegradationLevel.LEVEL_1_UNSAMPLED_CHANNEL)
-                .containsEntry("CLICK_COUNT", 9L);
-        assertThat(buckets.get(1))
-                .containsEntry("CHANNEL", "wechat")
-                .containsEntry("CLICK_COUNT", 1L);
-    }
-
-    @Test
-    void detectsHotShortCodePromotesToHotL1AndExposesViaHotkeysEndpoint() throws Exception {
-        MvcResult campaignResult = mvc.perform(post("/api/campaigns")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {
-                                  "name": "热点探测与晋升端到端活动",
-                                  "status": "ACTIVE",
-                                  "startAt": "2026-06-14T00:00:00",
-                                  "endAt": "2026-06-20T23:59:59"
-                                }
-                                """))
-                .andExpect(status().isCreated())
-                .andReturn();
-        long campaignId = extractLongField(campaignResult.getResponse().getContentAsString(), "id");
-
-        MvcResult linkResult = mvc.perform(post("/api/campaigns/{campaignId}/tracking-links", campaignId)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {
-                                  "channel": "douyin",
-                                  "targetUrl": "https://example.com/e2e-hotkey",
-                                  "status": "ACTIVE"
-                                }
-                                """))
-                .andExpect(status().isCreated())
-                .andReturn();
-        String shortCode = extractStringField(linkResult.getResponse().getContentAsString(), "shortCode");
-
-        double promotionsBefore = meterRegistry.get(DefaultHotkeyPromotionManager.L1_PROMOTIONS_METRIC)
-                .counter()
-                .count();
-
-        // 连续发起 200 次 302 跳转（绝大多数命中 L1 FRESH_HIT，但前置旁路采样仍全部计入 HeavyKeeper）
-        for (int i = 0; i < 200; i++) {
-            mvc.perform(get("/r/{shortCode}", shortCode))
-                    .andExpect(status().isFound())
-                    .andExpect(header().string(HttpHeaders.LOCATION, "https://example.com/e2e-hotkey"));
-        }
-        hotkeyDetector.flushNow();
-
-        assertThat(hotkeyPromotionManager.isHot(shortCode)).isTrue();
-
-        mvc.perform(get("/api/hotkeys").param("limit", "5"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.enabled").value(true))
-                .andExpect(jsonPath("$.promotionEnabled").value(true))
-                .andExpect(jsonPath("$.activeHotCount").value(org.hamcrest.Matchers.greaterThanOrEqualTo(1)))
-                .andExpect(jsonPath("$.hotkeys[0].shortCode").value(shortCode))
-                .andExpect(jsonPath("$.hotkeys[0].estimatedCount").value(200))
-                .andExpect(jsonPath("$.hotkeys[0].state").value("HOT_L1"))
-                .andExpect(jsonPath("$.hotkeys[0].promotedAt").isNotEmpty());
-
-        // 清空本机 L1 后再次访问，触发 HOT_L1 延长逻辑 TTL 回填并递增 l1.promotions 计数
-        localRouteCache.evict(shortCode);
-        mvc.perform(get("/r/{shortCode}", shortCode))
-                .andExpect(status().isFound());
-
-        double promotionsAfter = meterRegistry.get(DefaultHotkeyPromotionManager.L1_PROMOTIONS_METRIC)
-                .counter()
-                .count();
-        assertThat(promotionsAfter - promotionsBefore).isEqualTo(1.0);
     }
 
     private static long extractLongField(String json, String fieldName) {

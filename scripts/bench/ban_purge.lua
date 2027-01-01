@@ -1,7 +1,7 @@
 -- wrk Lua script: Experiment 5 (ban-purge) focused hot-code traffic.
 -- Continuously hits the leading HOT_COUNT short codes (default: 2) belonging to the seeded
--- campaign so they promote to HOT_L1 (120s extended logical TTL) during warmup, then cleanly
--- tracks live mid-load transition from HTTP 302 (pre-ban) to HTTP 410 (post-ban).
+-- campaign so they warm L1/L2 route caches during warmup, then cleanly tracks live mid-load
+-- transition from HTTP 302 (pre-ban) to HTTP 410 (post-ban).
 -- Environment variables:
 --   SHORT_CODES_FILE : path to newline-delimited short codes file (default: short_codes.txt)
 --   HOT_COUNT        : number of leading hot short codes to target (default: 2)

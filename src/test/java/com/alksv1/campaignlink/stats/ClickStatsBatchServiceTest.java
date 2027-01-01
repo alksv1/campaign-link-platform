@@ -106,6 +106,10 @@ class ClickStatsBatchServiceTest {
                     .isInstanceOf(IllegalArgumentException.class);
             assertThatThrownBy(() -> new ClickStatsBucket(1L, 2L, "   ", unaligned, null, null, 1L))
                     .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> new ClickStatsBucket(1L, 2L, "\u0001", unaligned, null, null, 1L))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> new ClickStatsBucket(1L, 2L, " \u0007 \u3000 ", unaligned, null, null, 1L))
+                    .isInstanceOf(IllegalArgumentException.class);
             assertThatThrownBy(() -> new ClickStatsBucket(1L, 2L, "c".repeat(65), unaligned, null, null, 1L))
                     .isInstanceOf(IllegalArgumentException.class);
             assertThatThrownBy(() -> new ClickStatsBucket(1L, 2L, "wechat", null, null, null, 1L))
@@ -183,18 +187,20 @@ class ClickStatsBatchServiceTest {
                     new ClickStatsBucket(1L, 20L, "wechat", m2, "MOBILE", "CHROME", 3L),
                     new ClickStatsBucket(1L, 10L, "wechat", m1, "desktop", "firefox", 4L),
                     new ClickStatsBucket(1L, 10L, "wechat", m1.withSecond(5), "DESKTOP", "FIREFOX", 6L),
-                    new ClickStatsBucket(1L, 10L, "douyin", m1, "MOBILE", "DOUYIN", 5L)
+                    new ClickStatsBucket(1L, 10L, "DouYin", m1, "MOBILE", "DOUYIN", 5L),
+                    new ClickStatsBucket(1L, 10L, "alpha", m1, "MOBILE", "CHROME", 1L)
             ));
 
             BatchPersistResult result = service.persistBatch(batch);
 
             assertThat(result).isEqualTo(BatchPersistResult.APPLIED);
-            verify(dedupMapper).insertIgnore("sort-batch-001", 4, 20L);
+            verify(dedupMapper).insertIgnore("sort-batch-001", 5, 21L);
 
             ArgumentCaptor<List<ClickStatsBucket>> captor = ArgumentCaptor.forClass(List.class);
             verify(minuteMapper).batchUpsert(captor.capture());
             assertThat(captor.getValue()).containsExactly(
-                    new ClickStatsBucket(1L, 10L, "douyin", LocalDateTime.of(2026, 6, 15, 10, 1, 0), "MOBILE", "DOUYIN", 5L),
+                    new ClickStatsBucket(1L, 10L, "alpha", LocalDateTime.of(2026, 6, 15, 10, 1, 0), "MOBILE", "CHROME", 1L),
+                    new ClickStatsBucket(1L, 10L, "DouYin", LocalDateTime.of(2026, 6, 15, 10, 1, 0), "MOBILE", "DOUYIN", 5L),
                     new ClickStatsBucket(1L, 10L, "wechat", LocalDateTime.of(2026, 6, 15, 10, 1, 0), "DESKTOP", "FIREFOX", 10L),
                     new ClickStatsBucket(1L, 20L, "wechat", LocalDateTime.of(2026, 6, 15, 10, 2, 0), "MOBILE", "CHROME", 3L),
                     new ClickStatsBucket(2L, 10L, "weibo", LocalDateTime.of(2026, 6, 15, 10, 1, 0), "MOBILE", "SAFARI", 2L)

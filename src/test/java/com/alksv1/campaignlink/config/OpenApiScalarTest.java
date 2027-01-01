@@ -55,8 +55,7 @@ class OpenApiScalarTest {
                 .andExpect(jsonPath("$.paths['/r/{shortCode}'].get.responses['404']").exists())
                 .andExpect(jsonPath("$.paths['/r/{shortCode}'].get.responses['410']").exists())
                 .andExpect(jsonPath("$.paths['/r/{shortCode}'].get.responses['503']").exists())
-                .andExpect(jsonPath("$.paths['/api/campaigns/{campaignId}/stats'].get").exists())
-                .andExpect(jsonPath("$.paths['/api/hotkeys'].get").exists());
+                .andExpect(jsonPath("$.paths['/api/campaigns/{campaignId}/stats'].get").exists());
     }
 
     @Test
@@ -117,10 +116,6 @@ class OpenApiScalarTest {
                 .andExpect(jsonPath("$.components.schemas.ChannelClickStats.description").value("渠道点击统计项"))
                 .andExpect(jsonPath("$.components.schemas.ChannelClickStats.properties.channel.description").isNotEmpty())
                 .andExpect(jsonPath("$.components.schemas.ChannelClickStats.properties.clicks.description").isNotEmpty())
-                .andExpect(jsonPath("$.components.schemas.HotkeysResponse.description").value("实时热点探测与 L1 自动晋升观测响应"))
-                .andExpect(jsonPath("$.components.schemas.HotkeysResponse.properties.hotkeys.description").isNotEmpty())
-                .andExpect(jsonPath("$.components.schemas.HotkeyItemResponse.description").value("单条实时热点短码观测项"))
-                .andExpect(jsonPath("$.components.schemas.HotkeyItemResponse.properties.state.description").isNotEmpty())
                 .andExpect(jsonPath("$.components.schemas.RedirectTarget").doesNotExist())
                 .andExpect(jsonPath("$.components.schemas.ClickEventRecordCommand").doesNotExist());
     }

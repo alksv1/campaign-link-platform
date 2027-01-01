@@ -1,4 +1,4 @@
-package com.alksv1.campaignlink.risk;
+package com.alksv1.campaignlink.campaign;
 
 import com.alksv1.campaignlink.campaign.entity.Campaign;
 import com.alksv1.campaignlink.campaign.mapper.CampaignMapper;
@@ -24,8 +24,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "spring.datasource.username=sa",
         "spring.datasource.password=",
         "campaign-link.cache.bloom.enabled=false",
-        "campaign-link.cache.l2.enabled=false",
-        "campaign-link.risk.ban-sync-on-startup=false"
+        "campaign-link.cache.l2.enabled=false"
 })
 @AutoConfigureMockMvc
 @Transactional

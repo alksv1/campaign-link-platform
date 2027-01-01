@@ -79,7 +79,7 @@ public class RouteDbBacksourceLimiter {
     /**
      * 在 MySQL 回源并发限流保护下执行数据库查询。
      * <p>
-     * 许可仅包裹 {@code loader} 执行期并在 {@code finally} 中立刻释放，避免将后续 Redis 写入或分布式锁释放纳入许可占用窗口；
+     * 许可仅包裹 {@code loader} 执行期并在 {@code finally} 中立刻释放，避免将后续 Redis 写入纳入许可占用窗口；
      * 获取许可失败（超时/耗尽/被中断）时抛出 {@link RouteBacksourceOverloadedException} 触发受控 503 快速降级。
      */
     public <T> T execute(Supplier<T> loader) {
@@ -117,7 +117,7 @@ public class RouteDbBacksourceLimiter {
         }
 
         // 先走无参非阻塞 fast-path：无竞争热路径零等待直接拿证；
-        // 同时允许已携带中断标记的线程（如分布式锁竞争退避被中断后兜底回源）在仍有空闲许可时直接获取许可，
+        // 同时允许已携带中断标记的线程在仍有空闲许可时直接获取许可，
         // 且原样保留 Thread.currentThread().isInterrupted() == true，避免 timed tryAcquire 在取证前先抛出 InterruptedException。
         boolean acquired = semaphore.tryAcquire();
         if (!acquired && acquireTimeoutNanos > 0L) {

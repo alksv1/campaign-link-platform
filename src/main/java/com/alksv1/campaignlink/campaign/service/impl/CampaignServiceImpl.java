@@ -6,21 +6,20 @@ import com.alksv1.campaignlink.campaign.dto.CampaignResponse;
 import com.alksv1.campaignlink.campaign.dto.CampaignUnblockRequest;
 import com.alksv1.campaignlink.campaign.dto.CampaignUpdateRequest;
 import com.alksv1.campaignlink.campaign.entity.Campaign;
+import com.alksv1.campaignlink.campaign.event.CampaignRiskControlEvent;
 import com.alksv1.campaignlink.campaign.event.CampaignUpdatedEvent;
 import com.alksv1.campaignlink.campaign.exception.CampaignNotFoundException;
+import com.alksv1.campaignlink.campaign.exception.CampaignStateConflictException;
 import com.alksv1.campaignlink.campaign.mapper.CampaignMapper;
 import com.alksv1.campaignlink.campaign.service.CampaignService;
 import com.alksv1.campaignlink.common.dto.PageResponse;
-import com.alksv1.campaignlink.risk.event.CampaignRiskControlEvent;
-import com.alksv1.campaignlink.risk.exception.CampaignStateConflictException;
-import org.springframework.beans.factory.annotation.Autowired;
+import com.alksv1.campaignlink.trackinglink.mapper.TrackingLinkMapper;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Clock;
 import java.time.LocalDateTime;
-import java.time.ZoneId;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Objects;
@@ -34,22 +33,20 @@ public class CampaignServiceImpl implements CampaignService {
     private static final String STATUS_PAUSED = "PAUSED";
 
     private final CampaignMapper mapper;
+    private final TrackingLinkMapper trackingLinkMapper;
     private final ApplicationEventPublisher eventPublisher;
     private final Clock clock;
 
-    @Autowired
     public CampaignServiceImpl(
             CampaignMapper mapper,
+            TrackingLinkMapper trackingLinkMapper,
             ApplicationEventPublisher eventPublisher,
             Clock clock
     ) {
         this.mapper = Objects.requireNonNull(mapper, "mapper must not be null");
+        this.trackingLinkMapper = Objects.requireNonNull(trackingLinkMapper, "trackingLinkMapper must not be null");
         this.eventPublisher = Objects.requireNonNull(eventPublisher, "eventPublisher must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
-    }
-
-    public CampaignServiceImpl(CampaignMapper mapper, ApplicationEventPublisher eventPublisher) {
-        this(mapper, eventPublisher, Clock.system(ZoneId.of("Asia/Shanghai")));
     }
 
     @Override
@@ -111,8 +108,9 @@ public class CampaignServiceImpl implements CampaignService {
             throw CampaignStateConflictException.campaignBlocked(id);
         }
         CampaignResponse updated = CampaignResponse.from(current);
-        // 通过领域事件解耦缓存失效，并交由 AFTER_COMMIT 监听器在数据库事务提交后批量删除该活动名下的路由缓存。
-        eventPublisher.publishEvent(new CampaignUpdatedEvent(updated.id()));
+        List<String> shortCodes = trackingLinkMapper.selectShortCodesByCampaignId(updated.id());
+        // 在当前事务内查出受影响短码并随事件发布，交由 AFTER_COMMIT 监听器无 DB 查询地批量失效缓存。
+        eventPublisher.publishEvent(new CampaignUpdatedEvent(updated.id(), shortCodes));
         return updated;
     }
 
@@ -129,13 +127,8 @@ public class CampaignServiceImpl implements CampaignService {
         if (blocked == null) {
             throw new CampaignNotFoundException(id);
         }
-        eventPublisher.publishEvent(new CampaignRiskControlEvent(
-                blocked.getId(),
-                true,
-                blocked.getBanVersion(),
-                blocked.getBlockReason(),
-                clock.instant()
-        ));
+        List<String> shortCodes = trackingLinkMapper.selectShortCodesByCampaignId(blocked.getId());
+        eventPublisher.publishEvent(new CampaignRiskControlEvent(blocked.getId(), true, shortCodes));
         return CampaignResponse.from(blocked);
     }
 
@@ -152,13 +145,8 @@ public class CampaignServiceImpl implements CampaignService {
         if (updatedRows == 0) {
             throw CampaignStateConflictException.campaignNotBlocked(id, current.getStatus());
         }
-        eventPublisher.publishEvent(new CampaignRiskControlEvent(
-                current.getId(),
-                false,
-                current.getBanVersion(),
-                null,
-                clock.instant()
-        ));
+        List<String> shortCodes = trackingLinkMapper.selectShortCodesByCampaignId(current.getId());
+        eventPublisher.publishEvent(new CampaignRiskControlEvent(current.getId(), false, shortCodes));
         return CampaignResponse.from(current);
     }
 }
