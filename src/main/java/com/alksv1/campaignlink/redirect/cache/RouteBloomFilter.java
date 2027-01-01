@@ -106,6 +106,13 @@ public class RouteBloomFilter {
     static final DefaultRedisScript<Long> CHECK_BITS_SCRIPT = createLongScript(CHECK_BITS_LUA_SCRIPT);
 
     private static final Logger log = LoggerFactory.getLogger(RouteBloomFilter.class);
+    private static final ThreadLocal<MessageDigest> SHA_256 = ThreadLocal.withInitial(() -> {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException exception) {
+            throw new IllegalStateException("SHA-256 algorithm not available", exception);
+        }
+    });
 
     private final StringRedisTemplate stringRedisTemplate;
     private final BloomFilterProperties properties;
@@ -178,8 +185,7 @@ public class RouteBloomFilter {
             return true;
         }
         // Redis 熔断打开时严格 fail-open 放行，确保零假阴性且不等待超时
-        RedisCircuitBreaker.Permission permission = circuitBreaker.tryAcquirePermission();
-        if (!permission.permitted()) {
+        if (!circuitBreaker.tryAcquirePermission()) {
             circuitOpenCounter.increment();
             log.debug("Redis 熔断器已打开，短路跳过 Redis 布隆过滤器查询并 fail-open 放行: shortCode={}", shortCode);
             return true;
@@ -194,7 +200,7 @@ public class RouteBloomFilter {
                     args
             );
             // 无论位图命中（1）、判定不存在（0）还是就绪哨兵缺失（-1），均代表 Redis 正常响应，记录熔断器成功
-            circuitBreaker.onSuccess(permission);
+            circuitBreaker.onSuccess();
             if (Long.valueOf(RESULT_NOT_READY).equals(result)) {
                 if (ready.compareAndSet(true, false)) {
                     log.warn(
@@ -225,7 +231,7 @@ public class RouteBloomFilter {
             );
             return true;
         } catch (RuntimeException exception) {
-            circuitBreaker.onFailure(permission);
+            circuitBreaker.onFailure(exception);
             errorCounter.increment();
             log.warn(
                     "查询 Redis 布隆过滤器失败，已 fail-open 放行回源下游链路: shortCode={}, key={}, sentinelKey={}",
@@ -252,8 +258,7 @@ public class RouteBloomFilter {
             return true;
         }
         // 熔断打开时不得静默跳过而不置位 ready=false，否则 Redis 恢复后该新短码将遭遇假阴性 404
-        RedisCircuitBreaker.Permission permission = circuitBreaker.tryAcquirePermission();
-        if (!permission.permitted()) {
+        if (!circuitBreaker.tryAcquirePermission()) {
             writeFailedCounter.increment();
             markDirty();
             log.debug(
@@ -267,12 +272,12 @@ public class RouteBloomFilter {
         Object[] args = toStringArgs(offsets);
         try {
             writeBits(args);
-            circuitBreaker.onSuccess(permission);
+            circuitBreaker.onSuccess();
             return true;
         } catch (RuntimeException exception) {
             markDirty();
             invalidateSharedReadiness();
-            circuitBreaker.onFailure(permission);
+            circuitBreaker.onFailure(exception);
             writeFailedCounter.increment();
             log.warn(
                     "写入 Redis 布隆过滤器失败，已降级为 not_ready（fail-open）以避免新短码出现假阴性: shortCode={}, key={}",
@@ -360,17 +365,16 @@ public class RouteBloomFilter {
         if (!properties.enabled()) {
             return false;
         }
-        RedisCircuitBreaker.Permission permission = circuitBreaker.tryAcquirePermission();
-        if (!permission.permitted()) {
+        if (!circuitBreaker.tryAcquirePermission()) {
             return false;
         }
         try {
             warmupToken = stringRedisTemplate.execute(BEGIN_WARMUP_SCRIPT, writeKeys,
                     dirty ? "dirty" : "clean", UUID.randomUUID().toString());
-            circuitBreaker.onSuccess(permission);
+            circuitBreaker.onSuccess();
             return warmupToken != null;
         } catch (RuntimeException exception) {
-            circuitBreaker.onFailure(permission);
+            circuitBreaker.onFailure(exception);
             log.warn(
                     "校验 Redis 布隆过滤器连通性失败，保持 fail-open（not_ready）状态: key={}",
                     properties.key(),
@@ -399,8 +403,7 @@ public class RouteBloomFilter {
         if (token == null) {
             return false;
         }
-        RedisCircuitBreaker.Permission permission = circuitBreaker.tryAcquirePermission();
-        if (!permission.permitted()) {
+        if (!circuitBreaker.tryAcquirePermission()) {
             ready.set(false);
             log.warn(
                     "Redis 熔断器已打开，无法写入 Redis 布隆过滤器就绪哨兵键，保持 fail-open（not_ready）状态: key={}, sentinelKey={}",
@@ -411,7 +414,7 @@ public class RouteBloomFilter {
         }
         try {
             Long published = stringRedisTemplate.execute(MARK_READY_SCRIPT, writeKeys, token);
-            circuitBreaker.onSuccess(permission);
+            circuitBreaker.onSuccess();
             if (!Long.valueOf(1L).equals(published)) {
                 ready.set(false);
                 return false;
@@ -420,7 +423,7 @@ public class RouteBloomFilter {
             ready.set(true);
             return true;
         } catch (RuntimeException exception) {
-            circuitBreaker.onFailure(permission);
+            circuitBreaker.onFailure(exception);
             ready.set(false);
             log.warn(
                     "写入 Redis 布隆过滤器就绪哨兵键失败，保持 fail-open（not_ready）状态: key={}, sentinelKey={}",
@@ -477,8 +480,7 @@ public class RouteBloomFilter {
     }
 
     private boolean executeAddBatch(List<String> offsetBatch, String sampleShortCode) {
-        RedisCircuitBreaker.Permission permission = circuitBreaker.tryAcquirePermission();
-        if (!permission.permitted()) {
+        if (!circuitBreaker.tryAcquirePermission()) {
             writeFailedCounter.increment();
             ready.set(false);
             log.debug(
@@ -492,10 +494,10 @@ public class RouteBloomFilter {
         Object[] args = offsetBatch.toArray(Object[]::new);
         try {
             writeBits(args);
-            circuitBreaker.onSuccess(permission);
+            circuitBreaker.onSuccess();
             return true;
         } catch (RuntimeException exception) {
-            circuitBreaker.onFailure(permission);
+            circuitBreaker.onFailure(exception);
             writeFailedCounter.increment();
             ready.set(false);
             log.warn(
@@ -518,12 +520,9 @@ public class RouteBloomFilter {
     }
 
     private static byte[] sha256(String value) {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            return digest.digest(value.getBytes(StandardCharsets.UTF_8));
-        } catch (NoSuchAlgorithmException exception) {
-            throw new IllegalStateException("SHA-256 algorithm not available", exception);
-        }
+        MessageDigest digest = SHA_256.get();
+        digest.reset();
+        return digest.digest(value.getBytes(StandardCharsets.UTF_8));
     }
 
     private static long bytesToLong(byte[] bytes, int offset) {

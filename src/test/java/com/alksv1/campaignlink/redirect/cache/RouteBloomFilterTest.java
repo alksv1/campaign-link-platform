@@ -1,5 +1,6 @@
 package com.alksv1.campaignlink.redirect.cache;
 
+import com.alksv1.campaignlink.redirect.RedirectServiceTestSupport;
 import com.alksv1.campaignlink.trackinglink.event.TrackingLinkCreatedEvent;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
@@ -12,7 +13,10 @@ import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.RedisScript;
 
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -55,7 +59,8 @@ class RouteBloomFilterTest {
         meterRegistry = new SimpleMeterRegistry();
         circuitBreaker = new RedisCircuitBreaker(
                 new RedisCircuitBreakerProperties(true, 5, Duration.ofSeconds(10), 2),
-                meterRegistry
+                meterRegistry,
+                Clock.fixed(Instant.parse("2026-06-15T04:00:00Z"), ZoneOffset.UTC)
         );
     }
 
@@ -423,9 +428,10 @@ class RouteBloomFilterTest {
         RedisCircuitBreaker openBreaker = new RedisCircuitBreaker(
                 new RedisCircuitBreakerProperties(true, 1, Duration.ofSeconds(10), 1),
                 meterRegistry,
-                () -> 1_000_000_000L
+                Clock.fixed(Instant.parse("2026-06-15T04:00:00Z"), ZoneOffset.UTC)
         );
-        openBreaker.onFailure(openBreaker.tryAcquirePermission());
+        openBreaker.tryAcquirePermission();
+        openBreaker.onFailure();
         assertThat(openBreaker.isOpen()).isTrue();
 
         BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1_000_000L, 0.01, false, 1000);
@@ -465,7 +471,7 @@ class RouteBloomFilterTest {
         RedisCircuitBreaker breaker = new RedisCircuitBreaker(
                 new RedisCircuitBreakerProperties(true, 2, Duration.ofSeconds(10), 1),
                 meterRegistry,
-                () -> 1_000_000_000L
+                Clock.fixed(Instant.parse("2026-06-15T04:00:00Z"), ZoneOffset.UTC)
         );
         BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1_000_000L, 0.01, false, 1000);
         RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, breaker, meterRegistry);
@@ -477,9 +483,11 @@ class RouteBloomFilterTest {
                 .thenThrow(new RedisConnectionFailureException("Redis timeout 2"));
 
         // 先有 1 次失败，随后 Lua 返回 0L 与 1L 都证明 Redis 健康，重置失败计数不触发熔断
-        breaker.onFailure(breaker.tryAcquirePermission());
+        breaker.tryAcquirePermission();
+        breaker.onFailure();
         assertThat(filter.mightContain("MissOk01")).isFalse();
-        breaker.onFailure(breaker.tryAcquirePermission());
+        breaker.tryAcquirePermission();
+        breaker.onFailure();
         assertThat(filter.mightContain("HitOk001")).isTrue();
         assertThat(breaker.state()).isEqualTo(RedisCircuitBreaker.State.CLOSED);
 
@@ -501,7 +509,7 @@ class RouteBloomFilterTest {
         RedisCircuitBreaker breaker = new RedisCircuitBreaker(
                 new RedisCircuitBreakerProperties(true, 2, Duration.ofSeconds(10), 1),
                 meterRegistry,
-                () -> 1_000_000_000L
+                Clock.fixed(Instant.parse("2026-06-15T04:00:00Z"), ZoneOffset.UTC)
         );
         BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1_000_000L, 0.01, true, 1000);
         RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, breaker, meterRegistry);
@@ -514,7 +522,8 @@ class RouteBloomFilterTest {
                 .thenReturn(-1L);
 
         // 先模拟一次历史失败，验证返回 -1 时 Redis 本身健康会调用 onSuccess() 重置失败计数而非触发熔断
-        breaker.onFailure(breaker.tryAcquirePermission());
+        breaker.tryAcquirePermission();
+        breaker.onFailure();
 
         // Redis 重启/清空后哨兵键缺失：Lua 返回 -1 -> 翻转 ready=false、记 not_ready、fail-open 返回 true（零假 404）
         assertThat(filter.mightContain("Flushed1")).isTrue();
@@ -574,11 +583,12 @@ class RouteBloomFilterTest {
 
     @Test
     void markReadyWritesSentinelKeyAndStaysNotReadyOnRedisErrorOrCircuitOpen() {
-        AtomicLong fakeNanos = new AtomicLong(1_000_000_000L);
+        RedirectServiceTestSupport.MutableClock clock =
+                RedirectServiceTestSupport.mutableClock(Instant.parse("2026-06-15T04:00:00Z"));
         RedisCircuitBreaker breaker = new RedisCircuitBreaker(
                 new RedisCircuitBreakerProperties(true, 1, Duration.ofSeconds(10), 1),
                 meterRegistry,
-                fakeNanos::get
+                clock
         );
         BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:links", 1_000_000L, 0.01, true, 1000);
         RouteBloomFilter filter = new RouteBloomFilter(stringRedisTemplate, props, breaker, meterRegistry);
@@ -605,7 +615,7 @@ class RouteBloomFilterTest {
         verify(stringRedisTemplate, never()).execute(same(RouteBloomFilter.CHECK_BITS_SCRIPT), anyList(), any(Object[].class));
 
         // 3. 冷却期结束后恢复写入：哨兵键写入成功，ready 置为 true，熔断器恢复 CLOSED
-        fakeNanos.addAndGet(Duration.ofSeconds(10).toNanos());
+        clock.advance(Duration.ofSeconds(10));
         assertThat(filter.beginWarmup()).isTrue();
         assertThat(filter.markReady()).isTrue();
         assertThat(filter.isReady()).isTrue();

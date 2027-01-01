@@ -1,9 +1,9 @@
 package com.alksv1.campaignlink.config;
 
 import com.alksv1.campaignlink.campaign.exception.CampaignNotFoundException;
+import com.alksv1.campaignlink.campaign.exception.CampaignStateConflictException;
 import com.alksv1.campaignlink.redirect.exception.RedirectUnavailableException;
 import com.alksv1.campaignlink.redirect.exception.RouteBacksourceOverloadedException;
-import com.alksv1.campaignlink.risk.exception.CampaignStateConflictException;
 import com.alksv1.campaignlink.trackinglink.exception.ShortCodeGenerationException;
 import com.alksv1.campaignlink.trackinglink.exception.TrackingLinkNotFoundException;
 import jakarta.validation.ConstraintViolation;

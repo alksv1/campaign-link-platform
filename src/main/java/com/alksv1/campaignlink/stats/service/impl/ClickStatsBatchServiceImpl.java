@@ -125,10 +125,11 @@ public class ClickStatsBatchServiceImpl implements ClickStatsBatchService {
         private static final Comparator<BucketKey> COMPARATOR = Comparator
                 .comparing(BucketKey::campaignId)
                 .thenComparing(BucketKey::trackingLinkId)
+                .thenComparing(BucketKey::channel, String.CASE_INSENSITIVE_ORDER)
                 .thenComparing(BucketKey::channel)
                 .thenComparing(BucketKey::statMinute)
-                .thenComparing(BucketKey::deviceType)
-                .thenComparing(BucketKey::browserType);
+                .thenComparing(BucketKey::deviceType, String.CASE_INSENSITIVE_ORDER)
+                .thenComparing(BucketKey::browserType, String.CASE_INSENSITIVE_ORDER);
 
         static BucketKey from(ClickStatsBucket bucket) {
             return new BucketKey(

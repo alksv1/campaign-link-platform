@@ -29,6 +29,4 @@ public interface CampaignMapper {
     int unblockById(@Param("id") long id,
                     @Param("targetStatus") String targetStatus,
                     @Param("updatedAt") LocalDateTime updatedAt);
-
-    List<Campaign> findBlockedCampaigns();
 }

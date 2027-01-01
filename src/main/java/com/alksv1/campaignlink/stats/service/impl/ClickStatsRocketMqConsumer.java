@@ -92,8 +92,8 @@ public class ClickStatsRocketMqConsumer implements SmartLifecycle, AutoCloseable
             return ConsumeConcurrentlyStatus.CONSUME_SUCCESS;
         }
 
-        boolean retryRequired = false;
-        for (MessageExt message : messages) {
+        for (int index = 0; index < messages.size(); index++) {
+            MessageExt message = messages.get(index);
             if (message == null) {
                 continue;
             }
@@ -127,20 +127,22 @@ public class ClickStatsRocketMqConsumer implements SmartLifecycle, AutoCloseable
                 consumeLatencyTimer.record(System.nanoTime() - startNanos, TimeUnit.NANOSECONDS);
             } catch (RuntimeException exception) {
                 retryCounter.increment();
-                retryRequired = true;
+                if (context != null) {
+                    context.setAckIndex(index - 1);
+                }
                 log.warn(
-                        "消费点击统计批次落库失败，将由 RocketMQ 重试投递: msgId={}, batchId={}, reconsumeTimes={}",
+                        "消费点击统计批次落库失败，将由 RocketMQ 从失败位置重试投递: msgId={}, batchId={}, failedIndex={}, reconsumeTimes={}",
                         msgId,
                         batch.batchId(),
+                        index,
                         message.getReconsumeTimes(),
                         exception
                 );
+                return ConsumeConcurrentlyStatus.RECONSUME_LATER;
             }
         }
 
-        return retryRequired
-                ? ConsumeConcurrentlyStatus.RECONSUME_LATER
-                : ConsumeConcurrentlyStatus.CONSUME_SUCCESS;
+        return ConsumeConcurrentlyStatus.CONSUME_SUCCESS;
     }
 
     @Override

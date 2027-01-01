@@ -79,11 +79,4 @@
         WHERE id = #{id}
           AND status = 'BLOCKED'
     </update>
-
-    <select id="findBlockedCampaigns" resultMap="campaignMap">
-        SELECT <include refid="campaignColumns"/>
-        FROM campaign
-        WHERE status = 'BLOCKED'
-        ORDER BY id ASC
-    </select>
 </mapper>

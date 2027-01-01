@@ -5,12 +5,12 @@ import com.alksv1.campaignlink.campaign.dto.CampaignResponse;
 import com.alksv1.campaignlink.campaign.dto.CampaignUnblockRequest;
 import com.alksv1.campaignlink.campaign.dto.CampaignUpdateRequest;
 import com.alksv1.campaignlink.campaign.entity.Campaign;
+import com.alksv1.campaignlink.campaign.event.CampaignRiskControlEvent;
 import com.alksv1.campaignlink.campaign.event.CampaignUpdatedEvent;
 import com.alksv1.campaignlink.campaign.exception.CampaignNotFoundException;
+import com.alksv1.campaignlink.campaign.exception.CampaignStateConflictException;
 import com.alksv1.campaignlink.campaign.mapper.CampaignMapper;
 import com.alksv1.campaignlink.campaign.service.impl.CampaignServiceImpl;
-import com.alksv1.campaignlink.risk.event.CampaignRiskControlEvent;
-import com.alksv1.campaignlink.risk.exception.CampaignStateConflictException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -123,9 +123,7 @@ class CampaignServiceTest {
         CampaignResponse blockResp = campaignService.block(30L, new CampaignBlockRequest(" risk-detected "));
         assertThat(blockResp.status()).isEqualTo("BLOCKED");
         assertThat(blockResp.banVersion()).isEqualTo(1L);
-        verify(eventPublisher).publishEvent(new CampaignRiskControlEvent(
-                30L, true, 1L, "risk-detected", FIXED_CLOCK.instant()
-        ));
+        verify(eventPublisher).publishEvent(new CampaignRiskControlEvent(30L, true));
 
         Campaign unblocked = new Campaign();
         unblocked.setId(30L);
@@ -138,9 +136,7 @@ class CampaignServiceTest {
         CampaignResponse unblockResp = campaignService.unblock(30L, new CampaignUnblockRequest(null));
         assertThat(unblockResp.status()).isEqualTo("PAUSED");
         assertThat(unblockResp.banVersion()).isEqualTo(2L);
-        verify(eventPublisher).publishEvent(new CampaignRiskControlEvent(
-                30L, false, 2L, null, FIXED_CLOCK.instant()
-        ));
+        verify(eventPublisher).publishEvent(new CampaignRiskControlEvent(30L, false));
     }
 
     @ParameterizedTest

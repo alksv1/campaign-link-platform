@@ -40,7 +40,6 @@ STATS_SECTION_FILE=""
 TELEMETRY_SECTION_FILE=""
 RESILIENCE_SECTION_FILE=""
 STATS_PIPELINE_SECTION_FILE=""
-HOTKEY_SECTION_FILE=""
 FAULT_TIMELINE_SECTION_FILE=""
 MQ_FAULT_TIMELINE_SECTION_FILE=""
 BAN_PURGE_SECTION_FILE=""
@@ -363,9 +362,6 @@ cleanup() {
   fi
   if [ -n "${STATS_PIPELINE_SECTION_FILE}" ]; then
     rm -f "${STATS_PIPELINE_SECTION_FILE}"
-  fi
-  if [ -n "${HOTKEY_SECTION_FILE}" ]; then
-    rm -f "${HOTKEY_SECTION_FILE}"
   fi
   if [ -n "${FAULT_TIMELINE_SECTION_FILE}" ]; then
     rm -f "${FAULT_TIMELINE_SECTION_FILE}"
@@ -905,7 +901,6 @@ capture_cache_metrics() {
   local bloom_passed bloom_rejected bloom_bypass bloom_not_ready bloom_cb_open bloom_error
   local l2_hit l2_miss l2_bypass l2_error
   local sf_leader sf_coalesced sf_bypass
-  local lock_acquired lock_contended lock_bypass lock_error lock_fallback
 
   l1_hit="$(query_actuator_metric "campaignlink.cache.l1.requests" "result:hit")"
   l1_stale_hit="$(query_actuator_metric "campaignlink.cache.l1.requests" "result:stale_hit")"
@@ -928,18 +923,11 @@ capture_cache_metrics() {
   sf_coalesced="$(query_actuator_metric "campaignlink.cache.singleflight.requests" "result:coalesced")"
   sf_bypass="$(query_actuator_metric "campaignlink.cache.singleflight.requests" "result:bypass")"
 
-  lock_acquired="$(query_actuator_metric "campaignlink.cache.lock.acquire.requests" "result:acquired")"
-  lock_contended="$(query_actuator_metric "campaignlink.cache.lock.acquire.requests" "result:contended")"
-  lock_bypass="$(query_actuator_metric "campaignlink.cache.lock.acquire.requests" "result:bypass")"
-  lock_error="$(query_actuator_metric "campaignlink.cache.lock.acquire.requests" "result:error")"
-  lock_fallback="$(query_actuator_metric "campaignlink.cache.lock.fallback")"
-
-  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
+  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
     "${l1_hit}" "${l1_stale_hit}" "${l1_miss}" "${l1_bypass}" \
     "${bloom_passed}" "${bloom_rejected}" "${bloom_bypass}" "${bloom_not_ready}" "${bloom_cb_open}" "${bloom_error}" \
     "${l2_hit}" "${l2_miss}" "${l2_bypass}" "${l2_error}" \
-    "${sf_leader}" "${sf_coalesced}" "${sf_bypass}" \
-    "${lock_acquired}" "${lock_contended}" "${lock_bypass}" "${lock_error}" "${lock_fallback}"
+    "${sf_leader}" "${sf_coalesced}" "${sf_bypass}"
 }
 
 capture_resilience_metrics() {
@@ -981,8 +969,7 @@ capture_resilience_metrics() {
 capture_stats_pipeline_metrics() {
   local ev_enq ev_qfull ev_shed ev_shut
   local fl_ok fl_fail q_size
-  local deg_level deg_to_l1 deg_to_l2 deg_to_l0
-  local l1_samp l1_unsamp
+  local deg_level deg_to_shed deg_to_norm
   local mq_prod_ok mq_prod_fail
   local mq_cons_app mq_cons_dup mq_cons_emp mq_cons_ret mq_cons_mal
   local bp_app bp_dup bp_emp bp_clicks
@@ -997,12 +984,8 @@ capture_stats_pipeline_metrics() {
   q_size="$(query_actuator_metric "campaignlink.stats.async.queue.size")"
 
   deg_level="$(query_actuator_metric "campaignlink.stats.degradation.level")"
-  deg_to_l1="$(query_actuator_metric "campaignlink.stats.degradation.transitions" "to:level_1")"
-  deg_to_l2="$(query_actuator_metric "campaignlink.stats.degradation.transitions" "to:level_2")"
-  deg_to_l0="$(query_actuator_metric "campaignlink.stats.degradation.transitions" "to:level_0")"
-
-  l1_samp="$(query_actuator_metric "campaignlink.stats.degradation.level1.events" "channel_mode:sampled")"
-  l1_unsamp="$(query_actuator_metric "campaignlink.stats.degradation.level1.events" "channel_mode:unsampled")"
+  deg_to_shed="$(query_actuator_metric "campaignlink.stats.degradation.transitions" "to:shedding")"
+  deg_to_norm="$(query_actuator_metric "campaignlink.stats.degradation.transitions" "to:normal")"
 
   mq_prod_ok="$(query_actuator_metric "campaignlink.stats.mq.produce" "result:success")"
   mq_prod_fail="$(query_actuator_metric "campaignlink.stats.mq.produce" "result:failed")"
@@ -1018,97 +1001,13 @@ capture_stats_pipeline_metrics() {
   bp_emp="$(query_actuator_metric "campaignlink.stats.batch.persist" "result:empty")"
   bp_clicks="$(query_actuator_metric "campaignlink.stats.batch.clicks.persisted")"
 
-  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
+  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
     "${ev_enq}" "${ev_qfull}" "${ev_shed}" "${ev_shut}" \
     "${fl_ok}" "${fl_fail}" "${q_size}" \
-    "${deg_level}" "${deg_to_l1}" "${deg_to_l2}" "${deg_to_l0}" \
-    "${l1_samp}" "${l1_unsamp}" \
+    "${deg_level}" "${deg_to_shed}" "${deg_to_norm}" \
     "${mq_prod_ok}" "${mq_prod_fail}" \
     "${mq_cons_app}" "${mq_cons_dup}" "${mq_cons_emp}" "${mq_cons_ret}" "${mq_cons_mal}" \
     "${bp_app}" "${bp_dup}" "${bp_emp}" "${bp_clicks}"
-}
-
-capture_hotkey_metrics() {
-  local s_enq s_qfull s_skip s_shut
-  local decays
-  local t_c2h t_h2cool t_cool2h t_cool2c
-  local active_cnt cooling_cnt top1_cnt l1_promos
-
-  s_enq="$(query_actuator_metric "campaignlink.hotkey.samples" "result:enqueued")"
-  s_qfull="$(query_actuator_metric "campaignlink.hotkey.samples" "result:dropped_queue_full")"
-  s_skip="$(query_actuator_metric "campaignlink.hotkey.samples" "result:skipped_sampling")"
-  s_shut="$(query_actuator_metric "campaignlink.hotkey.samples" "result:dropped_shutdown")"
-  decays="$(query_actuator_metric "campaignlink.hotkey.decays")"
-
-  t_c2h="$(query_actuator_metric "campaignlink.hotkey.transitions" "from:cold" "to:hot_l1")"
-  t_h2cool="$(query_actuator_metric "campaignlink.hotkey.transitions" "from:hot_l1" "to:cooling")"
-  t_cool2h="$(query_actuator_metric "campaignlink.hotkey.transitions" "from:cooling" "to:hot_l1")"
-  t_cool2c="$(query_actuator_metric "campaignlink.hotkey.transitions" "from:cooling" "to:cold")"
-
-  active_cnt="$(query_actuator_metric "campaignlink.hotkey.active.count")"
-  cooling_cnt="$(query_actuator_metric "campaignlink.hotkey.cooling.count")"
-  top1_cnt="$(query_actuator_metric "campaignlink.hotkey.top1.count")"
-  l1_promos="$(query_actuator_metric "campaignlink.hotkey.l1.promotions")"
-
-  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
-    "${s_enq}" "${s_qfull}" "${s_skip}" "${s_shut}" \
-    "${decays}" \
-    "${t_c2h}" "${t_h2cool}" "${t_cool2h}" "${t_cool2c}" \
-    "${active_cnt}" "${cooling_cnt}" "${top1_cnt}" "${l1_promos}"
-}
-
-capture_risk_metrics() {
-  local op_block op_unblock redir_blocked stale_rej active_bans
-
-  op_block="$(query_actuator_metric "campaignlink.risk.ban.operations" "action:block")"
-  op_unblock="$(query_actuator_metric "campaignlink.risk.ban.operations" "action:unblock")"
-  redir_blocked="$(query_actuator_metric "campaignlink.risk.redirect.blocked")"
-  stale_rej="$(query_actuator_metric "campaignlink.risk.ban.stale_version_rejected")"
-  active_bans="$(query_actuator_metric "campaignlink.risk.ban.active.count")"
-
-  printf '%s|%s|%s|%s|%s' \
-    "${op_block}" "${op_unblock}" "${redir_blocked}" "${stale_rej}" "${active_bans}"
-}
-
-count_codes_still_hot() {
-  local target_codes=("$@")
-  if [ "${#target_codes[@]}" -eq 0 ] || ! command -v curl >/dev/null 2>&1; then
-    printf '0'
-    return 0
-  fi
-  local base="${BASE_URL%/}"
-  local payload
-  payload="$(curl -fsS --connect-timeout 2 --max-time 3 "${base}/api/hotkeys?limit=100" 2>/dev/null || true)"
-  if [ -z "${payload}" ]; then
-    printf ''
-    return 0
-  fi
-  if [ -n "${PYTHON_BIN}" ]; then
-    "${PYTHON_BIN}" -c '
-import json, sys
-targets = set(sys.argv[1:])
-try:
-    data = json.loads(sys.stdin.read())
-    items = data.get("hotkeys") or []
-    cnt = 0
-    for item in items:
-        if isinstance(item, dict) and item.get("shortCode") in targets and item.get("state") in ("HOT_L1", "COOLING"):
-            cnt += 1
-    print(cnt)
-except Exception:
-    print("")
-' "${target_codes[@]}" <<< "${payload}" 2>/dev/null | tr -d '\r[:space:]' || true
-    return 0
-  fi
-  if command -v jq >/dev/null 2>&1; then
-    local joined
-    joined="$(printf '%s\n' "${target_codes[@]}" | jq -R . | jq -s .)"
-    printf '%s' "${payload}" | jq -r --argjson targets "${joined}" \
-      '[(.hotkeys // [])[] | select((.shortCode as $c | $targets | index($c)) != null and (.state == "HOT_L1" or .state == "COOLING"))] | length' \
-      2>/dev/null | tr -d '\r[:space:]' || true
-    return 0
-  fi
-  printf ''
 }
 
 run_ban_purge_drill() {
@@ -1130,9 +1029,6 @@ run_ban_purge_drill() {
     wait "${sleep_pid}" 2>/dev/null || exit 1
     sleep_pid=""
   fi
-
-  local pre_ban_hot
-  pre_ban_hot="$(count_codes_still_hot "${hot_codes[@]}")"
 
   local base="${BASE_URL%/}"
   local ban_start_utc ban_completed_utc ban_completed_epoch
@@ -1275,11 +1171,7 @@ print(f"{ban_status_code}|{ban_ver}|{ban_st}|{ban_ms}|{ban_epoch}|{ban_utc}|{pro
     done
   fi
 
-  local post_ban_hot
-  post_ban_hot="$(count_codes_still_hot "${hot_codes[@]}")"
-
   {
-    printf 'PRE_BAN_HOT_COUNT=%s\n' "${pre_ban_hot:-0}"
     printf 'BAN_START_UTC=%s\n' "${ban_start_utc}"
     printf 'BAN_COMPLETED_UTC=%s\n' "${ban_completed_utc}"
     printf 'BAN_COMPLETED_EPOCH=%s\n' "${ban_completed_epoch:-0}"
@@ -1291,54 +1183,10 @@ print(f"{ban_status_code}|{ban_ver}|{ban_st}|{ban_ms}|{ban_epoch}|{ban_utc}|{pro
     printf 'PROBE_410=%s\n' "${probe_410:-0}"
     printf 'PROBE_302_LEAKS=%s\n' "${probe_302_leaks:-0}"
     printf 'PROBE_OTHER=%s\n' "${probe_other:-0}"
-    printf 'POST_BAN_HOT_COUNT=%s\n' "${post_ban_hot:-}"
   } > "${log_file}"
 
-  echo "[ban-purge] Emergency block executed at ${ban_completed_utc}: HTTP=${ban_http_status}, status=${ban_status}, banVersion=${ban_version}, latency=${ban_latency_ms}ms; post-ban probe: 410=${probe_410}/${probe_total}, 302_leaks=${probe_302_leaks}, other=${probe_other}; hotkeys=${pre_ban_hot:-?}->${post_ban_hot:-?}."
+  echo "[ban-purge] Emergency block executed at ${ban_completed_utc}: HTTP=${ban_http_status}, status=${ban_status}, banVersion=${ban_version}, latency=${ban_latency_ms}ms; post-ban probe: 410=${probe_410}/${probe_total}, 302_leaks=${probe_302_leaks}, other=${probe_other}."
   exit 0
-}
-
-query_top_hotkeys_summary() {
-  local limit="${1:-3}"
-  if ! command -v curl >/dev/null 2>&1; then
-    printf 'N/A'
-    return 0
-  fi
-  local base="${BASE_URL%/}"
-  local payload
-  payload="$(curl -fsS --connect-timeout 2 --max-time 3 "${base}/api/hotkeys?limit=${limit}" 2>/dev/null || true)"
-  if [ -z "${payload}" ]; then
-    printf 'N/A'
-    return 0
-  fi
-  if command -v jq >/dev/null 2>&1; then
-    local parsed
-    parsed="$(printf '%s' "${payload}" | jq -r \
-      'if (.hotkeys | type) != "array" then "N/A" elif (.hotkeys | length) == 0 then "none" else (.hotkeys | map("\(.shortCode)(\(.estimatedCount),\(.state))") | join(", ")) end' \
-      2>/dev/null | tr -d '\r' || true)"
-    printf '%s' "${parsed:-N/A}"
-    return 0
-  fi
-  if [ -n "${PYTHON_BIN}" ]; then
-    local parsed
-    parsed="$("${PYTHON_BIN}" -c '
-import json, sys
-try:
-    data = json.loads(sys.stdin.read())
-    items = data.get("hotkeys")
-    if not isinstance(items, list):
-        print("N/A")
-    elif not items:
-        print("none")
-    else:
-        print(", ".join(f"{it.get(\"shortCode\",\"?\")}({it.get(\"estimatedCount\",0)},{it.get(\"state\",\"?\")})" for it in items))
-except Exception:
-    print("N/A")
-' <<< "${payload}" 2>/dev/null | tr -d '\r' || true)"
-    printf '%s' "${parsed:-N/A}"
-    return 0
-  fi
-  printf 'N/A'
 }
 
 wait_for_stats_pipeline_settle() {
@@ -1621,9 +1469,8 @@ format_degradation_level() {
   local code
   code="$(awk -v v="${raw}" 'BEGIN { printf "%.0f", v }')"
   case "${code}" in
-    0) printf 'LEVEL_0 (0)' ;;
-    1) printf 'LEVEL_1 (1)' ;;
-    2) printf 'LEVEL_2 (2)' ;;
+    0) printf 'NORMAL (0)' ;;
+    1) printf 'SHEDDING (1)' ;;
     *) printf 'UNKNOWN (%s)' "${code}" ;;
   esac
 }
@@ -1688,7 +1535,6 @@ STATS_SECTION_FILE="${OUTPUT_DIR}/.stats_section.md"
 TELEMETRY_SECTION_FILE="${OUTPUT_DIR}/.telemetry_section.md"
 RESILIENCE_SECTION_FILE="${OUTPUT_DIR}/.resilience_section.md"
 STATS_PIPELINE_SECTION_FILE="${OUTPUT_DIR}/.stats_pipeline_section.md"
-HOTKEY_SECTION_FILE="${OUTPUT_DIR}/.hotkey_section.md"
 FAULT_TIMELINE_SECTION_FILE="${OUTPUT_DIR}/.fault_timeline_section.md"
 MQ_FAULT_TIMELINE_SECTION_FILE="${OUTPUT_DIR}/.mq_fault_timeline_section.md"
 BAN_PURGE_SECTION_FILE="${OUTPUT_DIR}/.ban_purge_section.md"
@@ -1699,7 +1545,6 @@ CAMPAIGN_ID="$(extract_campaign_id)"
 : > "${TELEMETRY_SECTION_FILE}"
 : > "${RESILIENCE_SECTION_FILE}"
 : > "${STATS_PIPELINE_SECTION_FILE}"
-: > "${HOTKEY_SECTION_FILE}"
 : > "${FAULT_TIMELINE_SECTION_FILE}"
 : > "${MQ_FAULT_TIMELINE_SECTION_FILE}"
 : > "${BAN_PURGE_SECTION_FILE}"
@@ -1800,7 +1645,7 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
     if [ "${FAULT_CLAMPED}" = "true" ]; then
       echo "[mq-outage] Warning: --duration (${DURATION}s) is shorter than --fault-delay (${FAULT_DELAY}s) + --fault-duration (${FAULT_DURATION}s) + recovery; clamped to delay=${EFF_FAULT_DELAY}s, pause=${EFF_FAULT_DURATION}s, recovery=${EFF_FAULT_RECOVERY}s (recommended --duration >= 40s)." >&2
     elif [ "${DURATION}" -lt 35 ]; then
-      echo "[mq-outage] Note: --duration=${DURATION}s (delay=${EFF_FAULT_DELAY}s, pause=${EFF_FAULT_DURATION}s, recovery=${EFF_FAULT_RECOVERY}s); >=40s is recommended to observe full LEVEL_2 trip and LEVEL_0 self-healing."
+      echo "[mq-outage] Note: --duration=${DURATION}s (delay=${EFF_FAULT_DELAY}s, pause=${EFF_FAULT_DURATION}s, recovery=${EFF_FAULT_RECOVERY}s); >=40s is recommended to observe full SHEDDING trip and NORMAL self-healing."
     fi
   elif [ "${SCENARIO}" = "ban-purge" ]; then
     if [ -z "${CAMPAIGN_ID}" ]; then
@@ -1867,8 +1712,6 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   METRICS_BEFORE="$(capture_cache_metrics)"
   RESILIENCE_BEFORE="$(capture_resilience_metrics)"
   STATS_PIPELINE_BEFORE="$(capture_stats_pipeline_metrics)"
-  HOTKEY_BEFORE="$(capture_hotkey_metrics)"
-  RISK_BEFORE="$(capture_risk_metrics)"
   CAMPAIGN_CLICKS_BEFORE="$(query_campaign_total_clicks "${CAMPAIGN_ID}")"
   echo "[${SCENARIO}] Pre-run counters: MySQL Questions=${MYSQL_Q_BEFORE:-N/A}, Com_select=${MYSQL_SELECT_BEFORE:-N/A}, Com_insert=${MYSQL_INSERT_BEFORE:-N/A}, Redis commands=${REDIS_BEFORE:-N/A}, Campaign clicks=${CAMPAIGN_CLICKS_BEFORE:-N/A}"
 
@@ -2030,7 +1873,6 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
       wait "${BAN_PURGE_DRILL_PID}" 2>/dev/null || BAN_PURGE_DRILL_EXIT=$?
       BAN_PURGE_DRILL_PID=""
     fi
-    BP_PRE_BAN_HOT="$(parse_kv_file "${BAN_PURGE_LOG_FILE}" "PRE_BAN_HOT_COUNT")"
     BP_BAN_START_UTC="$(parse_kv_file "${BAN_PURGE_LOG_FILE}" "BAN_START_UTC")"
     BP_BAN_COMPLETED_UTC="$(parse_kv_file "${BAN_PURGE_LOG_FILE}" "BAN_COMPLETED_UTC")"
     BP_BAN_COMPLETED_EPOCH="$(parse_kv_file "${BAN_PURGE_LOG_FILE}" "BAN_COMPLETED_EPOCH")"
@@ -2042,7 +1884,6 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
     BP_PROBE_410="$(parse_kv_file "${BAN_PURGE_LOG_FILE}" "PROBE_410")"
     BP_PROBE_302_LEAKS="$(parse_kv_file "${BAN_PURGE_LOG_FILE}" "PROBE_302_LEAKS")"
     BP_PROBE_OTHER="$(parse_kv_file "${BAN_PURGE_LOG_FILE}" "PROBE_OTHER")"
-    BP_POST_BAN_HOT="$(parse_kv_file "${BAN_PURGE_LOG_FILE}" "POST_BAN_HOT_COUNT")"
     rm -f "${BAN_PURGE_LOG_FILE}"
     BAN_PURGE_LOG_FILE=""
   fi
@@ -2087,14 +1928,13 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   IFS='|' read -r \
     B_EV_ENQ B_EV_QFULL B_EV_SHED B_EV_SHUT \
     B_FL_OK B_FL_FAIL _B_Q_SIZE \
-    _B_DEG_LEVEL B_DEG_TO_L1 B_DEG_TO_L2 B_DEG_TO_L0 \
-    B_L1_SAMP B_L1_UNSAMP \
+    _B_DEG_LEVEL B_DEG_TO_SHED B_DEG_TO_NORM \
     B_MQ_PROD_OK B_MQ_PROD_FAIL \
     B_MQ_CONS_APP B_MQ_CONS_DUP B_MQ_CONS_EMP B_MQ_CONS_RET B_MQ_CONS_MAL \
     B_BP_APP B_BP_DUP B_BP_EMP B_BP_CLICKS <<< "${STATS_PIPELINE_BEFORE}"
 
   if [ "${SCENARIO}" = "mq-outage" ]; then
-    echo "[${SCENARIO}] Waiting up to 10s for RocketMQ consumer catch-up and LEVEL_0 recovery..."
+    echo "[${SCENARIO}] Waiting up to 10s for RocketMQ consumer catch-up and NORMAL recovery..."
     wait_for_stats_pipeline_settle 10 2 "${CAMPAIGN_ID}" "${B_MQ_CONS_APP}" "${CAMPAIGN_CLICKS_BEFORE}"
   fi
 
@@ -2103,9 +1943,6 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   METRICS_AFTER="$(capture_cache_metrics)"
   RESILIENCE_AFTER="$(capture_resilience_metrics)"
   STATS_PIPELINE_AFTER="$(capture_stats_pipeline_metrics)"
-  HOTKEY_AFTER="$(capture_hotkey_metrics)"
-  RISK_AFTER="$(capture_risk_metrics)"
-  TOP_HOTKEYS_SUMMARY="$(query_top_hotkeys_summary 3)"
   CAMPAIGN_CLICKS_AFTER="$(query_campaign_total_clicks "${CAMPAIGN_ID}")"
   echo "[${SCENARIO}] Post-run counters: MySQL Questions=${MYSQL_Q_AFTER:-N/A}, Com_select=${MYSQL_SELECT_AFTER:-N/A}, Com_insert=${MYSQL_INSERT_AFTER:-N/A}, Redis commands=${REDIS_AFTER:-N/A}, Campaign clicks=${CAMPAIGN_CLICKS_AFTER:-N/A}"
 
@@ -2118,14 +1955,12 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
     B_L1_HIT B_L1_STALE B_L1_MISS B_L1_BYPASS \
     B_BLOOM_PASS B_BLOOM_REJ B_BLOOM_BYPASS B_BLOOM_NR B_BLOOM_CB_OPEN B_BLOOM_ERR \
     B_L2_HIT B_L2_MISS B_L2_BYPASS B_L2_ERR \
-    B_SF_LEADER B_SF_COALESCED B_SF_BYPASS \
-    B_LOCK_ACQ B_LOCK_CONT B_LOCK_BYPASS B_LOCK_ERR B_LOCK_FB <<< "${METRICS_BEFORE}"
+    B_SF_LEADER B_SF_COALESCED B_SF_BYPASS <<< "${METRICS_BEFORE}"
   IFS='|' read -r \
     A_L1_HIT A_L1_STALE A_L1_MISS A_L1_BYPASS \
     A_BLOOM_PASS A_BLOOM_REJ A_BLOOM_BYPASS A_BLOOM_NR A_BLOOM_CB_OPEN A_BLOOM_ERR \
     A_L2_HIT A_L2_MISS A_L2_BYPASS A_L2_ERR \
-    A_SF_LEADER A_SF_COALESCED A_SF_BYPASS \
-    A_LOCK_ACQ A_LOCK_CONT A_LOCK_BYPASS A_LOCK_ERR A_LOCK_FB <<< "${METRICS_AFTER}"
+    A_SF_LEADER A_SF_COALESCED A_SF_BYPASS <<< "${METRICS_AFTER}"
 
   IFS='|' read -r \
     B_REF_OK B_REF_EVICT B_REF_COAL B_REF_SKIP_CB B_REF_QFULL B_REF_FAIL \
@@ -2159,12 +1994,6 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   D_SF_COALESCED="$(calc_delta "${B_SF_COALESCED}" "${A_SF_COALESCED}")"
   D_SF_BYPASS="$(calc_delta "${B_SF_BYPASS}" "${A_SF_BYPASS}")"
 
-  D_LOCK_ACQ="$(calc_delta "${B_LOCK_ACQ}" "${A_LOCK_ACQ}")"
-  D_LOCK_CONT="$(calc_delta "${B_LOCK_CONT}" "${A_LOCK_CONT}")"
-  D_LOCK_BYPASS="$(calc_delta "${B_LOCK_BYPASS}" "${A_LOCK_BYPASS}")"
-  D_LOCK_ERR="$(calc_delta "${B_LOCK_ERR}" "${A_LOCK_ERR}")"
-  D_LOCK_FB="$(calc_delta "${B_LOCK_FB}" "${A_LOCK_FB}")"
-
   D_REF_OK="$(calc_delta "${B_REF_OK}" "${A_REF_OK}")"
   D_REF_EVICT="$(calc_delta "${B_REF_EVICT}" "${A_REF_EVICT}")"
   D_REF_COAL="$(calc_delta "${B_REF_COAL}" "${A_REF_COAL}")"
@@ -2191,8 +2020,7 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   IFS='|' read -r \
     A_EV_ENQ A_EV_QFULL A_EV_SHED A_EV_SHUT \
     A_FL_OK A_FL_FAIL _A_Q_SIZE \
-    A_DEG_LEVEL A_DEG_TO_L1 A_DEG_TO_L2 A_DEG_TO_L0 \
-    A_L1_SAMP A_L1_UNSAMP \
+    A_DEG_LEVEL A_DEG_TO_SHED A_DEG_TO_NORM \
     A_MQ_PROD_OK A_MQ_PROD_FAIL \
     A_MQ_CONS_APP A_MQ_CONS_DUP A_MQ_CONS_EMP A_MQ_CONS_RET A_MQ_CONS_MAL \
     A_BP_APP A_BP_DUP A_BP_EMP A_BP_CLICKS <<< "${STATS_PIPELINE_AFTER}"
@@ -2203,12 +2031,9 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   D_EV_SHUT="$(calc_delta "${B_EV_SHUT}" "${A_EV_SHUT}")"
   D_FL_OK="$(calc_delta "${B_FL_OK}" "${A_FL_OK}")"
   D_FL_FAIL="$(calc_delta "${B_FL_FAIL}" "${A_FL_FAIL}")"
-  D_DEG_TO_L1="$(calc_delta "${B_DEG_TO_L1}" "${A_DEG_TO_L1}")"
-  D_DEG_TO_L2="$(calc_delta "${B_DEG_TO_L2}" "${A_DEG_TO_L2}")"
-  D_DEG_TO_L0="$(calc_delta "${B_DEG_TO_L0}" "${A_DEG_TO_L0}")"
+  D_DEG_TO_SHED="$(calc_delta "${B_DEG_TO_SHED}" "${A_DEG_TO_SHED}")"
+  D_DEG_TO_NORM="$(calc_delta "${B_DEG_TO_NORM}" "${A_DEG_TO_NORM}")"
   DEG_END_STATE="$(format_degradation_level "${A_DEG_LEVEL}")"
-  D_L1_SAMP="$(calc_delta "${B_L1_SAMP}" "${A_L1_SAMP}")"
-  D_L1_UNSAMP="$(calc_delta "${B_L1_UNSAMP}" "${A_L1_UNSAMP}")"
   D_MQ_PROD_OK="$(calc_delta "${B_MQ_PROD_OK}" "${A_MQ_PROD_OK}")"
   D_MQ_PROD_FAIL="$(calc_delta "${B_MQ_PROD_FAIL}" "${A_MQ_PROD_FAIL}")"
   D_MQ_CONS_APP="$(calc_delta "${B_MQ_CONS_APP}" "${A_MQ_CONS_APP}")"
@@ -2222,47 +2047,9 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   D_BP_CLICKS="$(calc_delta "${B_BP_CLICKS}" "${A_BP_CLICKS}")"
   D_CAMPAIGN_CLICKS="$(calc_delta "${CAMPAIGN_CLICKS_BEFORE}" "${CAMPAIGN_CLICKS_AFTER}")"
 
-  IFS='|' read -r \
-    B_HK_ENQ B_HK_QFULL B_HK_SKIP B_HK_SHUT \
-    B_HK_DECAYS \
-    B_HK_C2H B_HK_H2COOL B_HK_COOL2H B_HK_COOL2C \
-    _B_HK_ACTIVE _B_HK_COOLING _B_HK_TOP1 B_HK_L1_PROMO <<< "${HOTKEY_BEFORE}"
-  IFS='|' read -r \
-    A_HK_ENQ A_HK_QFULL A_HK_SKIP A_HK_SHUT \
-    A_HK_DECAYS \
-    A_HK_C2H A_HK_H2COOL A_HK_COOL2H A_HK_COOL2C \
-    A_HK_ACTIVE A_HK_COOLING A_HK_TOP1 A_HK_L1_PROMO <<< "${HOTKEY_AFTER}"
-
-  D_HK_ENQ="$(calc_delta "${B_HK_ENQ}" "${A_HK_ENQ}")"
-  D_HK_QFULL="$(calc_delta "${B_HK_QFULL}" "${A_HK_QFULL}")"
-  D_HK_SKIP="$(calc_delta "${B_HK_SKIP}" "${A_HK_SKIP}")"
-  D_HK_SHUT="$(calc_delta "${B_HK_SHUT}" "${A_HK_SHUT}")"
-  D_HK_DECAYS="$(calc_delta "${B_HK_DECAYS}" "${A_HK_DECAYS}")"
-  D_HK_C2H="$(calc_delta "${B_HK_C2H}" "${A_HK_C2H}")"
-  D_HK_H2COOL="$(calc_delta "${B_HK_H2COOL}" "${A_HK_H2COOL}")"
-  D_HK_COOL2H="$(calc_delta "${B_HK_COOL2H}" "${A_HK_COOL2H}")"
-  D_HK_COOL2C="$(calc_delta "${B_HK_COOL2C}" "${A_HK_COOL2C}")"
-  D_HK_L1_PROMO="$(calc_delta "${B_HK_L1_PROMO}" "${A_HK_L1_PROMO}")"
-  HK_ACTIVE_END="$(format_int_gauge "${A_HK_ACTIVE}")"
-  HK_COOLING_END="$(format_int_gauge "${A_HK_COOLING}")"
-  HK_TOP1_END="$(format_int_gauge "${A_HK_TOP1}")"
-
-  HK_SAMPLES_SUMMARY="$(format_tuple "${D_HK_ENQ}" "${D_HK_QFULL}" "${D_HK_SKIP}" "${D_HK_SHUT}")"
-  HK_TRANSITIONS_SUMMARY="$(format_tuple "${D_HK_C2H}" "${D_HK_H2COOL}" "${D_HK_COOL2H}" "${D_HK_COOL2C}")"
-  HK_ACTIVE_COOLING_SUMMARY="$(format_tuple "${HK_ACTIVE_END}" "${HK_COOLING_END}")"
-
-  IFS='|' read -r B_RISK_BLOCK B_RISK_UNBLOCK B_RISK_REDIR_BLOCKED B_RISK_STALE_REJ _B_RISK_ACTIVE <<< "${RISK_BEFORE}"
-  IFS='|' read -r A_RISK_BLOCK A_RISK_UNBLOCK A_RISK_REDIR_BLOCKED A_RISK_STALE_REJ A_RISK_ACTIVE <<< "${RISK_AFTER}"
-  D_RISK_BLOCK="$(calc_delta "${B_RISK_BLOCK}" "${A_RISK_BLOCK}")"
-  D_RISK_UNBLOCK="$(calc_delta "${B_RISK_UNBLOCK}" "${A_RISK_UNBLOCK}")"
-  D_RISK_REDIR_BLOCKED="$(calc_delta "${B_RISK_REDIR_BLOCKED}" "${A_RISK_REDIR_BLOCKED}")"
-  D_RISK_STALE_REJ="$(calc_delta "${B_RISK_STALE_REJ}" "${A_RISK_STALE_REJ}")"
-  RISK_ACTIVE_END="$(format_int_gauge "${A_RISK_ACTIVE}")"
-
   ASYNC_EVENTS_SUMMARY="$(format_tuple "${D_EV_ENQ}" "${D_EV_QFULL}" "${D_EV_SHED}" "${D_EV_SHUT}")"
   FLUSHES_SUMMARY="$(format_tuple "${D_FL_OK}" "${D_FL_FAIL}")"
-  DEGRADATION_SUMMARY="$(format_tuple "${D_DEG_TO_L1}" "${D_DEG_TO_L2}" "${D_DEG_TO_L0}" "${DEG_END_STATE}")"
-  L1_SAMPLED_SUMMARY="$(format_tuple "${D_L1_SAMP}" "${D_L1_UNSAMP}")"
+  DEGRADATION_SUMMARY="$(format_tuple "${D_DEG_TO_SHED}" "${D_DEG_TO_NORM}" "${DEG_END_STATE}")"
   MQ_PRODUCE_SUMMARY="$(format_tuple "${D_MQ_PROD_OK}" "${D_MQ_PROD_FAIL}")"
   MQ_CONSUME_SUMMARY="$(format_tuple "${D_MQ_CONS_APP}" "${D_MQ_CONS_DUP}" "${D_MQ_CONS_EMP}" "${D_MQ_CONS_RET}" "${D_MQ_CONS_MAL}")"
   BATCH_PERSIST_SUMMARY="$(format_tuple "${D_BP_APP}" "${D_BP_DUP}" "${D_BP_EMP}")"
@@ -2275,7 +2062,6 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
   BLOOM_RESILIENCE_SUMMARY="$(format_tuple "${D_BLOOM_PASS}" "${D_BLOOM_REJ}" "${D_BLOOM_BYPASS}" "${D_BLOOM_NR}" "${D_BLOOM_CB_OPEN}" "${D_BLOOM_ERR}")"
   L2_SUMMARY="$(format_tuple "${D_L2_HIT}" "${D_L2_MISS}" "${D_L2_BYPASS}" "${D_L2_ERR}")"
   SF_SUMMARY="$(format_tuple "${D_SF_LEADER}" "${D_SF_COALESCED}" "${D_SF_BYPASS}")"
-  LOCK_SUMMARY="$(format_tuple "${D_LOCK_ACQ}" "${D_LOCK_CONT}" "${D_LOCK_BYPASS}" "${D_LOCK_ERR}" "${D_LOCK_FB}")"
 
   REFRESH_SUMMARY="$(format_tuple "${D_REF_OK}" "${D_REF_EVICT}" "${D_REF_COAL}" "${D_REF_SKIP_CB}" "${D_REF_QFULL}" "${D_REF_FAIL}")"
   CB_CALLS_SUMMARY="$(format_tuple "${D_CB_PERM}" "${D_CB_PROBE}" "${D_CB_SHORT}" "${D_CB_BYPASS}")"
@@ -2364,7 +2150,7 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
     "${MYSQL_INSERT_PS}" \
     "${REDIS_OPS}" >> "${SUMMARY_FILE}"
 
-  printf '| `%s` | %s | %s | %s | %s | %s | %s | %s | %s |\n' \
+  printf '| `%s` | %s | %s | %s | %s | %s | %s | %s |\n' \
     "${SCENARIO}" \
     "${L1_HIT_RATE}" \
     "${L1_SUMMARY}" \
@@ -2372,7 +2158,6 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
     "${L2_HIT_RATE}" \
     "${L2_SUMMARY}" \
     "${SF_SUMMARY}" \
-    "${LOCK_SUMMARY}" \
     "${INVALIDATION_WAVES}" >> "${TELEMETRY_SECTION_FILE}"
 
   printf '| `%s` | %s | %s | %s | %s | %s | %s | %s |\n' \
@@ -2385,27 +2170,16 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
     "${CB_END_STATE}" \
     "${DB_LIMITER_SUMMARY}" >> "${RESILIENCE_SECTION_FILE}"
 
-  printf '| `%s` | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n' \
+  printf '| `%s` | %s | %s | %s | %s | %s | %s | %s | %s |\n' \
     "${SCENARIO}" \
     "${ASYNC_EVENTS_SUMMARY}" \
     "${FLUSHES_SUMMARY}" \
     "${DEGRADATION_SUMMARY}" \
-    "${L1_SAMPLED_SUMMARY}" \
     "${MQ_PRODUCE_SUMMARY}" \
     "${MQ_CONSUME_SUMMARY}" \
     "${BATCH_PERSIST_SUMMARY}" \
     "${D_BP_CLICKS}" \
     "${D_CAMPAIGN_CLICKS}" >> "${STATS_PIPELINE_SECTION_FILE}"
-
-  printf '| `%s` | %s | %s | %s | %s | %s | %s | %s |\n' \
-    "${SCENARIO}" \
-    "${HK_SAMPLES_SUMMARY}" \
-    "${D_HK_DECAYS}" \
-    "${HK_TRANSITIONS_SUMMARY}" \
-    "${HK_ACTIVE_COOLING_SUMMARY}" \
-    "${HK_TOP1_END}" \
-    "${D_HK_L1_PROMO}" \
-    "${TOP_HOTKEYS_SUMMARY}" >> "${HOTKEY_SECTION_FILE}"
 
   if [ "${SCENARIO}" = "mq-outage" ]; then
     MQ_DRILL_FAIL_REASONS=()
@@ -2433,8 +2207,8 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
     if ! is_uint "${D_MQ_PROD_FAIL}" || [ "${D_MQ_PROD_FAIL}" -lt 3 ]; then
       MQ_DRILL_FAIL_REASONS+=("mq_produce_failed=${D_MQ_PROD_FAIL} (<3)")
     fi
-    if ! is_uint "${D_DEG_TO_L2}" || [ "${D_DEG_TO_L2}" -lt 1 ]; then
-      MQ_DRILL_FAIL_REASONS+=("degradation_to_level2=${D_DEG_TO_L2} (<1)")
+    if ! is_uint "${D_DEG_TO_SHED}" || [ "${D_DEG_TO_SHED}" -lt 1 ]; then
+      MQ_DRILL_FAIL_REASONS+=("degradation_to_shedding=${D_DEG_TO_SHED} (<1)")
     fi
     if ! is_uint "${D_EV_SHED}" || [ "${D_EV_SHED}" -le 0 ]; then
       MQ_DRILL_FAIL_REASONS+=("dropped_degraded=${D_EV_SHED} (<=0)")
@@ -2444,7 +2218,7 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
       DEG_END_CODE="$(awk -v v="${A_DEG_LEVEL}" 'BEGIN { printf "%.0f", v }')"
     fi
     if [ "${DEG_END_CODE}" != "0" ]; then
-      MQ_DRILL_FAIL_REASONS+=("degradation_level_end=${DEG_END_STATE} (!=LEVEL_0)")
+      MQ_DRILL_FAIL_REASONS+=("degradation_level_end=${DEG_END_STATE} (!=NORMAL)")
     fi
     if ! is_uint "${D_MQ_CONS_APP}" || [ "${D_MQ_CONS_APP}" -le 0 ]; then
       MQ_DRILL_FAIL_REASONS+=("mq_consume_applied=${D_MQ_CONS_APP} (<=0)")
@@ -2455,7 +2229,7 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
 
     if [ "${#MQ_DRILL_FAIL_REASONS[@]}" -eq 0 ]; then
       MQ_DRILL_VALIDATION="PASSED"
-      echo "[${SCENARIO}] Drill Validation: PASSED (produce_failed=${D_MQ_PROD_FAIL}, to_level2=${D_DEG_TO_L2}, dropped_degraded=${D_EV_SHED}, end_level=${DEG_END_STATE}, consume_applied=${D_MQ_CONS_APP}, campaign_stats_delta=${D_CAMPAIGN_CLICKS})"
+      echo "[${SCENARIO}] Drill Validation: PASSED (produce_failed=${D_MQ_PROD_FAIL}, to_shedding=${D_DEG_TO_SHED}, dropped_degraded=${D_EV_SHED}, end_level=${DEG_END_STATE}, consume_applied=${D_MQ_CONS_APP}, campaign_stats_delta=${D_CAMPAIGN_CLICKS})"
     else
       MQ_DRILL_REASON_TEXT="$(IFS='; '; printf '%s' "${MQ_DRILL_FAIL_REASONS[*]}")"
       MQ_DRILL_VALIDATION="FAILED (${MQ_DRILL_REASON_TEXT})"
@@ -2478,7 +2252,6 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
         "${MQ_DRILL_VALIDATION}"
     } >> "${MQ_FAULT_TIMELINE_SECTION_FILE}"
   elif [ "${SCENARIO}" = "ban-purge" ]; then
-    BP_END_HOT="$(count_codes_still_hot "${BAN_PURGE_HOT_CODES[@]}")"
     BP_FIRST_302="$(parse_status_count "${WRK_LOG}" "FIRST_302_EPOCH")"
     BP_LAST_302="$(parse_status_count "${WRK_LOG}" "LAST_302_EPOCH")"
     BP_LAST_410="$(parse_status_count "${WRK_LOG}" "LAST_410_EPOCH")"
@@ -2523,32 +2296,20 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
     if [ "${UNEXPECTED_ERR}" -ne 0 ]; then
       BP_FAIL_REASONS+=("unexpected_errors=${UNEXPECTED_ERR}")
     fi
-    if ! is_uint "${D_RISK_REDIR_BLOCKED}" || [ "${D_RISK_REDIR_BLOCKED}" -le 0 ]; then
-      BP_FAIL_REASONS+=("risk_redirect_blocked=${D_RISK_REDIR_BLOCKED} (<=0)")
-    fi
-    if ! is_uint "${BP_PRE_BAN_HOT}" || [ "${BP_PRE_BAN_HOT}" -le 0 ]; then
-      BP_FAIL_REASONS+=("pre_ban_hot_codes=${BP_PRE_BAN_HOT:-N/A} (<=0)")
-    fi
-    if ! is_uint "${BP_POST_BAN_HOT}" || [ "${BP_POST_BAN_HOT}" -ne 0 ]; then
-      BP_FAIL_REASONS+=("post_ban_codes_still_hot=${BP_POST_BAN_HOT:-N/A} (!=0)")
-    fi
-    if ! is_uint "${BP_END_HOT}" || [ "${BP_END_HOT}" -ne 0 ]; then
-      BP_FAIL_REASONS+=("end_codes_still_hot=${BP_END_HOT:-N/A} (!=0)")
-    fi
 
     if [ "${#BP_FAIL_REASONS[@]}" -eq 0 ]; then
       BP_DRILL_VALIDATION="PASSED"
-      echo "[${SCENARIO}] Drill Validation: PASSED (ban_http=${BP_BAN_HTTP_STATUS}, ban_version=${BP_BAN_VERSION}, probe_410=${BP_PROBE_410}/${BP_PROBE_TOTAL}, 302_leaks=${BP_PROBE_302_LEAKS}, wrk_302=${CNT_302}, wrk_410=${CNT_410}, risk_blocked=${D_RISK_REDIR_BLOCKED}, hot_end=${BP_END_HOT})"
+      echo "[${SCENARIO}] Drill Validation: PASSED (ban_http=${BP_BAN_HTTP_STATUS}, ban_version=${BP_BAN_VERSION}, probe_410=${BP_PROBE_410}/${BP_PROBE_TOTAL}, 302_leaks=${BP_PROBE_302_LEAKS}, wrk_302=${CNT_302}, wrk_410=${CNT_410})"
     else
       BP_REASON_TEXT="$(IFS='; '; printf '%s' "${BP_FAIL_REASONS[*]}")"
       BP_DRILL_VALIDATION="FAILED (${BP_REASON_TEXT})"
-      FAILED_DRILLS+=("ban-purge risk-control drill validation failed: ${BP_REASON_TEXT}")
+      FAILED_DRILLS+=("ban-purge campaign block drill validation failed: ${BP_REASON_TEXT}")
       BENCH_EXIT_CODE=1
       echo "[${SCENARIO}] Error: Drill Validation: FAILED (${BP_REASON_TEXT}). Diagnostic summary and artifacts will still be written before exiting non-zero." >&2
     fi
 
     {
-      printf '| `%s` | %ss | HTTP %s / v%s / %sms | %s | %s / %s / %s | %s / %s | %s / %s / %s | %s / %s / %s / %s | %s -> %s (end: %s) | %s |\n' \
+      printf '| `%s` | %ss | HTTP %s / v%s / %sms | %s | %s / %s / %s | %s / %s | %s / %s / %s | %s |\n' \
         "${CAMPAIGN_ID}" \
         "${EFF_BAN_DELAY}" \
         "${BP_BAN_HTTP_STATUS:-0}" "${BP_BAN_VERSION:-0}" "${BP_BAN_LATENCY_MS:-0}" \
@@ -2556,8 +2317,6 @@ for raw_scenario in "${SCENARIO_LIST[@]}"; do
         "${BP_PROBE_410:-0}" "${BP_PROBE_302_LEAKS:-0}" "${BP_PROBE_TOTAL:-0}" \
         "${CNT_302}" "${CNT_410}" \
         "${BP_LAST_302:-N/A}" "${BP_CUTOFF}" "${BP_LAST_410:-N/A}" \
-        "${D_RISK_BLOCK}" "${D_RISK_REDIR_BLOCKED}" "${D_RISK_STALE_REJ}" "${RISK_ACTIVE_END}" \
-        "${BP_PRE_BAN_HOT:-N/A}" "${BP_POST_BAN_HOT:-N/A}" "${BP_END_HOT:-N/A}" \
         "${BP_DRILL_VALIDATION}"
     } >> "${BAN_PURGE_SECTION_FILE}"
 
@@ -2587,24 +2346,19 @@ done
 
 {
   printf '\n## Cache & Coalescing Telemetry\n\n'
-  printf '| Scenario | L1 Hit Rate | L1 (fresh / stale / miss / bypass) | Bloom (pass / rej / bypass / nr / err) | L2 Hit Rate | L2 (hit / miss / bypass / err) | Singleflight (leader / coalesced / bypass) | Dist Lock (acq / cont / bypass / err / fb) | Invalidation Waves |\n'
-  printf '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n'
+  printf '| Scenario | L1 Hit Rate | L1 (fresh / stale / miss / bypass) | Bloom (pass / rej / bypass / nr / err) | L2 Hit Rate | L2 (hit / miss / bypass / err) | Singleflight (leader / coalesced / bypass) | Invalidation Waves |\n'
+  printf '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n'
   cat "${TELEMETRY_SECTION_FILE}"
 
-  printf '\n## v0.3.0 Resilience & Protection Telemetry\n\n'
+  printf '\n## Resilience & Protection Telemetry\n\n'
   printf '| Scenario | L1 (fresh / stale / miss / bypass) | L1 Refresh (ok / evict / coal / skip_cb / qfull / fail) | Bloom (pass / rej / bypass / nr / cb_open / err) | Redis CB Calls (perm / probe / short / bypass) | Redis CB Transitions (C->O / O->HO / HO->C / HO->O) | Redis CB End State | DB Backsource Limiter (acq / rej / intr / bypass) |\n'
   printf '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n'
   cat "${RESILIENCE_SECTION_FILE}"
 
-  printf '\n## v0.4.0 Async Stats & RocketMQ Pipeline Telemetry\n\n'
-  printf '| Scenario | Async Events (enq / qfull / shed / shut) | Flushes (ok / fail) | Degradation (toL1 / toL2 / toL0 / end) | L1 Sampled (samp / unsamp) | MQ Produce (ok / fail) | MQ Consume (app / dup / emp / ret / mal) | Batch Persist (app / dup / emp) | Clicks Persisted | Campaign Stats Delta |\n'
-  printf '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n'
+  printf '\n## Async Stats & RocketMQ Pipeline Telemetry\n\n'
+  printf '| Scenario | Async Events (enq / qfull / shed / shut) | Flushes (ok / fail) | Overload Guard (toShed / toNorm / end) | MQ Produce (ok / fail) | MQ Consume (app / dup / emp / ret / mal) | Batch Persist (app / dup / emp) | Clicks Persisted | Campaign Stats Delta |\n'
+  printf '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n'
   cat "${STATS_PIPELINE_SECTION_FILE}"
-
-  printf '\n## v0.5.0 Hotkey Detection & Auto-Promotion Telemetry\n\n'
-  printf '| Scenario | Hotkey Samples (enq / qfull / skip / shut) | Decays | State Transitions (C->H / H->Cool / Cool->H / Cool->C) | Active / Cooling End | Top1 Count End | L1 Hot Promotions | Top Detected Hotkeys |\n'
-  printf '| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n'
-  cat "${HOTKEY_SECTION_FILE}"
 
   if [ -s "${FAULT_TIMELINE_SECTION_FILE}" ]; then
     printf '\n## Fault Injection Timeline (`redis-outage`)\n\n'
@@ -2621,9 +2375,9 @@ done
   fi
 
   if [ -s "${BAN_PURGE_SECTION_FILE}" ]; then
-    printf '\n## Risk-Control Ban & Purge Timeline (`ban-purge`)\n\n'
-    printf '| Campaign ID | Ban Delay | Block API (HTTP / Version / Latency) | Ban Completed | Post-Ban Probe (410 / 302 Leaks / Total) | wrk Live (302 / 410) | Epoch seconds (last 302 / cutoff / last 410) | Risk Metrics (block / blocked_410 / stale_rej / active_end) | Hotkeys (pre -> post / end) | Drill Validation |\n'
-    printf '| --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |\n'
+    printf '\n## Campaign Block & Invalidation Timeline (`ban-purge`)\n\n'
+    printf '| Campaign ID | Ban Delay | Block API (HTTP / Version / Latency) | Ban Completed | Post-Ban Probe (410 / 302 Leaks / Total) | wrk Live (302 / 410) | Epoch seconds (last 302 / cutoff / last 410) | Drill Validation |\n'
+    printf '| --- | ---: | --- | --- | ---: | ---: | ---: | --- |\n'
     cat "${BAN_PURGE_SECTION_FILE}"
   fi
 
@@ -2634,22 +2388,21 @@ done
   printf -- '- For `uniform`, `hotkey`, `zipf`, `breakdown`, and `mq-outage`, expected HTTP status is `302`; `Unexpected Errors = 404 + 410 + 503 + 5xx(non-503) + other + socket_errors`.\n'
   printf -- '- For `penetration`, expected HTTP statuses are `VALID_302` (90%% valid codes) and `MISSING_404` (10%% synthetic missing codes); `Unexpected Errors = VALID_404 + MISSING_302 + 410 + 503 + 5xx(non-503) + other + socket_errors`.\n'
   printf -- '- For `redis-outage`, warmup hits only the top `HOT_COUNT` codes (default `50`) so cold tail codes remain uncached in L1; `VALID_302` (warmed hot set & valid cold links), `MISSING_404` (synthetic missing codes), and `VALID_503`/`MISSING_503` (controlled DB backsource load shedding) are tracked separately from `Unexpected Errors = VALID_404 + MISSING_302 + 410 + 5xx(non-503) + other + socket_errors`.\n'
-  printf -- '- For `mq-outage`, `rocketmq-broker` is paused mid-run (`docker pause`) and unpaused after `--fault-duration` seconds; Drill Validation requires `Unexpected Errors == 0`, `mq_produce_failed >= 3`, `degradation_to_level2 >= 1`, `dropped_degraded > 0`, `degradation_level_end == LEVEL_0`, `mq_consume_applied > 0`, and `campaign_stats_delta > 0` after up to 10s post-run catch-up.\n'
-  printf -- '- For `ban-purge`, at least one target must be hot before the block and zero after the probe and at the end. The block must return HTTP 200 with `banVersion >= 1`, all 100 immediate probes must return the expected 410, `risk_redirect_blocked` must increase, and unexpected errors must be zero.\n'
+  printf -- '- For `mq-outage`, `rocketmq-broker` is paused mid-run (`docker pause`) and unpaused after `--fault-duration` seconds; Drill Validation requires `Unexpected Errors == 0`, `mq_produce_failed >= 3`, `degradation_to_shedding >= 1`, `dropped_degraded > 0`, `degradation_level_end == NORMAL`, `mq_consume_applied > 0`, and `campaign_stats_delta > 0` after up to 10s post-run catch-up.\n'
+  printf -- '- For `ban-purge`, the block must return HTTP 200 with `banVersion >= 1`, all 100 immediate probes must return the expected 410, and unexpected errors must be zero.\n'
   printf -- '- Live `ban-purge` traffic must include a 302 before the block completion second. The completion second and the next full second allow in-flight responses. From the cutoff (completion epoch + 2) onward, wrk must see at least one 410 and zero 302s.\n'
   printf -- '- During `breakdown`, warmup runs cleanly without invalidation; during measurement only, top `HOT_COUNT` hotspot links are invalidated every `--breakdown-interval` seconds via `PATCH /api/tracking-links/{id}/status` (`{"status":"ACTIVE"}`, evicting both L2 Redis and L1 Caffeine via `AFTER_COMMIT`) when `--meta-file` provides full `hotLinks` coverage for all `HOT_COUNT` codes, or via `redis-cli DEL cl:route:{code}` fallback when `--meta-file` is omitted. Invalidation waves are recorded as `full / partial` (plus `failed` when non-zero).\n'
   printf -- '- `L1 Hit Rate` counts `(fresh + stale) / (fresh + stale + miss)` on `v0.3.0+` images (falling back cleanly to `fresh / (fresh + miss)` when `result:stale_hit` is unavailable on older `v0.2.0` images).\n'
   printf -- '- `MySQL QPS`, `MySQL SELECT/s`, and `MySQL INSERT/s` are computed from `SHOW GLOBAL STATUS` deltas (`Questions`, `Com_select`, `Com_insert`) divided by `--duration`.\n'
   printf -- '- `Redis OPS` is computed from `INFO stats` (`total_commands_processed`) delta divided by `--duration`.\n'
-  printf -- '- `Cache & Coalescing Telemetry`, `v0.3.0 Resilience & Protection Telemetry`, `v0.4.0 Async Stats & RocketMQ Pipeline Telemetry`, and `v0.5.0 Hotkey Detection & Auto-Promotion Telemetry` report Micrometer counter deltas (plus end-of-scenario gauges, `GET /api/campaigns/{id}/stats` click delta, and `GET /api/hotkeys?limit=3`) from `/actuator/metrics/*`; older images without a meter, tag, or endpoint gracefully display `N/A`.\n'
+  printf -- '- Telemetry tables report Micrometer counter deltas (plus end-of-scenario gauges and `GET /api/campaigns/{id}/stats` click delta) from `/actuator/metrics/*`; older images without a meter or tag gracefully display `N/A`.\n'
 } >> "${SUMMARY_FILE}"
 
-rm -f "${STATS_SECTION_FILE}" "${TELEMETRY_SECTION_FILE}" "${RESILIENCE_SECTION_FILE}" "${STATS_PIPELINE_SECTION_FILE}" "${HOTKEY_SECTION_FILE}" "${FAULT_TIMELINE_SECTION_FILE}" "${MQ_FAULT_TIMELINE_SECTION_FILE}" "${BAN_PURGE_SECTION_FILE}"
+rm -f "${STATS_SECTION_FILE}" "${TELEMETRY_SECTION_FILE}" "${RESILIENCE_SECTION_FILE}" "${STATS_PIPELINE_SECTION_FILE}" "${FAULT_TIMELINE_SECTION_FILE}" "${MQ_FAULT_TIMELINE_SECTION_FILE}" "${BAN_PURGE_SECTION_FILE}"
 STATS_SECTION_FILE=""
 TELEMETRY_SECTION_FILE=""
 RESILIENCE_SECTION_FILE=""
 STATS_PIPELINE_SECTION_FILE=""
-HOTKEY_SECTION_FILE=""
 FAULT_TIMELINE_SECTION_FILE=""
 MQ_FAULT_TIMELINE_SECTION_FILE=""
 BAN_PURGE_SECTION_FILE=""

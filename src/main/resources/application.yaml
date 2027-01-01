@@ -90,14 +90,11 @@ campaign-link:
       key-prefix: "cl:route:"
       ttl-seconds: ${CACHE_L2_TTL_SECONDS:300}
       jitter-seconds: ${CACHE_L2_JITTER_SECONDS:60}
+    invalidation-pubsub:
+      enabled: ${CACHE_INVALIDATION_PUBSUB_ENABLED:false}
+      channel: ${CACHE_INVALIDATION_PUBSUB_CHANNEL:cl:route:invalidate}
     singleflight:
       enabled: ${SINGLEFLIGHT_ENABLED:true}
-    lock:
-      enabled: ${CACHE_LOCK_ENABLED:true}
-      key-prefix: "cl:lock:route:"
-      lease-ms: ${CACHE_LOCK_LEASE_MS:3000}
-      retry-max-attempts: ${CACHE_LOCK_RETRY_MAX_ATTEMPTS:5}
-      retry-wait-ms: ${CACHE_LOCK_RETRY_WAIT_MS:30}
     redis-circuit-breaker:
       enabled: ${CACHE_REDIS_CB_ENABLED:true}
       failure-threshold: ${CACHE_REDIS_CB_FAILURE_THRESHOLD:5}
@@ -119,12 +116,9 @@ campaign-link:
     degradation:
       enabled: ${STATS_DEGRADATION_ENABLED:true}
       forced-level: ${STATS_DEGRADATION_FORCED_LEVEL:}
-      level1-enter-ratio: ${STATS_DEGRADATION_LEVEL1_ENTER_RATIO:0.60}
-      level1-exit-ratio: ${STATS_DEGRADATION_LEVEL1_EXIT_RATIO:0.40}
-      level2-enter-ratio: ${STATS_DEGRADATION_LEVEL2_ENTER_RATIO:0.85}
-      level2-exit-ratio: ${STATS_DEGRADATION_LEVEL2_EXIT_RATIO:0.50}
-      level1-channel-sample-rate: ${STATS_DEGRADATION_LEVEL1_CHANNEL_SAMPLE_RATE:0.10}
-      consecutive-failures-to-level2: ${STATS_DEGRADATION_CONSECUTIVE_FAILURES_TO_LEVEL2:3}
+      shed-enter-ratio: ${STATS_DEGRADATION_SHED_ENTER_RATIO:0.85}
+      shed-exit-ratio: ${STATS_DEGRADATION_SHED_EXIT_RATIO:0.50}
+      consecutive-failures-to-shed: ${STATS_DEGRADATION_CONSECUTIVE_FAILURES_TO_SHED:3}
       failure-cooldown: ${STATS_DEGRADATION_FAILURE_COOLDOWN:15s}
       recovery-cooldown: ${STATS_DEGRADATION_RECOVERY_COOLDOWN:5s}
     rocketmq:
@@ -142,25 +136,3 @@ campaign-link:
       consume-batch-max-size: ${STATS_ROCKETMQ_CONSUME_BATCH_MAX_SIZE:16}
       max-reconsume-times: ${STATS_ROCKETMQ_MAX_RECONSUME_TIMES:5}
       vip-channel-enabled: ${STATS_ROCKETMQ_VIP_CHANNEL_ENABLED:false}
-  hotkey:
-    enabled: ${HOTKEY_ENABLED:true}
-    depth: ${HOTKEY_DEPTH:4}
-    width: ${HOTKEY_WIDTH:1024}
-    top-k: ${HOTKEY_TOP_K:50}
-    decay-base: ${HOTKEY_DECAY_BASE:1.08}
-    half-life-interval: ${HOTKEY_HALF_LIFE_INTERVAL:10s}
-    sample-queue-capacity: ${HOTKEY_SAMPLE_QUEUE_CAPACITY:16384}
-    sample-rate: ${HOTKEY_SAMPLE_RATE:1}
-    shutdown-timeout: ${HOTKEY_SHUTDOWN_TIMEOUT:2s}
-    promotion-enabled: ${HOTKEY_PROMOTION_ENABLED:true}
-    promote-threshold: ${HOTKEY_PROMOTE_THRESHOLD:200}
-    demote-threshold: ${HOTKEY_DEMOTE_THRESHOLD:100}
-    min-hold-duration: ${HOTKEY_MIN_HOLD_DURATION:15s}
-    cooling-duration: ${HOTKEY_COOLING_DURATION:10s}
-    hot-l1-logical-ttl-seconds: ${HOTKEY_HOT_L1_LOGICAL_TTL_SECONDS:120}
-  risk:
-    ban-sync-on-startup: ${RISK_BAN_SYNC_ON_STARTUP:true}
-    redis-key-prefix: ${RISK_BAN_REDIS_KEY_PREFIX:cl:ban:campaign:}
-    ban:
-      local-recheck-interval-ms: ${RISK_BAN_LOCAL_RECHECK_INTERVAL_MS:5000}
-      short-code-index-max-size: ${RISK_BAN_SHORT_CODE_INDEX_MAX_SIZE:100000}

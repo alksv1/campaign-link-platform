@@ -1,5 +1,6 @@
 package com.alksv1.campaignlink.redirect.cache;
 
+import com.alksv1.campaignlink.redirect.RedirectServiceTestSupport;
 import com.alksv1.campaignlink.trackinglink.entity.TrackingLink;
 import com.alksv1.campaignlink.trackinglink.mapper.TrackingLinkMapper;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -13,7 +14,10 @@ import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -170,7 +174,8 @@ class RouteBloomFilterWarmupRunnerTest {
         SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
         RedisCircuitBreaker breaker = new RedisCircuitBreaker(
                 new RedisCircuitBreakerProperties(true, 5, Duration.ofSeconds(10), 2),
-                meterRegistry
+                meterRegistry,
+                Clock.fixed(Instant.parse("2026-06-15T04:00:00Z"), ZoneOffset.UTC)
         );
         StringRedisTemplate redisTemplate = mock(StringRedisTemplate.class);
         when(redisTemplate.execute(same(RouteBloomFilter.BEGIN_WARMUP_SCRIPT), anyList(), eq("clean"), any(String.class)))
@@ -227,22 +232,24 @@ class RouteBloomFilterWarmupRunnerTest {
 
     @Test
     void recoversMissedWriteAfterOpenCircuitAndSkipsHealthyTicks() {
-        AtomicLong nanos = new AtomicLong();
+        RedirectServiceTestSupport.MutableClock clock =
+                RedirectServiceTestSupport.mutableClock(Instant.parse("2026-06-15T04:00:00Z"));
         SimpleMeterRegistry registry = new SimpleMeterRegistry();
         RedisCircuitBreaker breaker = new RedisCircuitBreaker(
-                new RedisCircuitBreakerProperties(true, 1, Duration.ofSeconds(10), 1), registry, nanos::get);
+                new RedisCircuitBreakerProperties(true, 1, Duration.ofSeconds(10), 1), registry, clock);
         BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1000, 0.01, false, 2);
         StringRedisTemplate redis = mock(StringRedisTemplate.class);
         RouteBloomFilter filter = new RouteBloomFilter(redis, props, breaker, registry);
         RouteBloomFilterWarmupRunner runner = new RouteBloomFilterWarmupRunner(trackingLinkMapper, filter, props);
 
-        breaker.onFailure(breaker.tryAcquirePermission());
+        breaker.tryAcquirePermission();
+        breaker.onFailure();
         assertThat(filter.add("Lost0001")).isFalse();
         runner.recover();
         verifyNoInteractions(trackingLinkMapper, redis);
         assertThat(filter.isDirty()).isTrue();
 
-        nanos.addAndGet(Duration.ofSeconds(10).toNanos());
+        clock.advance(Duration.ofSeconds(10));
         when(redis.execute(same(RouteBloomFilter.BEGIN_WARMUP_SCRIPT), anyList(), eq("dirty"), any(String.class)))
                 .thenReturn("generation");
         when(trackingLinkMapper.selectShortCodePageAfterId(0L, 2))
@@ -271,7 +278,10 @@ class RouteBloomFilterWarmupRunnerTest {
     void recoversAfterBitmapLossAndRetriesWhenAnotherInstanceInvalidatesTheScan() {
         SimpleMeterRegistry registry = new SimpleMeterRegistry();
         RedisCircuitBreaker breaker = new RedisCircuitBreaker(
-                new RedisCircuitBreakerProperties(true, 5, Duration.ofSeconds(10), 2), registry);
+                new RedisCircuitBreakerProperties(true, 5, Duration.ofSeconds(10), 2),
+                registry,
+                Clock.fixed(Instant.parse("2026-06-15T04:00:00Z"), ZoneOffset.UTC)
+        );
         BloomFilterProperties props = new BloomFilterProperties(true, "cl:bloom:route", 1000, 0.01, false, 2);
         StringRedisTemplate redis = mock(StringRedisTemplate.class);
         RouteBloomFilter filter = new RouteBloomFilter(redis, props, breaker, registry);

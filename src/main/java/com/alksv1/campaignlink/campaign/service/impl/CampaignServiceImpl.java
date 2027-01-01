@@ -6,21 +6,19 @@ import com.alksv1.campaignlink.campaign.dto.CampaignResponse;
 import com.alksv1.campaignlink.campaign.dto.CampaignUnblockRequest;
 import com.alksv1.campaignlink.campaign.dto.CampaignUpdateRequest;
 import com.alksv1.campaignlink.campaign.entity.Campaign;
+import com.alksv1.campaignlink.campaign.event.CampaignRiskControlEvent;
 import com.alksv1.campaignlink.campaign.event.CampaignUpdatedEvent;
 import com.alksv1.campaignlink.campaign.exception.CampaignNotFoundException;
+import com.alksv1.campaignlink.campaign.exception.CampaignStateConflictException;
 import com.alksv1.campaignlink.campaign.mapper.CampaignMapper;
 import com.alksv1.campaignlink.campaign.service.CampaignService;
 import com.alksv1.campaignlink.common.dto.PageResponse;
-import com.alksv1.campaignlink.risk.event.CampaignRiskControlEvent;
-import com.alksv1.campaignlink.risk.exception.CampaignStateConflictException;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Clock;
 import java.time.LocalDateTime;
-import java.time.ZoneId;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Objects;
@@ -37,7 +35,6 @@ public class CampaignServiceImpl implements CampaignService {
     private final ApplicationEventPublisher eventPublisher;
     private final Clock clock;
 
-    @Autowired
     public CampaignServiceImpl(
             CampaignMapper mapper,
             ApplicationEventPublisher eventPublisher,
@@ -46,10 +43,6 @@ public class CampaignServiceImpl implements CampaignService {
         this.mapper = Objects.requireNonNull(mapper, "mapper must not be null");
         this.eventPublisher = Objects.requireNonNull(eventPublisher, "eventPublisher must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
-    }
-
-    public CampaignServiceImpl(CampaignMapper mapper, ApplicationEventPublisher eventPublisher) {
-        this(mapper, eventPublisher, Clock.system(ZoneId.of("Asia/Shanghai")));
     }
 
     @Override
@@ -129,13 +122,7 @@ public class CampaignServiceImpl implements CampaignService {
         if (blocked == null) {
             throw new CampaignNotFoundException(id);
         }
-        eventPublisher.publishEvent(new CampaignRiskControlEvent(
-                blocked.getId(),
-                true,
-                blocked.getBanVersion(),
-                blocked.getBlockReason(),
-                clock.instant()
-        ));
+        eventPublisher.publishEvent(new CampaignRiskControlEvent(blocked.getId(), true));
         return CampaignResponse.from(blocked);
     }
 
@@ -152,13 +139,7 @@ public class CampaignServiceImpl implements CampaignService {
         if (updatedRows == 0) {
             throw CampaignStateConflictException.campaignNotBlocked(id, current.getStatus());
         }
-        eventPublisher.publishEvent(new CampaignRiskControlEvent(
-                current.getId(),
-                false,
-                current.getBanVersion(),
-                null,
-                clock.instant()
-        ));
+        eventPublisher.publishEvent(new CampaignRiskControlEvent(current.getId(), false));
         return CampaignResponse.from(current);
     }
 }

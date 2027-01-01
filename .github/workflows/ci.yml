@@ -208,6 +208,7 @@ jobs:
           MYSQL_PASSWORD: ci_campaign_password
           SPRING_DATA_REDIS_HOST: 127.0.0.1
           SPRING_DATA_REDIS_PORT: "6379"
+          CACHE_INVALIDATION_PUBSUB_ENABLED: "true"
           SPRING_FLYWAY_ENABLED: "true"
           STATS_ROCKETMQ_ENABLED: "true"
           STATS_ROCKETMQ_NAMESRV_ADDR: "127.0.0.1:9876"

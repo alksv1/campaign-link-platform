@@ -118,16 +118,20 @@ class ClickStatsRocketMqConsumerTest {
 
         MessageExt okMsg = toMessage("msg-ok", okBatch);
         MessageExt badMsg = toMessage("msg-fail", failingBatch);
+        MessageExt trailingMsg = toMessage("msg-after-fail", sampleBatch("batch-trailing"));
         badMsg.setReconsumeTimes(2);
+        ConsumeConcurrentlyContext context = mock(ConsumeConcurrentlyContext.class);
 
         ConsumeConcurrentlyStatus status = consumer.consumeMessages(
-                List.of(okMsg, badMsg),
-                mock(ConsumeConcurrentlyContext.class)
+                List.of(okMsg, badMsg, trailingMsg),
+                context
         );
 
         assertThat(status).isEqualTo(ConsumeConcurrentlyStatus.RECONSUME_LATER);
+        verify(context).setAckIndex(0);
         verify(batchService).persistBatch(okBatch);
         verify(batchService).persistBatch(failingBatch);
+        verify(batchService, times(2)).persistBatch(any());
         assertThat(meterRegistry.get(ClickStatsRocketMqConsumer.CONSUME_METRIC)
                 .tag(ClickStatsRocketMqConsumer.RESULT_TAG, "applied").counter().count()).isEqualTo(1.0);
         assertThat(meterRegistry.get(ClickStatsRocketMqConsumer.CONSUME_METRIC)
