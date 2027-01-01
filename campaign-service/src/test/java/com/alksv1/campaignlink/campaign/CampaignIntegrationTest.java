@@ -309,7 +309,8 @@ class CampaignIntegrationTest {
                                 """))
                 .andExpect(status().isCreated()).andExpect(jsonPath("$.data.shortCode").value(CODE));
         var updated = new ShortLinkResponse(1L, "key", CODE, URL, ShortLinkStatus.DISABLED,
-                ShortLinkPolicyStatus.NORMAL, null, null, "default", "MARKETING", "1", 0, START, START);
+                ShortLinkPolicyStatus.NORMAL, null, null, START, START.plusDays(10),
+                "default", "MARKETING", "1", 0, START, START);
         when(client.updateTarget(CODE, URL)).thenReturn(updated);
         when(client.updateStatus(CODE, ShortLinkStatus.DISABLED)).thenReturn(updated);
         mvc.perform(put(link + "/target-url").header("Authorization", auth).contentType("application/json")
