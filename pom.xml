@@ -19,6 +19,7 @@
     <modules>
         <module>campaign-link-common</module>
         <module>short-link-service</module>
+        <module>campaign-service</module>
     </modules>
 
     <properties>
