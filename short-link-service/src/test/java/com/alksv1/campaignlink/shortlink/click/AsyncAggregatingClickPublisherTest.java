@@ -72,6 +72,36 @@ class AsyncAggregatingClickPublisherTest {
     }
 
     @Test
+    void closeFlushesThePartialBatchWithoutMergingAdjacentMinutes() {
+        List<ClickStatsBatchMessage> dispatched = new CopyOnWriteArrayList<>();
+        var registry = new SimpleMeterRegistry();
+        var props = new ClickEventsProperties(
+                ClickEventsProperties.Mode.ROCKETMQ, 64, Duration.ofMinutes(1), 100, 50, Duration.ofSeconds(5)
+        );
+        var controller = new ClickEventsDegradationController(
+                ClickEventsDegradationProperties.defaults(), registry, FIXED_CLOCK
+        );
+        LocalDateTime minute = LocalDateTime.of(2026, 6, 15, 4, 12);
+        try (var publisher = new AsyncAggregatingClickPublisher(
+                props, dispatched::add, controller, registry, FIXED_CLOCK
+        )) {
+            publisher.start();
+            var first = new ClickEventCommand("default", "MARKETING", "camp-1", "Tail0001",
+                    "curl/8.7.1", minute.plusSeconds(59));
+            publisher.recordClick(first);
+            publisher.recordClick(first);
+            publisher.recordClick(new ClickEventCommand("default", "MARKETING", "camp-1", "Tail0001",
+                    "curl/8.7.1", minute.plusMinutes(1)));
+        }
+
+        assertThat(dispatched).singleElement().satisfies(batch ->
+                assertThat(batch.items()).containsExactlyInAnyOrder(
+                        new ClickStatsBucketItem("Tail0001", "camp-1", minute, "BOT", "CURL", 2),
+                        new ClickStatsBucketItem("Tail0001", "camp-1", minute.plusMinutes(1), "BOT", "CURL", 1)
+                ));
+    }
+
+    @Test
     void entersSheddingOnRepeatedFailuresAndRecoversAfterCooldown() {
         MutableClock clock = new MutableClock(FIXED_INSTANT);
         List<ClickStatsBatchMessage> succeeded = new CopyOnWriteArrayList<>();

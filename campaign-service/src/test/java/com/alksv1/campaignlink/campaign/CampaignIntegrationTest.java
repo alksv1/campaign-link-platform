@@ -34,6 +34,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.client.ResourceAccessException;
 
 import javax.sql.DataSource;
 import java.time.Instant;
@@ -353,6 +354,68 @@ class CampaignIntegrationTest {
         assertThatThrownBy(() -> links.updateTarget("unknown", URL)).isInstanceOf(ApiException.class);
         assertThatThrownBy(() -> links.create(id, null, new CampaignLink.Input(" ", URL, null, null)))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void retriesTimedOutCreationWithTheOriginalRequestIdAndBindsOnlyOnce() throws Exception {
+        when(client.create(any()))
+                .thenThrow(new ResourceAccessException("Timed out waiting for the short code"))
+                .thenAnswer(call -> remote(call.getArgument(0), CODE));
+        String path = API + "/" + id + "/links";
+        String body = """
+                {"channel":"wechat","targetUrl":"https://example.com/path"}
+                """;
+
+        mvc.perform(post(path).header("Authorization", auth).header("Idempotency-Key", "retry-create")
+                        .contentType("application/json").content(body))
+                .andExpect(status().isServiceUnavailable());
+        assertThat(links.list(id)).isEmpty();
+
+        mvc.perform(post(path).header("Authorization", auth).header("Idempotency-Key", "retry-create")
+                        .contentType("application/json").content(body))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.data.shortCode").value(CODE));
+        verify(client, times(2)).create(argThat(request -> "retry-create".equals(request.requestId())));
+        assertThat(links.list(id)).extracting(CampaignLink::shortCode).containsExactly(CODE);
+    }
+
+    @Test
+    void failedTargetUpdateLeavesTheDisplayedUrlUnchanged() throws Exception {
+        when(client.create(any())).thenAnswer(call -> remote(call.getArgument(0), CODE));
+        links.create(id, "create", INPUT);
+        when(client.updateTarget(CODE, "https://example.com/new"))
+                .thenThrow(new ResourceAccessException("Short-link service unavailable"));
+
+        mvc.perform(put("/api/v1/links/{code}/target-url", CODE)
+                        .header("Authorization", auth).contentType("application/json")
+                        .content("""
+                                {"targetUrl":"https://example.com/new"}
+                                """))
+                .andExpect(status().isServiceUnavailable());
+
+        mvc.perform(get(API + "/" + id + "/links").header("Authorization", auth))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[0].targetUrl").value(URL));
+    }
+
+    @Test
+    void adjacentTrendWindowsCountTheBoundaryMinuteExactlyOnce() throws Exception {
+        when(client.create(any())).thenAnswer(call -> remote(call.getArgument(0), CODE));
+        links.create(id, "create", INPUT);
+        var before = new ClickStatsBucketItem(CODE, Long.toString(id), START, "mobile", "wechat", 3);
+        var boundary = new ClickStatsBucketItem(CODE, Long.toString(id), START.plusMinutes(1), "mobile", "wechat", 7);
+        stats.consume(new ClickStatsBatchMessage("adjacent", "default", "MARKETING", Instant.now(),
+                List.of(before, boundary)));
+
+        String trend = API + "/" + id + "/stats/trend";
+        mvc.perform(get(trend).header("Authorization", auth)
+                        .param("from", START.toString()).param("to", START.plusMinutes(1).toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.totalClicks").value(3));
+        mvc.perform(get(trend).header("Authorization", auth)
+                        .param("from", START.plusMinutes(1).toString()).param("to", START.plusMinutes(2).toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.totalClicks").value(7));
     }
 
     @Test

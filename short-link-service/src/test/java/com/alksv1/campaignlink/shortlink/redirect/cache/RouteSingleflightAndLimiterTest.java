@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -17,6 +18,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 
 class RouteSingleflightAndLimiterTest {
 
@@ -38,11 +40,7 @@ class RouteSingleflightAndLimiterTest {
             Future<RouteSnapshot> f1 = pool.submit(() -> singleflight.execute("SfCode01", () -> {
                 calls.incrementAndGet();
                 leaderEntered.countDown();
-                try {
-                    releaseLeader.await(5, TimeUnit.SECONDS);
-                } catch (InterruptedException ignored) {
-                    Thread.currentThread().interrupt();
-                }
+                awaitRelease(releaseLeader);
                 return expected;
             }));
             assertThat(leaderEntered.await(5, TimeUnit.SECONDS)).isTrue();
@@ -51,12 +49,13 @@ class RouteSingleflightAndLimiterTest {
                 return expected;
             }));
 
-            Thread.sleep(50);
+            awaitFollower(registry);
             releaseLeader.countDown();
             assertThat(f1.get(5, TimeUnit.SECONDS)).isEqualTo(expected);
             assertThat(f2.get(5, TimeUnit.SECONDS)).isEqualTo(expected);
             assertThat(calls.get()).isEqualTo(1);
         } finally {
+            releaseLeader.countDown();
             pool.shutdownNow();
         }
 
@@ -69,6 +68,57 @@ class RouteSingleflightAndLimiterTest {
         assertThat(singleflight.execute(" ", () -> expected)).isEqualTo(expected);
         RouteSingleflight disabled = new RouteSingleflight(new SingleflightProperties(false), registry);
         assertThat(disabled.execute("SfCode01", () -> expected)).isEqualTo(expected);
+    }
+
+    @Test
+    void sharesFailureWithWaitingRequestAndAllowsFreshRetry() throws Exception {
+        var registry = new SimpleMeterRegistry();
+        var singleflight = new RouteSingleflight(new SingleflightProperties(true), registry);
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var failure = new ShortLinkNotFoundException("Err00001");
+        var retry = new RouteSnapshot(
+                "Err00001", "https://example.com/retry", ShortLinkStatus.ACTIVE, ShortLinkPolicyStatus.NORMAL,
+                null, null, "default", "MARKETING", "camp-1"
+        );
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            var leader = pool.submit(() -> singleflight.execute("Err00001", () -> {
+                entered.countDown();
+                awaitRelease(release);
+                throw failure;
+            }));
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+            var follower = pool.submit(() -> singleflight.execute("Err00001", () -> retry));
+            awaitFollower(registry);
+            release.countDown();
+            assertThatThrownBy(() -> leader.get(5, TimeUnit.SECONDS))
+                    .isInstanceOf(ExecutionException.class).hasCause(failure);
+            assertThatThrownBy(() -> follower.get(5, TimeUnit.SECONDS))
+                    .isInstanceOf(ExecutionException.class).hasCause(failure);
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+        assertThat(singleflight.execute("Err00001", () -> retry)).isEqualTo(retry);
+    }
+
+    private static void awaitFollower(SimpleMeterRegistry registry) {
+        var coalesced = registry.get(RouteSingleflight.REQUESTS_METRIC)
+                .tag(RouteSingleflight.RESULT_TAG, "coalesced").counter();
+        await().atMost(Duration.ofSeconds(3)).until(() -> coalesced.count() == 1);
+    }
+
+    private static void awaitRelease(CountDownLatch release) {
+        try {
+            if (!release.await(5, TimeUnit.SECONDS)) {
+                throw new AssertionError("Timed out waiting for follower");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(interrupted);
+        }
     }
 
     @Test

@@ -7,11 +7,13 @@ import com.alksv1.campaignlink.shortlink.mapper.ShortLinkMapper;
 import com.alksv1.campaignlink.shortlink.redirect.cache.LocalRouteCache;
 import com.alksv1.campaignlink.shortlink.redirect.cache.RedisRouteCache;
 import com.alksv1.campaignlink.shortlink.redirect.cache.RouteCacheInvalidationBroadcaster;
+import com.alksv1.campaignlink.shortlink.redirect.cache.RouteSingleflight;
 import com.alksv1.campaignlink.shortlink.redirect.cache.RouteSnapshot;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.config.BeanPostProcessor;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -42,6 +44,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -169,20 +172,7 @@ class RedirectConcurrentBackfillGuardTest {
             Future<MvcResult> requestAFuture = executor.submit(() -> mvc.perform(get("/r/{shortCode}", shortCode)).andReturn());
             assertThat(dbReadFinished.await(5, TimeUnit.SECONDS)).isTrue();
 
-            mvc.perform(post("/internal/v1/links/batch-sync")
-                            .header(InternalHeaders.INTERNAL_TOKEN, TOKEN)
-                            .contentType(MediaType.APPLICATION_JSON)
-                            .content("""
-                                    {
-                                      "appId": "default",
-                                      "bizType": "MARKETING",
-                                      "bizId": "camp-g1",
-                                      "syncVersion": 1,
-                                      "policyStatus": "BLOCKED"
-                                    }
-                                    """))
-                    .andExpect(status().isOk())
-                    .andExpect(jsonPath("$.data.applied").value(true));
+            blockPolicy("camp-g1");
 
             verify(invalidationBroadcaster).publish(List.of(shortCode));
             assertThat(redisStore.get("sl:route:inv:{" + shortCode + "}")).isEqualTo("1");
@@ -216,6 +206,64 @@ class RedirectConcurrentBackfillGuardTest {
             executor.shutdownNow();
             localRouteCache.evict(shortCode);
         }
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named = "reproduceLateFollower", matches = "true",
+            disabledReason = "Known Singleflight race. Enable by default with the invalidation fix.")
+    void requestStartingAfterBlockMustNotShareThePreBlockResult() throws Exception {
+        String code = "Late0001";
+        insertLink("req-late", code, "https://example.com/old", "late");
+        CountDownLatch readFinished = new CountDownLatch(1);
+        CountDownLatch releaseRead = new CountDownLatch(1);
+        AFTER_DB_READ_HOOK.set(shortCode -> {
+            if (code.equals(shortCode)) {
+                AFTER_DB_READ_HOOK.set(null);
+                readFinished.countDown();
+                awaitLatch(releaseRead);
+            }
+        });
+
+        var coalesced = meterRegistry.get(RouteSingleflight.REQUESTS_METRIC)
+                .tag(RouteSingleflight.RESULT_TAG, "coalesced").counter();
+        double before = coalesced.count();
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            var original = pool.submit(() -> mvc.perform(get("/r/{code}", code)).andReturn());
+            assertThat(readFinished.await(5, TimeUnit.SECONDS)).isTrue();
+            blockPolicy("late");
+
+            var late = pool.submit(() -> mvc.perform(get("/r/{code}", code)));
+            // A new load can finish independently. A follower of the old load waits for release.
+            await().atMost(3, TimeUnit.SECONDS).until(() -> late.isDone() || coalesced.count() > before);
+            releaseRead.countDown();
+            original.get(5, TimeUnit.SECONDS);
+            late.get(5, TimeUnit.SECONDS)
+                    .andExpect(status().isGone())
+                    .andExpect(header().doesNotExist(HttpHeaders.LOCATION))
+                    .andExpect(jsonPath("$.code").value("SHORT_LINK_BLOCKED"));
+        } finally {
+            releaseRead.countDown();
+            pool.shutdownNow();
+            localRouteCache.evict(code);
+        }
+    }
+
+    private void blockPolicy(String bizId) throws Exception {
+        mvc.perform(post("/internal/v1/links/batch-sync")
+                        .header(InternalHeaders.INTERNAL_TOKEN, TOKEN)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "appId": "default",
+                                  "bizType": "MARKETING",
+                                  "bizId": "%s",
+                                  "syncVersion": 1,
+                                  "policyStatus": "BLOCKED"
+                                }
+                                """.formatted(bizId)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.applied").value(true));
     }
 
     @Test
