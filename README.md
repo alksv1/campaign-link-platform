@@ -165,6 +165,25 @@ MYSQL_PASSWORD=campaign_pass ./mvnw spring-boot:run
 
 ---
 
+## 基准测试与故障演练（`v0.6.0`）
+
+`v0.6.0` 精简核心版本已通过 CI `432` 项自动化测试（JaCoCo `95.13%` 行覆盖 / `95.64%` 指令覆盖 / `86.71%` 分支覆盖，可执行代码行约 `2,956` 行，较 `v0.5.x` 净缩减约 `31.6%`），并在 GitHub Actions `ubuntu-latest`（4 vCPU）环境完成全量负载与三项故障/封禁演练（详细遥测见 [`docs/benchmarks/v0.6.0-lean-core.md`](docs/benchmarks/v0.6.0-lean-core.md)，压测方法与跨版本演进对照见 [`docs/benchmarks/README.md`](docs/benchmarks/README.md)）：
+
+| 场景 / 档位 | QPS (req/s) | P50 / P99 | 异常错误数 | 关键行为验证 | Actions Run |
+| --- | ---: | ---: | ---: | --- | --- |
+| `uniform`（`-c 100 -d 30s`） | `7,465.81` | `12.14ms / 200.09ms` | `0` | L1 Hit `100.00%`；Clicks Persisted `224,415` = Stats Delta | [#53102168827](https://github.com/alksv1/campaign-link-platform/actions/runs/53102168827) |
+| `hotkey`（`-c 100 -d 30s`） | `15,065.63` | `6.22ms / 30.71ms` | `0` | L1 Hit `100.00%`；Clicks Persisted `452,673` = Stats Delta | [#53102168827](https://github.com/alksv1/campaign-link-platform/actions/runs/53102168827) |
+| `penetration`（`-c 100 -d 30s`，100 线程） | `12,633.20` | `7.70ms / 38.92ms` | `0` | 合法 8 位 Base62 不存在短码，Bloom 样本 `37,905 / 37,905` 拦截（仍适用 `fpp=0.01` 理论边界），DB 回源 `0` | [#53102168827](https://github.com/alksv1/campaign-link-platform/actions/runs/53102168827) |
+| `breakdown`（`-c 100 -d 30s`，14 波） | `18,001.09` | `5.36ms / 24.28ms` | `0` | Singleflight `75 leader / 819 coalesced`，DB 回源 `28`（`0` rejected） | [#53102168827](https://github.com/alksv1/campaign-link-platform/actions/runs/53102168827) |
+| `hotkey`（`-c 300 -d 60s`） | `19,998.15` | `13.81ms / 211.95ms` | `0` | L1 Hit `100.00%`；1 次短暂 Runner 抖动触发 Redis CB 自愈至 `CLOSED` | [#53102178518](https://github.com/alksv1/campaign-link-platform/actions/runs/53102178518) |
+| `redis-outage`（`fault-drill`，100 线程） | `15,933.72` | `5.52ms / 130.00ms` | `0` | **PASSED**：Resilience4j CB 自愈至 `CLOSED`；L1 Stale `43,686`；`31,793` 次短路 | [#53102189221](https://github.com/alksv1/campaign-link-platform/actions/runs/53102189221) |
+| `mq-outage`（`mq-fault-drill`） | `38,047.59` | `2.29ms / 74.43ms` | `0` | **PASSED**：二态 `NORMAL -> SHEDDING -> NORMAL` 自愈；丢弃 `678,749` 保护 302 延迟 | [#53102198196](https://github.com/alksv1/campaign-link-platform/actions/runs/53102198196) |
+| `ban-purge`（`default`） | `34,368.20` | `2.66ms / 15.80ms` | `0` | **PASSED**：探针 `100/100` `410`；cutoff 后 `0` 次 `302`；统一 `BLOCKED` 缓存全周期 DB 回源仅 `3` 次 | [#53102207214](https://github.com/alksv1/campaign-link-platform/actions/runs/53102207214) |
+
+> **测试口径说明**：共享 GitHub Actions Runner 上的绝对 QPS 会随宿主机 CPU 争抢明显波动（同一 `0.6.0` 镜像在 `ban-purge` / `mq-outage` 中达到 `34.4k–38.0k req/s`，而在 `all` / `hotkey -c 300` 中为 `15.1k–20.0k req/s`，期间应用容器 CPU 受限于 `207%–227%` 且出现一次短暂 Redis 抖动）。上述数据用于功能验证、故障自愈闭环与相对行为对照，不作为生产环境的绝对容量声明。
+
+---
+
 ## 架构边界与运行约束
 
 - **布隆过滤器概率与容量边界**：`RouteBloomFilter` 按配置 `expected-insertions` 与 `fpp=0.01` 分配 Redis BitMap，存在约 1% 的假阳性率（假阳性会放行至下游缓存与数据库核验，不会误杀合法短链）；标准布隆过滤器不支持按键删除，且在未完成预热、位图缺失或 Redis 熔断期间以 fail-open 模式放行。
