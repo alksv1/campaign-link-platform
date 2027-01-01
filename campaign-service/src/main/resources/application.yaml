@@ -5,6 +5,8 @@ server:
 spring:
   application:
     name: campaign-service
+  lifecycle:
+    timeout-per-shutdown-phase: ${SHUTDOWN_TIMEOUT:15s}
   cloud:
     nacos:
       discovery:
@@ -17,9 +19,17 @@ spring:
       cache:
         ttl: ${LOADBALANCER_CACHE_TTL:5s}
   datasource:
-    url: jdbc:mysql://localhost:3306/campaign_db?useUnicode=true&characterEncoding=utf8&connectionTimeZone=%2B08:00&forceConnectionTimeZoneToSession=true
+    url: jdbc:mysql://localhost:3306/campaign_db?useUnicode=true&characterEncoding=utf8&connectionTimeZone=%2B08:00&forceConnectionTimeZoneToSession=true&connectTimeout=2000&socketTimeout=5000
     username: ${MYSQL_USER:campaign}
     password: ${MYSQL_PASSWORD:}
+    hikari:
+      pool-name: campaign-hikari
+      maximum-pool-size: ${HIKARI_MAX_POOL_SIZE:20}
+      minimum-idle: ${HIKARI_MIN_IDLE:5}
+      connection-timeout: ${HIKARI_CONNECTION_TIMEOUT_MS:3000}
+      validation-timeout: ${HIKARI_VALIDATION_TIMEOUT_MS:1500}
+      idle-timeout: ${HIKARI_IDLE_TIMEOUT_MS:300000}
+      max-lifetime: ${HIKARI_MAX_LIFETIME_MS:1800000}
   data:
     redis:
       timeout: 1s
@@ -29,7 +39,7 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,metrics,prometheus
+        include: ${MANAGEMENT_ENDPOINTS_INCLUDE:health,metrics,prometheus}
 
 campaign:
   app-id: ${CAMPAIGN_APP_ID:default}
@@ -40,12 +50,28 @@ campaign:
     secret: ${CAMPAIGN_JWT_SECRET:dev-only-change-this-signing-secret-before-deployment}
     ttl: ${CAMPAIGN_JWT_TTL:2h}
     bootstrap:
-      enabled: ${CAMPAIGN_ADMIN_ENABLED:true}
+      enabled: ${CAMPAIGN_ADMIN_ENABLED:false}
       username: ${CAMPAIGN_ADMIN_USERNAME:admin}
       password: ${CAMPAIGN_ADMIN_PASSWORD:dev-admin-change-me}
   namesrv: ${ROCKETMQ_NAMESRV_ADDR:127.0.0.1:9876}
   policy-sync:
     mode: ${CAMPAIGN_POLICY_SYNC_MODE:http}
+    gauge-cache-ttl: ${CAMPAIGN_OUTBOX_GAUGE_CACHE_TTL:10s}
+    rocketmq:
+      namesrv-addr: ${campaign.namesrv}
+      topic: ${CAMPAIGN_POLICY_SYNC_TOPIC:short-link-policy-sync}
+      producer-group: ${CAMPAIGN_POLICY_PRODUCER_GROUP:campaign-policy-producer}
+      send-timeout-ms: ${CAMPAIGN_POLICY_SEND_TIMEOUT_MS:2000}
+      retry-times-when-send-failed: ${CAMPAIGN_POLICY_RETRY_TIMES:0}
+      vip-channel-enabled: ${ROCKETMQ_VIP_CHANNEL_ENABLED:false}
   stats:
     rocketmq:
       enabled: ${CAMPAIGN_STATS_ROCKETMQ_ENABLED:false}
+      namesrv-addr: ${campaign.namesrv}
+      topic: ${CAMPAIGN_STATS_ROCKETMQ_TOPIC:short-link-click-stats}
+      consumer-group: ${CAMPAIGN_STATS_CONSUMER_GROUP:campaign-click-stats-consumer}
+      tag: ${CAMPAIGN_STATS_ROCKETMQ_TAG:MARKETING}
+      consume-thread-min: ${CAMPAIGN_STATS_CONSUME_THREAD_MIN:2}
+      consume-thread-max: ${CAMPAIGN_STATS_CONSUME_THREAD_MAX:4}
+      consume-batch-max-size: ${CAMPAIGN_STATS_CONSUME_BATCH_MAX_SIZE:16}
+      vip-channel-enabled: ${ROCKETMQ_VIP_CHANNEL_ENABLED:false}

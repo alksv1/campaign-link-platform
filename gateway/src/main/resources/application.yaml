@@ -46,7 +46,7 @@ management:
   endpoints:
     web:
       exposure:
-        include: ${MANAGEMENT_ENDPOINTS_INCLUDE:health,metrics,prometheus}
+        include: ${MANAGEMENT_ENDPOINTS_INCLUDE:health}
   endpoint:
     health:
       show-details: ${MANAGEMENT_HEALTH_SHOW_DETAILS:never}

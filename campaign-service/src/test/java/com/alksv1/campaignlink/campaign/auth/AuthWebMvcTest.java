@@ -62,6 +62,22 @@ class AuthWebMvcTest {
                 .andExpect(status().isServiceUnavailable());
     }
 
+    @Test
+    void translatesMissingRoutesUnsupportedMethodsAndMalformedBodies() throws Exception {
+        mvc.perform(get("/definitely-missing").header("X-Request-Id", "trace-404"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"))
+                .andExpect(jsonPath("$.requestId").value("trace-404"));
+        mvc.perform(delete("/api/v1/auth/login").header("X-Request-Id", "trace-405"))
+                .andExpect(status().isMethodNotAllowed())
+                .andExpect(header().exists("Allow"))
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"))
+                .andExpect(jsonPath("$.requestId").value("trace-405"));
+        mvc.perform(post("/api/v1/auth/login").contentType("application/json").content("{bad"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+    }
+
     private void validToken() {
         Instant now = Instant.now();
         when(codec.verify("good")).thenReturn(new JwtClaims("id", 7L, "user", now, now.plusSeconds(60)));

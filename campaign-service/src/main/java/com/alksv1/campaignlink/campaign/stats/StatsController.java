@@ -1,5 +1,6 @@
 package com.alksv1.campaignlink.campaign.stats;
 
+import com.alksv1.campaignlink.campaign.management.CampaignService;
 import com.alksv1.campaignlink.campaign.stats.StatsReadMapper.*;
 import com.alksv1.campaignlink.campaign.web.RequestIdFilter;
 import com.alksv1.campaignlink.common.api.ApiResponse;
@@ -25,15 +26,18 @@ public class StatsController {
                             List<Device> deviceStats, List<Browser> browserStats) {}
 
     private final StatsReadMapper stats;
+    private final CampaignService campaigns;
     private final Clock clock;
 
-    public StatsController(StatsReadMapper stats, Clock clock) {
+    public StatsController(StatsReadMapper stats, CampaignService campaigns, Clock clock) {
         this.stats = stats;
+        this.campaigns = campaigns;
         this.clock = clock;
     }
 
     @GetMapping
     public ApiResponse<Summary> summary(@PathVariable long campaignId) {
+        campaigns.find(campaignId);
         var channels = stats.channels(campaignId);
         long total = channels.stream().mapToLong(Channel::clicks).sum();
         return ApiResponse.ok(new Summary(campaignId, total, channels), MDC.get(RequestIdFilter.MDC_KEY));
@@ -41,6 +45,7 @@ public class StatsController {
 
     @GetMapping("/links")
     public ApiResponse<Links> links(@PathVariable long campaignId) {
+        campaigns.find(campaignId);
         var links = stats.links(campaignId);
         long total = links.stream().mapToLong(Link::clicks).sum();
         return ApiResponse.ok(new Links(campaignId, total, links), MDC.get(RequestIdFilter.MDC_KEY));
@@ -51,6 +56,7 @@ public class StatsController {
             @RequestParam(defaultValue = "MINUTE") Granularity granularity,
             @RequestParam(required = false) LocalDateTime from, @RequestParam(required = false) LocalDateTime to,
             @RequestParam(required = false) String channel, @RequestParam(required = false) String shortCode) {
+        campaigns.find(campaignId);
         boolean hourly = granularity == Granularity.HOUR;
         Range range = range(campaignId, from, to, channel, shortCode, hourly);
         var points = stats.trend(range, hourly);
@@ -63,6 +69,7 @@ public class StatsController {
     public ApiResponse<Breakdown> breakdown(@PathVariable long campaignId,
             @RequestParam(required = false) LocalDateTime from, @RequestParam(required = false) LocalDateTime to,
             @RequestParam(required = false) String channel, @RequestParam(required = false) String shortCode) {
+        campaigns.find(campaignId);
         Range range = range(campaignId, from, to, channel, shortCode, true);
         var devices = stats.devices(range);
         long total = devices.stream().mapToLong(Device::clicks).sum();

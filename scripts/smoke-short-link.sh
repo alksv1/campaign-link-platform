@@ -37,6 +37,7 @@ JAR_PATH="${JAR_FILES[0]}"
 echo "Starting short-link-service JAR: ${JAR_PATH}"
 
 APP_PID=""
+TMP_DIR=$(mktemp -d)
 cleanup() {
   local exit_code=$?
   if [ -n "${APP_PID}" ] && kill -0 "${APP_PID}" 2>/dev/null; then
@@ -48,6 +49,7 @@ cleanup() {
     echo "===== Application Logs (failure) ====="
     cat "${APP_LOG}"
   fi
+  rm -rf "${TMP_DIR}"
 }
 trap cleanup EXIT
 
@@ -135,7 +137,7 @@ for attempt in 1 2; do
     "${BASE_URL}/r/${SHORT_CODE_1}" | tr -d '\r')
   test "$(extract_status_code "${R_RESP}")" = "302"
   test "$(extract_header "${R_RESP}" "location")" = "${TARGET_V1}"
-  printf '%s' "$(extract_header "${R_RESP}" "cache-control")" | grep -iq "no-store"
+  grep -iq "no-store" <<< "$(extract_header "${R_RESP}" "cache-control")"
 done
 echo "[3/10] GET /r/${SHORT_CODE_1} 302 Found + Location + Cache-Control: no-store verified (miss & cache hit)."
 
@@ -187,7 +189,7 @@ printf '%s' "$(extract_body "${DISABLE_RESP}")" | jq -e '.data.status == "DISABL
 DISABLED_R_RESP=$(curl_with_timeout -sS -i "${BASE_URL}/r/${SHORT_CODE_2}" | tr -d '\r')
 test "$(extract_status_code "${DISABLED_R_RESP}")" = "410"
 test -z "$(extract_header "${DISABLED_R_RESP}" "location")"
-printf '%s' "$(extract_header "${DISABLED_R_RESP}" "cache-control")" | grep -iq "no-store"
+grep -iq "no-store" <<< "$(extract_header "${DISABLED_R_RESP}" "cache-control")"
 printf '%s' "$(extract_body "${DISABLED_R_RESP}")" | jq -e '.code == "SHORT_LINK_DISABLED"' > /dev/null
 echo "[5/10] Second link disabled verified (410 SHORT_LINK_DISABLED): shortCode=${SHORT_CODE_2}."
 
@@ -204,7 +206,7 @@ for code in "${SHORT_CODE_1}" "${SHORT_CODE_2}"; do
   BLK_R_RESP=$(curl_with_timeout -sS -i "${BASE_URL}/r/${code}" | tr -d '\r')
   test "$(extract_status_code "${BLK_R_RESP}")" = "410"
   test -z "$(extract_header "${BLK_R_RESP}" "location")"
-  printf '%s' "$(extract_header "${BLK_R_RESP}" "cache-control")" | grep -iq "no-store"
+  grep -iq "no-store" <<< "$(extract_header "${BLK_R_RESP}" "cache-control")"
   printf '%s' "$(extract_body "${BLK_R_RESP}")" | jq -e '.code == "SHORT_LINK_BLOCKED"' > /dev/null
 done
 echo "[6/10] Batch policy BLOCKED verified on both links (410 SHORT_LINK_BLOCKED)."
@@ -271,10 +273,11 @@ awk -v ok="${PRODUCE_OK}" 'BEGIN { exit (ok > 0 ? 0 : 1) }'
 awk -v fail="${PRODUCE_FAIL}" 'BEGIN { exit (fail == 0 ? 0 : 1) }'
 
 curl_with_timeout -fsS "${BASE_URL}/actuator/health" | jq -e '.status == "UP"' > /dev/null
-PROM_BODY=$(curl_with_timeout -fsS "${BASE_URL}/actuator/prometheus")
-printf '%s' "${PROM_BODY}" | grep -q "redirect_requests_total"
-printf '%s' "${PROM_BODY}" | grep -q "short_link_click_events_"
-printf '%s' "${PROM_BODY}" | grep -q "resilience4j_circuitbreaker_"
+PROM_FILE="${TMP_DIR}/prometheus.txt"
+curl_with_timeout -fsS -o "${PROM_FILE}" "${BASE_URL}/actuator/prometheus"
+grep -q "redirect_requests_total" "${PROM_FILE}"
+grep -q "short_link_click_events_" "${PROM_FILE}"
+grep -q "resilience4j_circuitbreaker_" "${PROM_FILE}"
 grep -q "Redis Bloom filter warmup completed" "${APP_LOG}"
 
 echo "Initiating graceful shutdown (SIGTERM) for PID ${APP_PID}..."

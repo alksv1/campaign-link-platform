@@ -116,6 +116,7 @@ ready_with_db "$short2" "$short2_pid"
 
 # Launch campaign-service on 8082 using Nacos lb://short-link-service
 SERVER_PORT=8082 MYSQL_USER=campaign MYSQL_PASSWORD="$CAMPAIGN_DB_PASSWORD" \
+  CAMPAIGN_ADMIN_ENABLED="${CAMPAIGN_ADMIN_ENABLED:-true}" \
   SPRING_DATASOURCE_URL="$db/campaign_db?$options" \
   SPRING_DATA_REDIS_HOST=127.0.0.1 SPRING_DATA_REDIS_PORT=6379 \
   SHORT_LINK_BASE_URL=lb://short-link-service \
@@ -138,7 +139,12 @@ ready_gateway "$gateway" "$gateway_pid"
 
 http -f "$gateway/actuator/health/liveness" | jq -e '.status == "UP"' >/dev/null
 http -f "$gateway/actuator/health/readiness" | jq -e '.status == "UP"' >/dev/null
-http -f "$gateway/actuator/prometheus" | grep -q 'jvm_'
+if [[ -n ${MANAGEMENT_ENDPOINTS_INCLUDE:-} ]]; then
+  http -f "$gateway/actuator/prometheus" >"$tmp/prometheus"
+  grep -q 'jvm_' "$tmp/prometheus"
+else
+  [[ $(http -o /dev/null -w '%{http_code}' "$gateway/actuator/prometheus") == 404 ]]
+fi
 
 wait_nacos_instances short-link-service 2
 wait_nacos_instances campaign-service 1
@@ -151,11 +157,13 @@ echo '[0/7] All 4 services healthy and registered in Nacos (2x short-link, 1x ca
 [[ $(http -H "X-Request-Id: gw-smoke-sec-1" -H "X-Internal-Token: $SHORT_LINK_INTERNAL_TOKEN" \
   -D "$tmp/headers" -o "$tmp/body" -w '%{http_code}' "$gateway/internal/v1/links") == 403 ]]
 jq -e '.code == "FORBIDDEN" and .requestId == "gw-smoke-sec-1"' "$tmp/body" >/dev/null
-tr -d '\r' <"$tmp/headers" | grep -Fxi 'X-Request-Id: gw-smoke-sec-1' >/dev/null
+tr -d '\r' <"$tmp/headers" >"$tmp/headers.clean"
+grep -Fxqi 'X-Request-Id: gw-smoke-sec-1' "$tmp/headers.clean"
 
 [[ $(http -D "$tmp/headers" -o "$tmp/body" -w '%{http_code}' "$api/campaigns") == 401 ]]
 jq -e '.code == "UNAUTHORIZED"' "$tmp/body" >/dev/null
-tr -d '\r' <"$tmp/headers" | grep -Eiq '^X-Request-Id:[[:space:]]+[^[:space:]]+'
+tr -d '\r' <"$tmp/headers" >"$tmp/headers.clean"
+grep -Eiq '^X-Request-Id:[[:space:]]+[^[:space:]]+' "$tmp/headers.clean"
 
 [[ $(http -X POST -o "$tmp/body" -w '%{http_code}' "$api/auth/login/evil") == 401 ]]
 jq -e '.code == "UNAUTHORIZED"' "$tmp/body" >/dev/null
@@ -190,9 +198,10 @@ echo '[2/7] Gateway login, campaign creation, lb:// link creation, and Idempoten
 redirect_check() {
   local base=$1 ua=$2 expected_loc=$3
   [[ $(http -A "$ua" -o /dev/null -D "$tmp/headers" -w '%{http_code}' "$base/r/$first") == 302 ]]
-  tr -d '\r' <"$tmp/headers" | grep -Fxi "Location: $expected_loc" >/dev/null
-  tr -d '\r' <"$tmp/headers" | grep -iq '^Cache-Control:.*no-store'
-  tr -d '\r' <"$tmp/headers" | grep -Eiq '^X-Request-Id:[[:space:]]+[^[:space:]]+'
+  tr -d '\r' <"$tmp/headers" >"$tmp/headers.clean"
+  grep -Fxqi "Location: $expected_loc" "$tmp/headers.clean"
+  grep -iq '^Cache-Control:.*no-store' "$tmp/headers.clean"
+  grep -Eiq '^X-Request-Id:[[:space:]]+[^[:space:]]+' "$tmp/headers.clean"
 }
 
 mobile='Mozilla/5.0 iPhone Mobile MicroMessenger/8.0'
@@ -254,7 +263,8 @@ wait_route() {
     status=$(http -w '%{http_code}' -o "$tmp/body" -D "$tmp/headers" "$base/r/$code")
     if [[ $status == "$expected_status" ]]; then
       if [[ $status == 302 ]]; then
-        if tr -d '\r' <"$tmp/headers" | grep -Fxi "Location: $expected_code" >/dev/null; then
+        tr -d '\r' <"$tmp/headers" >"$tmp/headers.clean"
+        if grep -Fxqi "Location: $expected_code" "$tmp/headers.clean"; then
           return 0
         fi
       elif jq -e --arg code "$expected_code" '.code == $code' "$tmp/body" >/dev/null; then
