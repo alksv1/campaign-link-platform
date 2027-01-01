@@ -10,6 +10,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import java.time.Clock;
+import java.time.Instant;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 
@@ -36,7 +37,7 @@ public class RedisCircuitBreaker {
     private final RedisCircuitBreakerProperties properties;
     private final Clock clock;
     private final CircuitBreaker delegate;
-    private volatile long openUntilMillis = 0L;
+    private volatile Instant openUntil = Instant.EPOCH;
 
     private final Counter callsPermittedCounter;
     private final Counter callsProbePermittedCounter;
@@ -85,9 +86,9 @@ public class RedisCircuitBreaker {
         this.delegate.getEventPublisher().onStateTransition(event -> {
             CircuitBreaker.StateTransition transition = event.getStateTransition();
             if (transition.getToState() == CircuitBreaker.State.OPEN) {
-                this.openUntilMillis = this.clock.millis() + properties.openDuration().toMillis();
+                this.openUntil = this.clock.instant().plus(properties.openDuration());
             } else {
-                this.openUntilMillis = 0L;
+                this.openUntil = Instant.EPOCH;
             }
             recordTransition(transition);
         });
@@ -147,7 +148,7 @@ public class RedisCircuitBreaker {
         if (!properties.enabled()) {
             return false;
         }
-        return delegate.getState() == CircuitBreaker.State.OPEN && clock.millis() < openUntilMillis;
+        return delegate.getState() == CircuitBreaker.State.OPEN && !clock.instant().isAfter(openUntil);
     }
 
     public boolean isEnabled() {

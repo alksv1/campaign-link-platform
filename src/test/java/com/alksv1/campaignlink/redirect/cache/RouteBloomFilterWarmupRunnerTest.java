@@ -249,7 +249,7 @@ class RouteBloomFilterWarmupRunnerTest {
         verifyNoInteractions(trackingLinkMapper, redis);
         assertThat(filter.isDirty()).isTrue();
 
-        clock.advance(Duration.ofSeconds(10));
+        clock.advance(Duration.ofSeconds(10).plusMillis(1));
         when(redis.execute(same(RouteBloomFilter.BEGIN_WARMUP_SCRIPT), anyList(), eq("dirty"), any(String.class)))
                 .thenReturn("generation");
         when(trackingLinkMapper.selectShortCodePageAfterId(0L, 2))

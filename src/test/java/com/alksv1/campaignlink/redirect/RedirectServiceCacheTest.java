@@ -340,6 +340,13 @@ class RedirectServiceCacheTest {
                 futures.add(pool.submit(() -> redirectService.resolve("SfHot001")));
             }
             assertThat(inDb.await(5, TimeUnit.SECONDS)).isTrue();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (meterRegistry.get(RouteSingleflight.REQUESTS_METRIC)
+                    .tag(RouteSingleflight.RESULT_TAG, "coalesced")
+                    .counter()
+                    .count() < 7.0 && System.nanoTime() < deadline) {
+                Thread.onSpinWait();
+            }
             releaseDb.countDown();
             for (Future<RedirectTarget> f : futures) {
                 assertThat(f.get(5, TimeUnit.SECONDS).targetUrl()).isEqualTo("https://example.com/target/SfHot001");

@@ -59,8 +59,8 @@ class RedisCircuitBreakerTest {
         assertThat(breaker.tryAcquirePermission()).isFalse();
         assertThat(callCount("short_circuited")).isEqualTo(1.0);
 
-        // After openDuration elapses, isOpen() turns false without transitioning until probe arrives
-        clock.advance(Duration.ofSeconds(1));
+        // After openDuration elapses (> waitDurationInOpenState), isOpen() turns false without transitioning until probe arrives
+        clock.advance(Duration.ofSeconds(1).plusMillis(1));
         assertThat(breaker.isOpen()).isFalse();
         assertThat(breaker.state()).isEqualTo(RedisCircuitBreaker.State.OPEN);
 
@@ -97,7 +97,7 @@ class RedisCircuitBreakerTest {
         breaker.onFailure();
         assertThat(breaker.state()).isEqualTo(RedisCircuitBreaker.State.OPEN);
 
-        clock.advance(Duration.ofSeconds(5));
+        clock.advance(Duration.ofSeconds(5).plusMillis(1));
         assertThat(breaker.tryAcquirePermission()).isTrue();
         assertThat(breaker.state()).isEqualTo(RedisCircuitBreaker.State.HALF_OPEN);
 
@@ -109,7 +109,7 @@ class RedisCircuitBreakerTest {
         clock.advance(Duration.ofSeconds(4));
         assertThat(breaker.tryAcquirePermission()).isFalse();
 
-        clock.advance(Duration.ofSeconds(1));
+        clock.advance(Duration.ofSeconds(1).plusMillis(1));
         assertThat(breaker.tryAcquirePermission()).isTrue();
         assertThat(breaker.state()).isEqualTo(RedisCircuitBreaker.State.HALF_OPEN);
         assertThat(transitionCount("open", "half_open")).isEqualTo(2.0);

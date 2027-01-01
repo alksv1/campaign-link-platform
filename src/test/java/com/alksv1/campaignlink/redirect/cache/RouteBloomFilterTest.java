@@ -615,7 +615,7 @@ class RouteBloomFilterTest {
         verify(stringRedisTemplate, never()).execute(same(RouteBloomFilter.CHECK_BITS_SCRIPT), anyList(), any(Object[].class));
 
         // 3. 冷却期结束后恢复写入：哨兵键写入成功，ready 置为 true，熔断器恢复 CLOSED
-        clock.advance(Duration.ofSeconds(10));
+        clock.advance(Duration.ofSeconds(10).plusMillis(1));
         assertThat(filter.beginWarmup()).isTrue();
         assertThat(filter.markReady()).isTrue();
         assertThat(filter.isReady()).isTrue();
