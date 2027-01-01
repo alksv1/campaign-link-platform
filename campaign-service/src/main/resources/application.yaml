@@ -1,0 +1,40 @@
+server:
+  port: ${SERVER_PORT:8082}
+  shutdown: graceful
+
+spring:
+  application:
+    name: campaign-service
+  datasource:
+    url: jdbc:mysql://localhost:3306/campaign_db?useUnicode=true&characterEncoding=utf8&connectionTimeZone=%2B08:00&forceConnectionTimeZoneToSession=true
+    username: ${MYSQL_USER:campaign}
+    password: ${MYSQL_PASSWORD:}
+  data:
+    redis:
+      timeout: 1s
+      connect-timeout: 1s
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,metrics,prometheus
+
+campaign:
+  app-id: ${CAMPAIGN_APP_ID:default}
+  short-link:
+    base-url: ${SHORT_LINK_BASE_URL:http://127.0.0.1:8081}
+    token: ${SHORT_LINK_INTERNAL_TOKEN:dev-internal-token-change-me}
+  auth:
+    secret: ${CAMPAIGN_JWT_SECRET:dev-only-change-this-signing-secret-before-deployment}
+    ttl: ${CAMPAIGN_JWT_TTL:2h}
+    bootstrap:
+      enabled: ${CAMPAIGN_ADMIN_ENABLED:true}
+      username: ${CAMPAIGN_ADMIN_USERNAME:admin}
+      password: ${CAMPAIGN_ADMIN_PASSWORD:dev-admin-change-me}
+  namesrv: ${ROCKETMQ_NAMESRV_ADDR:127.0.0.1:9876}
+  policy-sync:
+    mode: ${CAMPAIGN_POLICY_SYNC_MODE:http}
+  stats:
+    rocketmq:
+      enabled: ${CAMPAIGN_STATS_ROCKETMQ_ENABLED:false}

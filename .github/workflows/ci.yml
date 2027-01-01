@@ -46,8 +46,8 @@ jobs:
           import xml.etree.ElementTree as ET
 
           report_paths = sorted(glob.glob("**/target/site/jacoco/jacoco.xml", recursive=True))
-          if not report_paths:
-              print("ERROR: No JaCoCo XML reports found!", file=sys.stderr)
+          if {p.split(os.sep)[0] for p in report_paths} != {"campaign-link-common", "short-link-service", "campaign-service"}:
+              print("ERROR: Expected JaCoCo reports from all three modules!", file=sys.stderr)
               sys.exit(1)
 
           metrics = [
@@ -109,6 +109,14 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+      - name: Upload campaign-service JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: campaign-service-jar
+          path: campaign-service/target/*.jar
+          retention-days: 1
+          if-no-files-found: error
+
       - name: Upload Surefire reports on failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -163,7 +171,21 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: short-link-service-jar
-          path: dist
+          path: dist/short
+
+      - name: Download campaign-service JAR
+        uses: actions/download-artifact@v4
+        with:
+          name: campaign-service-jar
+          path: dist/campaign
+
+      - name: Initialize campaign database
+        run: |
+          docker exec -i ${{ job.services.mysql.id }} mysql -uroot -pci_root_password <<'SQL'
+          CREATE DATABASE campaign_db CHARACTER SET utf8mb4;
+          CREATE USER 'campaign'@'%' IDENTIFIED BY 'ci_campaign_password';
+          GRANT ALL ON campaign_db.* TO 'campaign'@'%';
+          SQL
 
       - name: Start RocketMQ 5.3.2 containers for integration smoke
         run: |
@@ -235,6 +257,7 @@ jobs:
 
       - name: Run short-link-service integration smoke test
         env:
+          JAR_DIR: dist/short
           SERVER_PORT: "8081"
           BASE_URL: "http://127.0.0.1:8081"
           SPRING_DATASOURCE_URL: jdbc:mysql://127.0.0.1:3306/short_link_db?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
@@ -253,6 +276,23 @@ jobs:
           MANAGEMENT_HEALTH_SHOW_DETAILS: "always"
         run: bash ./scripts/smoke-short-link.sh
 
+      - name: Run cross-service integration smoke
+        env:
+          SHORT_LINK_INTERNAL_TOKEN: ci-smoke-internal-token
+          SHORT_LINK_CLICK_EVENTS_MODE: rocketmq
+          CLICK_EVENTS_FLUSH_INTERVAL: 300ms
+          POLICY_SYNC_ROCKETMQ_ENABLED: "true"
+          CAMPAIGN_POLICY_SYNC_MODE: rocketmq
+          CAMPAIGN_STATS_ROCKETMQ_ENABLED: "true"
+          ROCKETMQ_NAMESRV_ADDR: "127.0.0.1:9876"
+          CAMPAIGN_ADMIN_USERNAME: smoke-admin
+          CAMPAIGN_ADMIN_PASSWORD: ci-smoke-password
+          CAMPAIGN_JWT_SECRET: ci-smoke-only-secret-for-campaign-service
+          MANAGEMENT_ENDPOINT_HEALTH_SHOW_DETAILS: always
+          SHORT_DB_PASSWORD: ci_shortlink_password
+          CAMPAIGN_DB_PASSWORD: ci_campaign_password
+        run: bash ./scripts/smoke-services.sh
+
       - name: Dump RocketMQ logs on failure
         if: failure()
         run: |
@@ -267,7 +307,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: integration-smoke-app-log
-          path: app.log
+          path: "*.log"
           retention-days: 7
           if-no-files-found: ignore
 
