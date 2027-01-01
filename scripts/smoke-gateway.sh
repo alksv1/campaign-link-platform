@@ -250,7 +250,7 @@ call "$root/stats/breakdown" | jq -e '
   .data.browserStats == [{browserType:"WECHAT",clicks:5},{browserType:"FIREFOX",clicks:3}]' >/dev/null
 echo '[4/7] End-to-end RocketMQ stats, trend, 0-click link preservation, and UA breakdown verified through gateway'
 
-# 5. Multi-instance campaign block & unblock preserving disabled link
+# 5. Multi-instance campaign block, unblock and explicit reactivation
 wait_route() {
   local base=$1 code=$2 expected_status=$3 expected_code=$4 status
   for _ in {1..45}; do
@@ -276,18 +276,26 @@ wait_route "$short1" "$second" 410 SHORT_LINK_DISABLED
 wait_route "$short2" "$second" 410 SHORT_LINK_DISABLED
 wait_route "$gateway" "$second" 410 SHORT_LINK_DISABLED
 
-call "$root/block" -X POST | jq -e '.data.syncVersion == 1' >/dev/null
-wait_route "$short1" "$first" 410 SHORT_LINK_BLOCKED
-wait_route "$short2" "$first" 410 SHORT_LINK_BLOCKED
-wait_route "$short1" "$second" 410 SHORT_LINK_BLOCKED
-wait_route "$short2" "$second" 410 SHORT_LINK_BLOCKED
+wait_both_blocked() {
+  local base
+  for base in "$short1" "$short2" "$gateway"; do
+    wait_route "$base" "$first" 410 SHORT_LINK_BLOCKED
+    wait_route "$base" "$second" 410 SHORT_LINK_BLOCKED
+  done
+}
 
-call "$root/unblock" -X POST | jq -e '.data.syncVersion == 2' >/dev/null
-wait_route "$short1" "$first" 302 https://example.com/gw-updated
-wait_route "$short2" "$first" 302 https://example.com/gw-updated
-wait_route "$short1" "$second" 410 SHORT_LINK_DISABLED
-wait_route "$short2" "$second" 410 SHORT_LINK_DISABLED
-echo '[5/7] Multi-instance campaign block/unblock via RocketMQ + Redis Pub/Sub verified (disabled link preserved)'
+call "$root/block" -X POST | jq -e '.data.status == "BLOCKED" and .data.syncVersion == 1' >/dev/null
+wait_both_blocked
+call "$root/unblock" -X POST | jq -e '.data.status == "PAUSED" and .data.syncVersion == 1' >/dev/null
+wait_both_blocked
+
+call "$root" -X PUT --json '{"name":"Gateway Smoke","status":"ACTIVE"}' |
+  jq -e '.data.status == "ACTIVE" and .data.syncVersion == 2' >/dev/null
+for base in "$short1" "$short2" "$gateway"; do
+  wait_route "$base" "$first" 302 https://example.com/gw-updated
+  wait_route "$base" "$second" 410 SHORT_LINK_DISABLED
+done
+echo '[5/7] Both instances and gateway keep links blocked until activation and preserve individual disablement'
 
 # 6. Edge JWT logout blacklist verification
 call auth/logout -X POST | jq -e '.code == "OK"' >/dev/null

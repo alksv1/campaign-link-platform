@@ -138,6 +138,7 @@ class CampaignIntegrationTest {
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data.syncVersion").value(0));
         verifyNoInteractions(client);
         mvc.perform(post(API + "/" + id + "/block").header("Authorization", auth))
+                .andExpect(jsonPath("$.data.status").value("BLOCKED"))
                 .andExpect(jsonPath("$.data.syncVersion").value(1));
         assertThat(campaigns.setBlocked(id, true).syncVersion()).isOne();
         mvc.perform(put(API + "/" + id).header("Authorization", auth).contentType("application/json")
@@ -147,6 +148,14 @@ class CampaignIntegrationTest {
                 .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("CAMPAIGN_CONFLICT"));
         assertThat(campaigns.find(id).status()).isEqualTo(BLOCKED);
         mvc.perform(post(API + "/" + id + "/unblock").header("Authorization", auth))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.status").value("PAUSED"))
+                .andExpect(jsonPath("$.data.syncVersion").value(1));
+        mvc.perform(put(API + "/" + id).header("Authorization", auth).contentType("application/json")
+                        .content("""
+                                {"name":"renamed","status":"ACTIVE",
+                                 "startTime":"2026-03-10T10:15","endTime":"2026-03-20T10:15"}
+                                """))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.status").value("ACTIVE"))
                 .andExpect(jsonPath("$.data.syncVersion").value(2));
         assertThat(campaigns.update(id, new Campaign.Input("open", null, ACTIVE, null, null)).syncVersion())
                 .isEqualTo(3);
@@ -161,6 +170,20 @@ class CampaignIntegrationTest {
                 ShortLinkPolicyStatus.NORMAL, null, null));
         verify(client, times(3)).sync(any());
         assertThat(metrics.get("campaign.outbox.pending").gauge().value()).isZero();
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = Campaign.Status.class, names = {"DRAFT", "PAUSED"})
+    void unblockingInactiveCampaignKeepsLinksBlocked(Campaign.Status status) {
+        long campaignId = campaigns.create(input(status)).id();
+        assertThat(campaigns.setBlocked(campaignId, true).status()).isEqualTo(BLOCKED);
+
+        Campaign unblocked = campaigns.setBlocked(campaignId, false);
+
+        assertThat(unblocked.status()).isEqualTo(PAUSED);
+        assertThat(unblocked.policy()).isEqualTo(ShortLinkPolicyStatus.BLOCKED);
+        assertThat(unblocked.syncVersion()).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM outbox_event", Integer.class)).isZero();
     }
 
     @Test

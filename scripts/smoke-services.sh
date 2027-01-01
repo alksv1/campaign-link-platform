@@ -135,17 +135,21 @@ wait_route() {
 
 call "links/$second/status" -X PATCH --json '{"status":"DISABLED"}' | jq -e '.data.status == "DISABLED"'
 wait_route "$second" 410 SHORT_LINK_DISABLED
-call "$root/block" -X POST | jq -e '.data.syncVersion == 1'
+call "$root/block" -X POST | jq -e '.data.status == "BLOCKED" and .data.syncVersion == 1'
 wait_route "$first" 410 SHORT_LINK_BLOCKED
 wait_route "$second" 410 SHORT_LINK_BLOCKED
 echo '[6/9] Campaign policy blocks both links'
 
-call "$root/unblock" -X POST | jq -e '.data.syncVersion == 2'
+call "$root/unblock" -X POST | jq -e '.data.status == "PAUSED" and .data.syncVersion == 1'
+wait_route "$first" 410 SHORT_LINK_BLOCKED
+wait_route "$second" 410 SHORT_LINK_BLOCKED
+call "$root" -X PUT --json '{"name":"Smoke","status":"ACTIVE"}' |
+  jq -e '.data.status == "ACTIVE" and .data.syncVersion == 2'
 wait_route "$first" 302 ACTIVE
 wait_route "$second" 410 SHORT_LINK_DISABLED
 http -f "$campaign/actuator/metrics/campaign.outbox.delivery?tag=result:published" |
   jq -e '.measurements[0].value >= 2'
-echo '[7/9] Unblock preserves individual disablement'
+echo '[7/9] Unblock leaves both links blocked until explicit activation restores only the enabled link'
 
 call auth/logout -X POST | jq -e '.code == "OK"'
 unauthorized -H "$auth"
