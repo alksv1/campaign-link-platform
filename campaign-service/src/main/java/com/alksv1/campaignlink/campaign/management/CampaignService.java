@@ -4,6 +4,7 @@ import com.alksv1.campaignlink.campaign.outbox.PolicyOutbox;
 import com.alksv1.campaignlink.campaign.web.ApiException;
 import com.alksv1.campaignlink.common.api.ErrorCode;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
@@ -70,6 +71,7 @@ public class CampaignService {
     }
 
     // The caller holds the campaign row lock until both writes commit.
+    @Transactional(propagation = Propagation.MANDATORY)
     public Campaign sync(Campaign current) {
         mapper.incrementVersion(current.id());
         Campaign versioned = find(current.id());

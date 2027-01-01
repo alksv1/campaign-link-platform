@@ -71,6 +71,11 @@ public class CampaignLinkService {
         CampaignLink saved;
         try {
             saved = transaction.execute(status -> persist(before, channel, remote));
+        } catch (ApiException conflict) {
+            if (!compensate(remote.shortCode()) && conflict.code() == ErrorCode.CAMPAIGN_CONFLICT) {
+                retryClosedPolicy(campaignId);
+            }
+            throw conflict;
         } catch (DuplicateKeyException duplicate) {
             CampaignLink winner = replay(campaignId, requestId);
             if (winner != null) {
@@ -102,11 +107,27 @@ public class CampaignLinkService {
         return find(remote.shortCode());
     }
 
-    private void compensate(String code) {
+    private boolean compensate(String code) {
         try {
             client.updateStatus(code, ShortLinkStatus.DISABLED);
+            return true;
         } catch (RuntimeException failure) {
             log.warn("Compensation failed for short code {}", code, failure);
+            return false;
+        }
+    }
+
+    private void retryClosedPolicy(long campaignId) {
+        // The original block event may have reached the redirect service before it created the link.
+        try {
+            transaction.executeWithoutResult(status -> {
+                Campaign current = campaigns.lock(campaignId);
+                if (current.policy() == ShortLinkPolicyStatus.BLOCKED) {
+                    campaigns.sync(current);
+                }
+            });
+        } catch (RuntimeException failure) {
+            log.warn("Failed to enqueue compensating policy for campaign {}", campaignId, failure);
         }
     }
 

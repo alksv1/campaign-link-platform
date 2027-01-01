@@ -199,6 +199,30 @@ class CampaignIntegrationTest {
     }
 
     @Test
+    void failedDisableAfterConcurrentBlockEnqueuesFreshPolicy() {
+        when(client.create(any())).thenAnswer(invocation -> {
+            campaigns.setBlocked(id, true);
+            return remote(invocation.getArgument(0), CODE);
+        });
+        when(client.updateStatus(CODE, ShortLinkStatus.DISABLED)).thenThrow(new IllegalStateException("offline"));
+        assertThatThrownBy(() -> links.create(id, null, INPUT)).isInstanceOfSatisfying(ApiException.class,
+                ex -> assertThat(ex.code()).isEqualTo(ErrorCode.CAMPAIGN_CONFLICT));
+        assertThat(campaigns.find(id).syncVersion()).isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM outbox_event", Long.class)).isEqualTo(2);
+        assertThat(links.list(id)).isEmpty();
+    }
+
+    @Test
+    void rejectsRemoteReplayForAnotherCampaignWithoutDisablingItsLink() {
+        var other = new CreateShortLinkRequest("shared", "default", "MARKETING", "other", URL,
+                null, null, ShortLinkStatus.ACTIVE);
+        when(client.create(any())).thenReturn(remote(other, CODE));
+        assertThatThrownBy(() -> links.create(id, "shared", INPUT)).isInstanceOf(ApiException.class);
+        verify(client, never()).updateStatus(any(), any());
+        assertThat(links.list(id)).isEmpty();
+    }
+
+    @Test
     void staleCreationSynchronizesCurrentStateAndReplaysWithoutRpc() {
         when(client.create(any())).thenAnswer(invocation -> {
             campaigns.update(id, new Campaign.Input("pause", null, PAUSED, START.plusDays(1), null));
@@ -249,6 +273,16 @@ class CampaignIntegrationTest {
         assertThatThrownBy(() -> links.updateTarget("unknown", URL)).isInstanceOf(ApiException.class);
         assertThatThrownBy(() -> links.create(id, null, new CampaignLink.Input(" ", URL, null, null)))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void aggregationFailureRollsBackBatchClaim() {
+        when(client.create(any())).thenAnswer(i -> remote(i.getArgument(0), CODE));
+        links.create(id, "one", INPUT);
+        var huge = new ClickStatsBucketItem(CODE, "" + id, START, "mobile", "wechat", Long.MAX_VALUE);
+        var batch = new ClickStatsBatchMessage("overflow", "default", "MARKETING", Instant.now(), List.of(huge, huge));
+        assertThatThrownBy(() -> stats.consume(batch)).isInstanceOf(ArithmeticException.class);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM click_batch_dedup", Long.class)).isZero();
     }
 
     @Test

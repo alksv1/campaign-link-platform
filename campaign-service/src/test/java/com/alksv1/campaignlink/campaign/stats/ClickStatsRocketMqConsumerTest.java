@@ -2,6 +2,7 @@ package com.alksv1.campaignlink.campaign.stats;
 
 import com.alksv1.campaignlink.common.event.ClickStatsBatchMessage;
 import com.alksv1.campaignlink.common.event.ClickStatsBucketItem;
+import org.apache.rocketmq.client.consumer.DefaultMQPushConsumer;
 import org.apache.rocketmq.client.consumer.listener.ConsumeConcurrentlyContext;
 import org.apache.rocketmq.common.message.MessageExt;
 import org.apache.rocketmq.common.message.MessageQueue;
@@ -23,9 +24,17 @@ class ClickStatsRocketMqConsumerTest {
     private final ConsumeConcurrentlyContext context = new ConsumeConcurrentlyContext(new MessageQueue());
 
     @Test
-    void retriesFirstFailureButAcknowledgesExactlyProcessedPrefix() throws Exception {
-        var client = consumer.clickConsumer("127.0.0.1:9876");
-        assertThat(client.getSubscription()).containsEntry("short-link-click-stats", "MARKETING").hasSize(1);
+    void subscribesOnlyToMarketingClicks() throws Exception {
+        try (var construction = mockConstruction(DefaultMQPushConsumer.class)) {
+            var client = consumer.clickConsumer("127.0.0.1:9876");
+            assertThat(construction.constructed()).containsExactly(client);
+            verify(client).subscribe("short-link-click-stats", "MARKETING");
+            verify(client, times(1)).subscribe(anyString(), anyString());
+        }
+    }
+
+    @Test
+    void retriesFirstFailureButAcknowledgesExactlyProcessedPrefix() {
         var first = message("first");
         var failed = message("failed");
         var last = message("last");
