@@ -68,7 +68,7 @@ class CommonContractsTest {
 
         CreateShortLinkRequest customReq = new CreateShortLinkRequest(
                 "req-2", " tenantA ", "MARKETING", "camp-1", "javascript:alert(1)", end, start,
-                ShortLinkStatus.DISABLED, ShortLinkPolicyStatus.BLOCKED, 2L
+                ShortLinkStatus.DISABLED, ShortLinkPolicyStatus.BLOCKED, end, start, 2L
         );
         assertThat(customReq.resolvedAppId()).isEqualTo("tenantA");
         assertThat(customReq.resolvedStatus()).isEqualTo(ShortLinkStatus.DISABLED);
@@ -76,6 +76,7 @@ class CommonContractsTest {
         assertThat(customReq.syncVersion()).isEqualTo(2L);
         assertThat(customReq.isTargetUrlValid()).isFalse();
         assertThat(customReq.isValidWindow()).isFalse();
+        assertThat(customReq.isPolicyWindowValid()).isFalse();
 
         UpdateTargetUrlRequest validUpdate = new UpdateTargetUrlRequest("https://example.com/v2");
         UpdateTargetUrlRequest invalidUpdate = new UpdateTargetUrlRequest("http://127.0.0.1/bad");
@@ -83,13 +84,13 @@ class CommonContractsTest {
         assertThat(invalidUpdate.isTargetUrlValid()).isFalse();
 
         BatchSyncPolicyRequest syncNoWindow = new BatchSyncPolicyRequest(
-                " ", "MARKETING", "camp-1", 1L, ShortLinkPolicyStatus.BLOCKED, end, start, false
+                " ", "MARKETING", "camp-1", 1L, ShortLinkPolicyStatus.BLOCKED, null, null
         );
         assertThat(syncNoWindow.resolvedAppId()).isEqualTo("default");
         assertThat(syncNoWindow.isValidWindow()).isTrue();
 
         BatchSyncPolicyRequest syncInvalidWindow = new BatchSyncPolicyRequest(
-                "app1", "MARKETING", "camp-1", 2L, ShortLinkPolicyStatus.NORMAL, end, start, true
+                "app1", "MARKETING", "camp-1", 2L, ShortLinkPolicyStatus.NORMAL, end, start
         );
         assertThat(syncInvalidWindow.resolvedAppId()).isEqualTo("app1");
         assertThat(syncInvalidWindow.isValidWindow()).isFalse();
@@ -126,21 +127,21 @@ class CommonContractsTest {
         LocalDateTime start = LocalDateTime.of(2026, 6, 1, 0, 0);
         LocalDateTime end = LocalDateTime.of(2026, 6, 10, 0, 0);
         BizPolicySyncMessage syncMessage = new BizPolicySyncMessage(
-                "evt-1", "default", "MARKETING", "camp-1", 1L, ShortLinkPolicyStatus.BLOCKED, start, end, true, now
+                "evt-1", "default", "MARKETING", "camp-1", 1L, ShortLinkPolicyStatus.BLOCKED, start, end, now
         );
         assertThat(syncMessage.syncVersion()).isEqualTo(1L);
 
         assertThatThrownBy(() -> new BizPolicySyncMessage(
-                "evt-1", "default", "MARKETING", "camp-1", 0L, ShortLinkPolicyStatus.BLOCKED, null, null, false, now
+                "evt-1", "default", "MARKETING", "camp-1", 0L, ShortLinkPolicyStatus.BLOCKED, null, null, now
         )).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new BizPolicySyncMessage(
-                "evt-1", "default", "MARKETING", "camp-1", 1L, null, null, null, false, now
+                "evt-1", "default", "MARKETING", "camp-1", 1L, null, null, null, now
         )).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new BizPolicySyncMessage(
-                "evt-1", "default", "MARKETING", "camp-1", 1L, ShortLinkPolicyStatus.NORMAL, end, start, true, now
+                "evt-1", "default", "MARKETING", "camp-1", 1L, ShortLinkPolicyStatus.NORMAL, end, start, now
         )).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new BizPolicySyncMessage(
-                "evt-1", "default", "MARKETING", "camp-1", 1L, ShortLinkPolicyStatus.NORMAL, null, null, false, null
+                "evt-1", "default", "MARKETING", "camp-1", 1L, ShortLinkPolicyStatus.NORMAL, null, null, null
         )).isInstanceOf(IllegalArgumentException.class);
     }
 }

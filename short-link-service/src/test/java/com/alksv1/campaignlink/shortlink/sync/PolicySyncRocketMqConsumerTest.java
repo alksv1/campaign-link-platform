@@ -45,11 +45,11 @@ class PolicySyncRocketMqConsumerTest {
 
         BizPolicySyncMessage validEvent = new BizPolicySyncMessage(
                 "evt-1", "default", "MARKETING", "camp-1", 1L, ShortLinkPolicyStatus.BLOCKED,
-                null, null, false, Instant.parse("2026-06-15T10:00:00Z")
+                null, null, Instant.parse("2026-06-15T10:00:00Z")
         );
         BizPolicySyncMessage staleEvent = new BizPolicySyncMessage(
                 "evt-2", "default", "MARKETING", "camp-1", 1L, ShortLinkPolicyStatus.NORMAL,
-                null, null, false, Instant.parse("2026-06-15T10:00:01Z")
+                null, null, Instant.parse("2026-06-15T10:00:01Z")
         );
 
         MessageExt validMsg = messageExt("m1", codec.encode(validEvent));

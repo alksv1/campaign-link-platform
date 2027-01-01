@@ -105,17 +105,7 @@ public class PolicySyncRocketMqConsumer implements SmartLifecycle, AutoCloseable
             }
 
             try {
-                BatchSyncPolicyRequest request = new BatchSyncPolicyRequest(
-                        event.appId(),
-                        event.bizType(),
-                        event.bizId(),
-                        event.syncVersion(),
-                        event.policyStatus(),
-                        event.validFrom(),
-                        event.validUntil(),
-                        event.updateWindow()
-                );
-                BatchSyncPolicyResponse response = shortLinkService.batchSyncPolicy(request);
+                BatchSyncPolicyResponse response = shortLinkService.batchSyncPolicy(BatchSyncPolicyRequest.from(event));
                 if (response.applied()) {
                     appliedCounter.increment();
                 } else {

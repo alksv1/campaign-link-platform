@@ -176,8 +176,7 @@ class InternalShortLinkControllerAndFilterTest {
                                   "bizType": "MARKETING",
                                   "bizId": "camp-100",
                                   "syncVersion": 1,
-                                  "policyStatus": "BLOCKED",
-                                  "updateWindow": false
+                                  "policyStatus": "BLOCKED"
                                 }
                                 """))
                 .andExpect(status().isOk())
@@ -194,8 +193,7 @@ class InternalShortLinkControllerAndFilterTest {
                                   "bizType": "MARKETING",
                                   "bizId": "camp-100",
                                   "syncVersion": 1,
-                                  "policyStatus": "NORMAL",
-                                  "updateWindow": false
+                                  "policyStatus": "NORMAL"
                                 }
                                 """))
                 .andExpect(status().isOk())

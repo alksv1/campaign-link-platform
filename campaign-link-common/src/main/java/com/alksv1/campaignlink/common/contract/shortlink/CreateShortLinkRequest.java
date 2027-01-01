@@ -18,6 +18,8 @@ public record CreateShortLinkRequest(
         LocalDateTime validUntil,
         ShortLinkStatus status,
         ShortLinkPolicyStatus policyStatus,
+        LocalDateTime policyValidFrom,
+        LocalDateTime policyValidUntil,
         @Min(0) Long syncVersion
 ) {
     public static final String DEFAULT_APP_ID = "default";
@@ -29,7 +31,7 @@ public record CreateShortLinkRequest(
 
     public CreateShortLinkRequest(String requestId, String appId, String bizType, String bizId, String targetUrl,
                                   LocalDateTime validFrom, LocalDateTime validUntil, ShortLinkStatus status) {
-        this(requestId, appId, bizType, bizId, targetUrl, validFrom, validUntil, status, null, null);
+        this(requestId, appId, bizType, bizId, targetUrl, validFrom, validUntil, status, null, null, null, null);
     }
 
     public String resolvedAppId() {
@@ -51,5 +53,10 @@ public record CreateShortLinkRequest(
     @AssertTrue(message = "validUntil must not be before validFrom")
     public boolean isValidWindow() {
         return validFrom == null || validUntil == null || !validUntil.isBefore(validFrom);
+    }
+
+    @AssertTrue(message = "policyValidUntil must not be before policyValidFrom")
+    public boolean isPolicyWindowValid() {
+        return policyValidFrom == null || policyValidUntil == null || !policyValidUntil.isBefore(policyValidFrom);
     }
 }

@@ -103,8 +103,9 @@ class CampaignIntegrationTest {
     private ShortLinkResponse remote(CreateShortLinkRequest request, String code) {
         assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
         return new ShortLinkResponse(1L, request.requestId(), code, request.targetUrl(), request.status(),
-                request.policyStatus(), request.validFrom(), request.validUntil(), request.appId(),
-                request.bizType(), request.bizId(), request.syncVersion(), START, START);
+                request.policyStatus(), request.validFrom(), request.validUntil(), request.policyValidFrom(),
+                request.policyValidUntil(), request.appId(), request.bizType(), request.bizId(),
+                request.syncVersion(), START, START);
     }
 
     @Test
@@ -153,11 +154,11 @@ class CampaignIntegrationTest {
         assertThat(metrics.get("campaign.outbox.pending").gauge().value()).isEqualTo(3);
         relay.poll();
         verify(client).sync(new BatchSyncPolicyRequest("default", "MARKETING", Long.toString(id), 1L,
-                ShortLinkPolicyStatus.BLOCKED, START, START.plusDays(10), false));
+                ShortLinkPolicyStatus.BLOCKED, START, START.plusDays(10)));
         verify(client).sync(new BatchSyncPolicyRequest("default", "MARKETING", Long.toString(id), 2L,
-                ShortLinkPolicyStatus.NORMAL, START, START.plusDays(10), false));
+                ShortLinkPolicyStatus.NORMAL, START, START.plusDays(10)));
         verify(client).sync(new BatchSyncPolicyRequest("default", "MARKETING", Long.toString(id), 3L,
-                ShortLinkPolicyStatus.NORMAL, null, null, true));
+                ShortLinkPolicyStatus.NORMAL, null, null));
         verify(client, times(3)).sync(any());
         assertThat(metrics.get("campaign.outbox.pending").gauge().value()).isZero();
     }
@@ -207,11 +208,12 @@ class CampaignIntegrationTest {
         links.create(id, "key", INPUT);
 
         verify(client).create(new CreateShortLinkRequest("key", "default", "MARKETING", Long.toString(id),
-                URL, START, START.plusDays(10), ShortLinkStatus.ACTIVE, ShortLinkPolicyStatus.BLOCKED, 1L));
+                URL, null, null, ShortLinkStatus.ACTIVE, ShortLinkPolicyStatus.BLOCKED,
+                START, START.plusDays(10), 1L));
         assertThat(campaigns.find(id).syncVersion()).isOne();
         relay.poll();
         verify(client).sync(new BatchSyncPolicyRequest("default", "MARKETING", Long.toString(id), 1L,
-                ShortLinkPolicyStatus.BLOCKED, START, START.plusDays(10), false));
+                ShortLinkPolicyStatus.BLOCKED, START, START.plusDays(10)));
     }
 
     @Test
@@ -280,8 +282,10 @@ class CampaignIntegrationTest {
             campaigns.update(id, new Campaign.Input("pause", null, PAUSED, START.plusDays(1), null));
             return remote(invocation.getArgument(0), CODE);
         });
-        var saved = links.create(id, "key", INPUT);
-        assertThat(saved.validFrom()).isEqualTo(START);
+        var input = new CampaignLink.Input(INPUT.channel(), URL, null, START.plusDays(2));
+        var saved = links.create(id, "key", input);
+        assertThat(saved.validFrom()).isNull();
+        assertThat(saved.validUntil()).isEqualTo(input.validUntil());
         assertThat(saved.channel()).isEqualTo("WeChat");
         assertThat(links.create(id, "key", INPUT)).isEqualTo(saved);
         assertThat(links.list(id)).containsExactly(saved);
@@ -311,7 +315,8 @@ class CampaignIntegrationTest {
                                 """))
                 .andExpect(status().isCreated()).andExpect(jsonPath("$.data.shortCode").value(CODE));
         var updated = new ShortLinkResponse(1L, "key", CODE, URL, ShortLinkStatus.DISABLED,
-                ShortLinkPolicyStatus.NORMAL, null, null, "default", "MARKETING", "1", 0, START, START);
+                ShortLinkPolicyStatus.NORMAL, null, null, START, START.plusDays(10),
+                "default", "MARKETING", "1", 0, START, START);
         when(client.updateTarget(CODE, URL)).thenReturn(updated);
         when(client.updateStatus(CODE, ShortLinkStatus.DISABLED)).thenReturn(updated);
         mvc.perform(put(link + "/target-url").header("Authorization", auth).contentType("application/json")

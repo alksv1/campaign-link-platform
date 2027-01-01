@@ -84,7 +84,7 @@ class ShortLinkMapperTest {
         LocalDateTime start = LocalDateTime.of(2026, 6, 1, 0, 0, 0);
         LocalDateTime end = LocalDateTime.of(2026, 6, 30, 23, 59, 59);
         int affected = shortLinkMapper.batchSyncPolicy(
-                "default", "MARKETING", "camp-sync", 1L, "BLOCKED", start, end, true
+                "default", "MARKETING", "camp-sync", 1L, "BLOCKED", start, end
         );
         assertThat(affected).isEqualTo(2);
         assertThat(shortLinkMapper.findShortCodesBySyncVersion("default", "MARKETING", "camp-sync", 1L))
@@ -95,8 +95,8 @@ class ShortLinkMapperTest {
         ShortLink untouchedOther = shortLinkMapper.findByShortCode("Othr0001");
         assertThat(blocked1.getPolicyStatus()).isEqualTo("BLOCKED");
         assertThat(blocked1.getStatus()).isEqualTo("ACTIVE");
-        assertThat(blocked1.getValidFrom()).isEqualTo(start);
-        assertThat(blocked1.getValidUntil()).isEqualTo(end);
+        assertThat(blocked1.getPolicyValidFrom()).isEqualTo(start);
+        assertThat(blocked1.getPolicyValidUntil()).isEqualTo(end);
         assertThat(blocked1.getSyncVersion()).isEqualTo(1L);
         assertThat(blocked2.getPolicyStatus()).isEqualTo("BLOCKED");
         assertThat(blocked2.getStatus()).isEqualTo("DISABLED");
@@ -105,18 +105,18 @@ class ShortLinkMapperTest {
 
         // Stale version ignored
         assertThat(shortLinkMapper.batchSyncPolicy(
-                "default", "MARKETING", "camp-sync", 1L, "NORMAL", null, null, false
+                "default", "MARKETING", "camp-sync", 1L, "NORMAL", null, null
         )).isZero();
 
-        // Higher version with updateWindow=false preserves validFrom/validUntil and link own status
+        // Null bounds clear the previous policy window.
         assertThat(shortLinkMapper.batchSyncPolicy(
-                "default", "MARKETING", "camp-sync", 2L, "NORMAL", null, null, false
+                "default", "MARKETING", "camp-sync", 2L, "NORMAL", null, null
         )).isEqualTo(2);
         ShortLink unblocked2 = shortLinkMapper.findByShortCode("Updt0002");
         assertThat(unblocked2.getPolicyStatus()).isEqualTo("NORMAL");
         assertThat(unblocked2.getStatus()).isEqualTo("DISABLED");
-        assertThat(unblocked2.getValidFrom()).isEqualTo(start);
-        assertThat(unblocked2.getValidUntil()).isEqualTo(end);
+        assertThat(unblocked2.getPolicyValidFrom()).isNull();
+        assertThat(unblocked2.getPolicyValidUntil()).isNull();
         assertThat(unblocked2.getSyncVersion()).isEqualTo(2L);
         assertThat(shortLinkMapper.findShortCodesBySyncVersion("default", "MARKETING", "camp-sync", 1L)).isEmpty();
 

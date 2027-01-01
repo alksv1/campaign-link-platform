@@ -178,8 +178,7 @@ class RedirectConcurrentBackfillGuardTest {
                                       "bizType": "MARKETING",
                                       "bizId": "camp-g1",
                                       "syncVersion": 1,
-                                      "policyStatus": "BLOCKED",
-                                      "updateWindow": false
+                                      "policyStatus": "BLOCKED"
                                     }
                                     """))
                     .andExpect(status().isOk())
@@ -343,8 +342,7 @@ class RedirectConcurrentBackfillGuardTest {
                                       "bizType": "MARKETING",
                                       "bizId": "camp-a",
                                       "syncVersion": 1,
-                                      "policyStatus": "BLOCKED",
-                                      "updateWindow": false
+                                      "policyStatus": "BLOCKED"
                                     }
                                     """))
                     .andExpect(status().isOk());

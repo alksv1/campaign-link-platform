@@ -78,7 +78,7 @@ class PolicyConfigurationTest {
                 }
         );
         var message = new BizPolicySyncMessage("key", "default", "MARKETING", "1", 1L,
-                ShortLinkPolicyStatus.BLOCKED, null, null, true, Instant.now());
+                ShortLinkPolicyStatus.BLOCKED, null, null, Instant.now());
 
         assertThat(publisher.isRunning()).isFalse();
         assertThat(publisher.getPhase()).isEqualTo(PolicyConfiguration.PRODUCER_LIFECYCLE_PHASE);

@@ -42,9 +42,7 @@ public class PolicyConfiguration {
     @Bean
     @ConditionalOnProperty(name = "campaign.policy-sync.mode", havingValue = "http", matchIfMissing = true)
     PolicyPublisher httpPublisher(ShortLinkInternalClient client) {
-        return message -> client.sync(new BatchSyncPolicyRequest(message.appId(), message.bizType(), message.bizId(),
-                message.syncVersion(), message.policyStatus(), message.validFrom(), message.validUntil(),
-                message.updateWindow()));
+        return message -> client.sync(BatchSyncPolicyRequest.from(message));
     }
 
     @Bean

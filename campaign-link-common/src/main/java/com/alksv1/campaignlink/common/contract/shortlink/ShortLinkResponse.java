@@ -11,6 +11,8 @@ public record ShortLinkResponse(
         ShortLinkPolicyStatus policyStatus,
         LocalDateTime validFrom,
         LocalDateTime validUntil,
+        LocalDateTime policyValidFrom,
+        LocalDateTime policyValidUntil,
         String appId,
         String bizType,
         String bizId,

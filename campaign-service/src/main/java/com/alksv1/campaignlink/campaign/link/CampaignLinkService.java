@@ -16,7 +16,6 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.util.Assert;
 
-import java.time.LocalDateTime;
 import java.util.List;
 import java.util.UUID;
 
@@ -55,11 +54,10 @@ public class CampaignLinkService {
         String channel = input.channel().trim();
         validateText(channel);
         String url = TargetUrlValidator.normalize(input.targetUrl());
-        LocalDateTime from = input.validFrom() == null ? before.startTime() : input.validFrom();
-        LocalDateTime until = input.validUntil() == null ? before.endTime() : input.validUntil();
-        Campaign.validateWindow(from, until);
+        Campaign.validateWindow(input.validFrom(), input.validUntil());
         var request = new CreateShortLinkRequest(requestId, appId, "MARKETING", Long.toString(campaignId),
-                url, from, until, ShortLinkStatus.ACTIVE, before.policy(), before.syncVersion());
+                url, input.validFrom(), input.validUntil(), ShortLinkStatus.ACTIVE, before.policy(),
+                before.startTime(), before.endTime(), before.syncVersion());
         ShortLinkResponse remote = client.create(request);
         // The remote idempotency key is global. Never adopt or disable another campaign's link.
         if (!appId.equals(remote.appId()) || !request.bizType().equals(remote.bizType())
@@ -95,10 +93,9 @@ public class CampaignLinkService {
         requireOpen(current);
         links.insert(current.id(), channel, remote);
         // A pause and resume can advance the version while leaving the final status unchanged.
-        boolean windowChanged = current.windowChanged(before);
-        if (current.status() != before.status() || windowChanged
-                || current.policy() != remote.policyStatus() || current.syncVersion() != before.syncVersion()) {
-            campaigns.sync(current, windowChanged);
+        if (current.status() != before.status() || current.windowChanged(before)
+                || current.policy() != remote.policyStatus() || current.syncVersion() != remote.syncVersion()) {
+            campaigns.sync(current);
         }
         return find(remote.shortCode());
     }
@@ -119,7 +116,7 @@ public class CampaignLinkService {
             transaction.executeWithoutResult(status -> {
                 Campaign current = campaigns.lock(campaignId);
                 if (current.policy() == ShortLinkPolicyStatus.BLOCKED) {
-                    campaigns.sync(current, false);
+                    campaigns.sync(current);
                 }
             });
         } catch (RuntimeException failure) {
