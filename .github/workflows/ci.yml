@@ -46,8 +46,8 @@ jobs:
           import xml.etree.ElementTree as ET
 
           report_paths = sorted(glob.glob("**/target/site/jacoco/jacoco.xml", recursive=True))
-          if {p.split(os.sep)[0] for p in report_paths} != {"campaign-link-common", "short-link-service", "campaign-service"}:
-              print("ERROR: Expected JaCoCo reports from all three modules!", file=sys.stderr)
+          if {p.split(os.sep)[0] for p in report_paths} != {"campaign-link-common", "short-link-service", "campaign-service", "gateway"}:
+              print("ERROR: Expected JaCoCo reports from all four modules!", file=sys.stderr)
               sys.exit(1)
 
           metrics = [
@@ -113,7 +113,19 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: campaign-service-jar
-          path: campaign-service/target/*.jar
+          path: |
+            campaign-service/target/*.jar
+            !campaign-service/target/*.original
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload gateway JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: gateway-jar
+          path: |
+            gateway/target/*.jar
+            !gateway/target/*.original
           retention-days: 1
           if-no-files-found: error
 
@@ -130,7 +142,7 @@ jobs:
     name: integration-smoke
     needs: build-and-test
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     services:
       mysql:
         image: mysql:8.4
@@ -178,6 +190,12 @@ jobs:
         with:
           name: campaign-service-jar
           path: dist/campaign
+
+      - name: Download gateway JAR
+        uses: actions/download-artifact@v4
+        with:
+          name: gateway-jar
+          path: dist/gateway
 
       - name: Initialize campaign database
         run: |
@@ -255,6 +273,37 @@ jobs:
           done
           echo "RocketMQ 5.3.2 ready and topics short-link-click-stats & short-link-policy-sync pre-created."
 
+      - name: Start Nacos standalone container for integration smoke
+        run: |
+          set -euo pipefail
+          docker run -d --name ci-nacos \
+            -p 127.0.0.1:8848:8848 \
+            -p 127.0.0.1:9848:9848 \
+            -p 127.0.0.1:9849:9849 \
+            -e MODE=standalone \
+            -e PREFER_HOST_MODE=ip \
+            -e NACOS_AUTH_ENABLE=false \
+            -e JVM_XMS=256m \
+            -e JVM_XMX=512m \
+            -e JVM_XMN=128m \
+            nacos/nacos-server:v2.5.1
+
+          NACOS_READY=false
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8848/nacos/v1/console/health/readiness >/dev/null 2>&1 \
+              && bash -c 'exec 3<>/dev/tcp/127.0.0.1/9848' 2>/dev/null; then
+              NACOS_READY=true
+              break
+            fi
+            sleep 2
+          done
+          if [ "${NACOS_READY}" != "true" ]; then
+            echo "Timed out waiting for Nacos standalone server on ports 8848/9848" >&2
+            docker logs ci-nacos || true
+            exit 1
+          fi
+          echo "Nacos v2.5.1 standalone server ready on 127.0.0.1:8848 (gRPC 9848)."
+
       - name: Run short-link-service integration smoke test
         env:
           JAR_DIR: dist/short
@@ -293,7 +342,25 @@ jobs:
           CAMPAIGN_DB_PASSWORD: ci_campaign_password
         run: bash ./scripts/smoke-services.sh
 
-      - name: Dump RocketMQ logs on failure
+      - name: Run gateway multi-instance Nacos integration smoke
+        env:
+          SHORT_LINK_INTERNAL_TOKEN: ci-smoke-internal-token
+          SHORT_LINK_CLICK_EVENTS_MODE: rocketmq
+          CLICK_EVENTS_FLUSH_INTERVAL: 300ms
+          POLICY_SYNC_ROCKETMQ_ENABLED: "true"
+          CAMPAIGN_POLICY_SYNC_MODE: rocketmq
+          CAMPAIGN_STATS_ROCKETMQ_ENABLED: "true"
+          ROCKETMQ_NAMESRV_ADDR: "127.0.0.1:9876"
+          CAMPAIGN_ADMIN_USERNAME: smoke-admin
+          CAMPAIGN_ADMIN_PASSWORD: ci-smoke-password
+          CAMPAIGN_JWT_SECRET: ci-smoke-only-secret-for-campaign-service
+          MANAGEMENT_HEALTH_SHOW_DETAILS: always
+          MANAGEMENT_ENDPOINT_HEALTH_SHOW_DETAILS: always
+          SHORT_DB_PASSWORD: ci_shortlink_password
+          CAMPAIGN_DB_PASSWORD: ci_campaign_password
+        run: bash ./scripts/smoke-gateway.sh
+
+      - name: Dump RocketMQ and Nacos logs on failure
         if: failure()
         run: |
           set +e
@@ -301,6 +368,8 @@ jobs:
           docker logs --tail=200 ci-rocketmq-namesrv || true
           echo "===== RocketMQ Broker Logs ====="
           docker logs --tail=200 ci-rocketmq-broker || true
+          echo "===== Nacos Logs ====="
+          docker logs --tail=200 ci-nacos || true
 
       - name: Upload smoke application log on failure
         if: failure()
@@ -311,10 +380,10 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-      - name: Clean up RocketMQ containers
+      - name: Clean up RocketMQ and Nacos containers
         if: always()
         run: |
           set +e
-          docker rm -f ci-rocketmq-broker ci-rocketmq-namesrv >/dev/null 2>&1 || true
+          docker rm -f ci-nacos ci-rocketmq-broker ci-rocketmq-namesrv >/dev/null 2>&1 || true
           docker network rm ci-rocketmq-net >/dev/null 2>&1 || true
           rm -rf /tmp/ci-rocketmq || true

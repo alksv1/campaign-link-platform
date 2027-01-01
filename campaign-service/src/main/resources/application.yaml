@@ -5,6 +5,17 @@ server:
 spring:
   application:
     name: campaign-service
+  cloud:
+    nacos:
+      discovery:
+        enabled: ${NACOS_DISCOVERY_ENABLED:false}
+        server-addr: ${NACOS_SERVER_ADDR:127.0.0.1:8848}
+        namespace: ${NACOS_NAMESPACE:}
+        group: ${NACOS_GROUP:DEFAULT_GROUP}
+        ip: ${NACOS_REGISTER_IP:}
+    loadbalancer:
+      cache:
+        ttl: ${LOADBALANCER_CACHE_TTL:5s}
   datasource:
     url: jdbc:mysql://localhost:3306/campaign_db?useUnicode=true&characterEncoding=utf8&connectionTimeZone=%2B08:00&forceConnectionTimeZoneToSession=true
     username: ${MYSQL_USER:campaign}

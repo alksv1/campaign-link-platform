@@ -48,6 +48,7 @@ class CommonContractsTest {
         assertThat(InternalHeaders.INTERNAL_TOKEN).isEqualTo("X-Internal-Token");
         assertThat(InternalHeaders.REQUEST_ID).isEqualTo("X-Request-Id");
         assertThat(InternalHeaders.USER_ID).isEqualTo("X-User-Id");
+        assertThat(InternalHeaders.USERNAME).isEqualTo("X-Username");
     }
 
     @Test
