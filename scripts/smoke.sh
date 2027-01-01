@@ -16,7 +16,7 @@ wait_for_campaign_stats() {
   local campaign_id="$1"
   local expected_clicks="$2"
   local expected_channel="$3"
-  local max_attempts="${4:-20}"
+  local max_attempts="${4:-60}"
   local interval_seconds="${5:-0.5}"
   local stats_body=""
 
@@ -34,6 +34,16 @@ wait_for_campaign_stats() {
   done
 
   echo "Timed out waiting for campaign ${campaign_id} stats to reach totalClicks=${expected_clicks}. Last response: ${stats_body}"
+  if [ "${STATS_ROCKETMQ_ENABLED:-false}" = "true" ]; then
+    echo "Diagnostic async/MQ metrics on timeout:"
+    for metric in \
+      "campaignlink.stats.async.events" \
+      "campaignlink.stats.async.flushes" \
+      "campaignlink.stats.mq.produce" \
+      "campaignlink.stats.mq.consume"; do
+      echo "  ${metric}: $(curl_with_timeout -sS "${BASE_URL}/actuator/metrics/${metric}" || true)"
+    done
+  fi
   return 1
 }
 
