@@ -221,7 +221,7 @@ class RedirectControllerAndServiceTest {
         // DB backsource overloaded -> 503 RouteBacksourceOverloadedException
         when(bloom.mightContain("OverL001")).thenReturn(true);
         when(l2.get("OverL001")).thenReturn(Optional.empty());
-        when(limiter.execute(any(), any())).thenThrow(new RouteBacksourceOverloadedException("OverL001", 2));
+        doThrow(new RouteBacksourceOverloadedException("OverL001", 2)).when(limiter).execute(any(), any());
         assertThatThrownBy(() -> service.resolve("OverL001"))
                 .isInstanceOf(RouteBacksourceOverloadedException.class);
         assertThat(registry.get(RedirectServiceImpl.REQUESTS_METRIC).tag("result", "overloaded").counter().count())

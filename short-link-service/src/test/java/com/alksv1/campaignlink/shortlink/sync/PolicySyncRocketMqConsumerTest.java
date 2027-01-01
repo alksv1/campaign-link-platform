@@ -26,6 +26,8 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -70,14 +72,14 @@ class PolicySyncRocketMqConsumerTest {
             assertThat(status).isEqualTo(ConsumeConcurrentlyStatus.CONSUME_SUCCESS);
 
             // Transient DB error at index 0 -> RECONSUME_LATER
-            when(shortLinkService.batchSyncPolicy(any())).thenThrow(new RuntimeException("db timeout"));
+            doThrow(new RuntimeException("db timeout")).when(shortLinkService).batchSyncPolicy(any());
             assertThat(consumer.consumeMessages(List.of(validMsg), null))
                     .isEqualTo(ConsumeConcurrentlyStatus.RECONSUME_LATER);
 
             // Transient DB error at index 1 -> partial ackIndex=0 + CONSUME_SUCCESS
-            when(shortLinkService.batchSyncPolicy(any()))
-                    .thenReturn(new BatchSyncPolicyResponse(1, true))
-                    .thenThrow(new RuntimeException("transient db lock"));
+            doReturn(new BatchSyncPolicyResponse(1, true))
+                    .doThrow(new RuntimeException("transient db lock"))
+                    .when(shortLinkService).batchSyncPolicy(any());
             ConsumeConcurrentlyContext context = new ConsumeConcurrentlyContext(new MessageQueue());
             assertThat(consumer.consumeMessages(List.of(validMsg, staleMsg), context))
                     .isEqualTo(ConsumeConcurrentlyStatus.CONSUME_SUCCESS);

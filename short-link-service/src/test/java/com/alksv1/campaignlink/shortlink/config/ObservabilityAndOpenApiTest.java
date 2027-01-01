@@ -45,6 +45,7 @@ class ObservabilityAndOpenApiTest {
             "spring.datasource.username=sa",
             "spring.datasource.password=",
             "management.health.redis.enabled=false",
+            "management.prometheus.metrics.export.enabled=true",
             "short-link.cache.bloom.warmup-on-startup=false"
     })
     @AutoConfigureMockMvc
