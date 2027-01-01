@@ -193,6 +193,65 @@ class LocalRouteCacheTest {
     }
 
     @Test
+    void guardsBackfillWithStripedInvalidationGenerationsWithoutCrossStripeStarvation() {
+        L1RouteCacheProperties props = new L1RouteCacheProperties(true, 100, 30, true, 300, 0, 4, 256);
+        LocalRouteCache cache = new LocalRouteCache(props, meterRegistry, fakeTicker, max -> 0L);
+
+        String codeA = "StripeA1";
+        String codeB = "StripeA2";
+        assertThat(LocalRouteCache.stripeIndex(codeA)).isNotEqualTo(LocalRouteCache.stripeIndex(codeB));
+
+        long genA = cache.currentInvalidationGeneration(codeA);
+        long genB = cache.currentInvalidationGeneration(codeB);
+        assertThat(genA).isZero();
+        assertThat(genB).isZero();
+
+        // Unchanged generation allows backfill
+        assertThat(cache.putIfUnchanged(sampleSnapshot(codeA), genA)).isTrue();
+        assertThat(cache.lookup(codeA).status()).isEqualTo(LocalRouteCache.LookupStatus.FRESH_HIT);
+        assertThat(backfillSkippedCount()).isZero();
+
+        // Evicting codeA advances only codeA's stripe and blocks stale backfill for codeA
+        long preEvictGenA = cache.currentInvalidationGeneration(codeA);
+        long preEvictGenB = cache.currentInvalidationGeneration(codeB);
+        cache.evict(codeA);
+
+        assertThat(cache.currentInvalidationGeneration(codeA)).isEqualTo(preEvictGenA + 1L);
+        assertThat(cache.currentInvalidationGeneration(codeB)).isEqualTo(preEvictGenB);
+        assertThat(cache.putIfUnchanged(sampleSnapshot(codeA), preEvictGenA)).isFalse();
+        assertThat(cache.lookup(codeA).status()).isEqualTo(LocalRouteCache.LookupStatus.MISS);
+        assertThat(backfillSkippedCount()).isEqualTo(1.0);
+
+        // Unrelated codeB on a different stripe still backfills cleanly
+        assertThat(cache.putIfUnchanged(sampleSnapshot(codeB), preEvictGenB)).isTrue();
+        assertThat(cache.lookup(codeB).status()).isEqualTo(LocalRouteCache.LookupStatus.FRESH_HIT);
+        assertThat(backfillSkippedCount()).isEqualTo(1.0);
+
+        // evictAll also advances the affected stripe generation
+        long preBatchEvictGenB = cache.currentInvalidationGeneration(codeB);
+        cache.evictAll(List.of(codeB));
+        assertThat(cache.putIfUnchanged(sampleSnapshot(codeB), preBatchEvictGenB)).isFalse();
+        assertThat(cache.lookup(codeB).status()).isEqualTo(LocalRouteCache.LookupStatus.MISS);
+        assertThat(backfillSkippedCount()).isEqualTo(2.0);
+
+        // Null / blank / disabled inputs behave safely without incrementing skipped counter
+        assertThat(cache.currentInvalidationGeneration(null)).isZero();
+        assertThat(cache.currentInvalidationGeneration("   ")).isZero();
+        assertThat(cache.putIfUnchanged(null, 0L)).isFalse();
+        assertThat(cache.putIfUnchanged(sampleSnapshot("   "), 0L)).isFalse();
+        assertThat(backfillSkippedCount()).isEqualTo(2.0);
+
+        LocalRouteCache disabledCache = new LocalRouteCache(
+                new L1RouteCacheProperties(false, 100, 30),
+                new SimpleMeterRegistry(),
+                fakeTicker,
+                max -> 0L
+        );
+        assertThat(disabledCache.currentInvalidationGeneration(codeA)).isZero();
+        assertThat(disabledCache.putIfUnchanged(sampleSnapshot(codeA), 0L)).isFalse();
+    }
+
+    @Test
     void enforcesMaxSizeBoundAndEvictsExcessEntriesOnCleanUp() {
         L1RouteCacheProperties props = new L1RouteCacheProperties(true, 3, 30);
         LocalRouteCache cache = new LocalRouteCache(props, meterRegistry, fakeTicker, max -> 0L);
@@ -246,6 +305,12 @@ class LocalRouteCacheTest {
     private double evictRequestCount(String result) {
         return meterRegistry.get(LocalRouteCache.EVICT_REQUESTS_METRIC)
                 .tag(LocalRouteCache.RESULT_TAG, result)
+                .counter()
+                .count();
+    }
+
+    private double backfillSkippedCount() {
+        return meterRegistry.get(LocalRouteCache.BACKFILL_SKIPPED_METRIC)
                 .counter()
                 .count();
     }

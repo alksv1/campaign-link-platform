@@ -82,10 +82,12 @@ class ActuatorMetricsExposureTest {
                     .andExpect(jsonPath("$.names", hasItems(
                             LocalRouteCache.REQUESTS_METRIC,
                             LocalRouteCache.EVICT_REQUESTS_METRIC,
+                            LocalRouteCache.BACKFILL_SKIPPED_METRIC,
                             LocalRouteCache.SIZE_METRIC,
                             RedirectServiceImpl.L1_REFRESH_REQUESTS_METRIC,
                             RedisRouteCache.REQUESTS_METRIC,
                             RedisRouteCache.WRITE_FAILED_METRIC,
+                            RedisRouteCache.BACKFILL_SKIPPED_METRIC,
                             RedisRouteCache.EVICT_REQUESTS_METRIC,
                             RedisRouteCache.EVICT_FAILED_METRIC,
                             RouteCacheInvalidationBroadcaster.PUBLISH_METRIC,

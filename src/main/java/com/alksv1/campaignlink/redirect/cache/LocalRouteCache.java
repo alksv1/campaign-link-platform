@@ -26,13 +26,18 @@ public class LocalRouteCache {
 
     public static final String REQUESTS_METRIC = "campaignlink.cache.l1.requests";
     public static final String EVICT_REQUESTS_METRIC = "campaignlink.cache.l1.evict.requests";
+    public static final String BACKFILL_SKIPPED_METRIC = "campaignlink.cache.l1.backfill.skipped";
     public static final String SIZE_METRIC = "campaignlink.cache.l1.size";
     public static final String RESULT_TAG = "result";
+
+    static final int STRIPE_COUNT = 256;
 
     private final L1RouteCacheProperties properties;
     private final Ticker ticker;
     private final LongUnaryOperator jitterSecondsProvider;
     private final Cache<String, LocalRouteEntry> cache;
+    private final Object[] stripeLocks;
+    private final long[] stripeGenerations;
 
     private final Counter hitCounter;
     private final Counter staleHitCounter;
@@ -40,6 +45,7 @@ public class LocalRouteCache {
     private final Counter bypassCounter;
     private final Counter evictSuccessCounter;
     private final Counter evictBypassCounter;
+    private final Counter backfillSkippedCounter;
 
     @Autowired
     public LocalRouteCache(L1RouteCacheProperties properties, MeterRegistry meterRegistry) {
@@ -69,6 +75,11 @@ public class LocalRouteCache {
                 .expireAfterWrite(Duration.ofSeconds(properties.physicalTtlSeconds()))
                 .ticker(ticker)
                 .build();
+        this.stripeLocks = new Object[STRIPE_COUNT];
+        for (int i = 0; i < STRIPE_COUNT; i++) {
+            this.stripeLocks[i] = new Object();
+        }
+        this.stripeGenerations = new long[STRIPE_COUNT];
 
         this.hitCounter = registerRequestCounter(meterRegistry, "hit");
         this.staleHitCounter = registerRequestCounter(meterRegistry, "stale_hit");
@@ -76,6 +87,9 @@ public class LocalRouteCache {
         this.bypassCounter = registerRequestCounter(meterRegistry, "bypass");
         this.evictSuccessCounter = registerEvictCounter(meterRegistry, "success");
         this.evictBypassCounter = registerEvictCounter(meterRegistry, "bypass");
+        this.backfillSkippedCounter = Counter.builder(BACKFILL_SKIPPED_METRIC)
+                .description("Number of L1 Caffeine route cache backfill writes skipped due to concurrent invalidation")
+                .register(meterRegistry);
         Gauge.builder(SIZE_METRIC, this.cache, Cache::estimatedSize)
                 .description("Estimated number of entries currently stored in L1 Caffeine route cache")
                 .register(meterRegistry);
@@ -105,14 +119,47 @@ public class LocalRouteCache {
         return LookupResult.staleHit(entry.snapshot());
     }
 
+    public long currentInvalidationGeneration(String shortCode) {
+        if (!properties.enabled() || shortCode == null || shortCode.isBlank()) {
+            return 0L;
+        }
+        int stripe = stripeIndex(shortCode);
+        synchronized (stripeLocks[stripe]) {
+            return stripeGenerations[stripe];
+        }
+    }
+
     public void put(RouteSnapshot snapshot) {
         if (!properties.enabled() || snapshot == null || snapshot.shortCode() == null || snapshot.shortCode().isBlank()) {
             return;
         }
-        long logicalExpireAtNanos = properties.logicalExpireEnabled()
-                ? computeLogicalExpireAtNanos()
-                : 0L;
-        cache.put(snapshot.shortCode(), new LocalRouteEntry(snapshot, logicalExpireAtNanos));
+        String shortCode = snapshot.shortCode();
+        int stripe = stripeIndex(shortCode);
+        synchronized (stripeLocks[stripe]) {
+            long logicalExpireAtNanos = properties.logicalExpireEnabled()
+                    ? computeLogicalExpireAtNanos()
+                    : 0L;
+            cache.put(shortCode, new LocalRouteEntry(snapshot, logicalExpireAtNanos));
+        }
+    }
+
+    public boolean putIfUnchanged(RouteSnapshot snapshot, long expectedGeneration) {
+        if (!properties.enabled() || snapshot == null || snapshot.shortCode() == null || snapshot.shortCode().isBlank()) {
+            return false;
+        }
+        String shortCode = snapshot.shortCode();
+        int stripe = stripeIndex(shortCode);
+        synchronized (stripeLocks[stripe]) {
+            if (stripeGenerations[stripe] != expectedGeneration) {
+                backfillSkippedCounter.increment();
+                return false;
+            }
+            long logicalExpireAtNanos = properties.logicalExpireEnabled()
+                    ? computeLogicalExpireAtNanos()
+                    : 0L;
+            cache.put(shortCode, new LocalRouteEntry(snapshot, logicalExpireAtNanos));
+            return true;
+        }
     }
 
     public void evict(String shortCode) {
@@ -123,7 +170,11 @@ public class LocalRouteCache {
         if (shortCode == null || shortCode.isBlank()) {
             return;
         }
-        cache.invalidate(shortCode);
+        int stripe = stripeIndex(shortCode);
+        synchronized (stripeLocks[stripe]) {
+            stripeGenerations[stripe]++;
+            cache.invalidate(shortCode);
+        }
         evictSuccessCounter.increment();
     }
 
@@ -142,8 +193,18 @@ public class LocalRouteCache {
         if (validCodes.isEmpty()) {
             return;
         }
-        cache.invalidateAll(validCodes);
+        for (String shortCode : validCodes) {
+            int stripe = stripeIndex(shortCode);
+            synchronized (stripeLocks[stripe]) {
+                stripeGenerations[stripe]++;
+                cache.invalidate(shortCode);
+            }
+        }
         evictSuccessCounter.increment();
+    }
+
+    static int stripeIndex(String shortCode) {
+        return (shortCode.hashCode() & 0x7fffffff) % STRIPE_COUNT;
     }
 
     void cleanUp() {
