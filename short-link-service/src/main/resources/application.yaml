@@ -1,0 +1,155 @@
+spring:
+  application:
+    name: short-link-service
+  config:
+    import: "optional:file:./.env[.properties]"
+  lifecycle:
+    timeout-per-shutdown-phase: ${SHUTDOWN_TIMEOUT:15s}
+
+  datasource:
+    url: jdbc:mysql://localhost:3306/${MYSQL_DATABASE:short_link_db}?useUnicode=true&characterEncoding=utf8
+    username: ${MYSQL_USER:shortlink}
+    password: ${MYSQL_PASSWORD:}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      pool-name: short-link-hikari
+      maximum-pool-size: ${HIKARI_MAX_POOL_SIZE:20}
+      minimum-idle: ${HIKARI_MIN_IDLE:10}
+      connection-timeout: ${HIKARI_CONNECTION_TIMEOUT_MS:3000}
+      validation-timeout: ${HIKARI_VALIDATION_TIMEOUT_MS:2000}
+      idle-timeout: ${HIKARI_IDLE_TIMEOUT_MS:300000}
+      max-lifetime: ${HIKARI_MAX_LIFETIME_MS:1800000}
+      data-source-properties:
+        connectionTimeZone: ${APP_TIME_ZONE:+08:00}
+        forceConnectionTimeZoneToSession: "true"
+        connectTimeout: ${MYSQL_CONNECT_TIMEOUT_MS:2000}
+        socketTimeout: ${MYSQL_SOCKET_TIMEOUT_MS:5000}
+
+  transaction:
+    default-timeout: ${TRANSACTION_DEFAULT_TIMEOUT_SEC:5}
+
+  data:
+    redis:
+      host: localhost
+      port: 6379
+      timeout: ${REDIS_COMMAND_TIMEOUT:100ms}
+      connect-timeout: ${REDIS_CONNECT_TIMEOUT:500ms}
+      lettuce:
+        shutdown-timeout: 100ms
+
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    validate-on-migrate: true
+    validate-migration-naming: true
+    baseline-on-migrate: true
+    baseline-version: 0
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: ${MANAGEMENT_ENDPOINTS_INCLUDE:health,metrics,prometheus}
+  endpoint:
+    health:
+      show-details: ${MANAGEMENT_HEALTH_SHOW_DETAILS:never}
+      probes:
+        enabled: true
+  health:
+    livenessstate:
+      enabled: true
+    readinessstate:
+      enabled: true
+
+springdoc:
+  api-docs:
+    enabled: ${SPRINGDOC_ENABLED:true}
+    path: /v3/api-docs
+
+scalar:
+  enabled: ${SCALAR_ENABLED:true}
+  path: /scalar
+
+server:
+  port: ${SERVER_PORT:8081}
+  shutdown: graceful
+  forward-headers-strategy: ${FORWARD_HEADERS_STRATEGY:none}
+  tomcat:
+    connection-timeout: ${SERVER_CONNECTION_TIMEOUT:5s}
+
+short-link:
+  time-zone: ${APP_TIME_ZONE:Asia/Shanghai}
+  internal-auth:
+    token: ${SHORT_LINK_INTERNAL_TOKEN:dev-internal-token-change-me}
+  cache:
+    bloom:
+      enabled: ${CACHE_BLOOM_ENABLED:true}
+      key: ${CACHE_BLOOM_KEY:sl:bloom:route}
+      expected-insertions: ${CACHE_BLOOM_EXPECTED_INSERTIONS:1000000}
+      fpp: ${CACHE_BLOOM_FPP:0.01}
+      warmup-on-startup: ${CACHE_BLOOM_WARMUP_ON_STARTUP:true}
+      warmup-batch-size: ${CACHE_BLOOM_WARMUP_BATCH_SIZE:1000}
+      recovery-interval-ms: ${CACHE_BLOOM_RECOVERY_INTERVAL_MS:30000}
+    l1:
+      enabled: ${CACHE_L1_ENABLED:true}
+      max-size: ${CACHE_L1_MAX_SIZE:10000}
+      ttl-seconds: ${CACHE_L1_TTL_SECONDS:30}
+      logical-expire-enabled: ${CACHE_L1_LOGICAL_EXPIRE_ENABLED:true}
+      stale-ttl-seconds: ${CACHE_L1_STALE_TTL_SECONDS:300}
+      logical-ttl-jitter-seconds: ${CACHE_L1_LOGICAL_TTL_JITTER_SECONDS:5}
+      refresh-threads: ${CACHE_L1_REFRESH_THREADS:4}
+      refresh-queue-capacity: ${CACHE_L1_REFRESH_QUEUE_CAPACITY:256}
+    l2:
+      enabled: ${CACHE_L2_ENABLED:true}
+      key-prefix: ${CACHE_L2_KEY_PREFIX:sl:route:}
+      ttl-seconds: ${CACHE_L2_TTL_SECONDS:300}
+      jitter-seconds: ${CACHE_L2_JITTER_SECONDS:60}
+    invalidation-pubsub:
+      enabled: ${CACHE_INVALIDATION_PUBSUB_ENABLED:false}
+      channel: ${CACHE_INVALIDATION_PUBSUB_CHANNEL:sl:route:invalidate}
+    singleflight:
+      enabled: ${SINGLEFLIGHT_ENABLED:true}
+    redis-circuit-breaker:
+      enabled: ${CACHE_REDIS_CB_ENABLED:true}
+      failure-threshold: ${CACHE_REDIS_CB_FAILURE_THRESHOLD:5}
+      open-duration: ${CACHE_REDIS_CB_OPEN_DURATION:10s}
+      half-open-max-probes: ${CACHE_REDIS_CB_HALF_OPEN_PROBES:2}
+    db-backsource-limiter:
+      enabled: ${CACHE_DB_BACKSOURCE_LIMITER_ENABLED:true}
+      max-concurrent: ${CACHE_DB_BACKSOURCE_LIMITER_MAX_CONCURRENT:20}
+      acquire-timeout: ${CACHE_DB_BACKSOURCE_LIMITER_ACQUIRE_TIMEOUT:20ms}
+      retry-after-seconds: ${CACHE_DB_BACKSOURCE_LIMITER_RETRY_AFTER_SECONDS:1}
+  click-events:
+    mode: ${SHORT_LINK_CLICK_EVENTS_MODE:disabled}
+    queue-capacity: ${CLICK_EVENTS_QUEUE_CAPACITY:65536}
+    flush-interval: ${CLICK_EVENTS_FLUSH_INTERVAL:1000ms}
+    max-batch-events: ${CLICK_EVENTS_MAX_BATCH_EVENTS:10000}
+    max-batch-buckets: ${CLICK_EVENTS_MAX_BATCH_BUCKETS:500}
+    shutdown-timeout: ${CLICK_EVENTS_SHUTDOWN_TIMEOUT:5s}
+    degradation:
+      enabled: ${CLICK_EVENTS_DEGRADATION_ENABLED:true}
+      forced-level: ${CLICK_EVENTS_DEGRADATION_FORCED_LEVEL:}
+      shed-enter-ratio: ${CLICK_EVENTS_DEGRADATION_SHED_ENTER_RATIO:0.85}
+      shed-exit-ratio: ${CLICK_EVENTS_DEGRADATION_SHED_EXIT_RATIO:0.50}
+      consecutive-failures-to-shed: ${CLICK_EVENTS_DEGRADATION_CONSECUTIVE_FAILURES_TO_SHED:3}
+      failure-cooldown: ${CLICK_EVENTS_DEGRADATION_FAILURE_COOLDOWN:15s}
+      recovery-cooldown: ${CLICK_EVENTS_DEGRADATION_RECOVERY_COOLDOWN:5s}
+    rocketmq:
+      namesrv-addr: ${ROCKETMQ_NAMESRV_ADDR:127.0.0.1:9876}
+      topic: ${CLICK_EVENTS_ROCKETMQ_TOPIC:short-link-click-stats}
+      producer-group: ${CLICK_EVENTS_ROCKETMQ_PRODUCER_GROUP:short-link-click-events-producer}
+      send-timeout: ${CLICK_EVENTS_ROCKETMQ_SEND_TIMEOUT:1500ms}
+      retry-times-when-send-failed: ${CLICK_EVENTS_ROCKETMQ_SEND_RETRY_TIMES:0}
+      vip-channel-enabled: ${ROCKETMQ_VIP_CHANNEL_ENABLED:false}
+  policy-sync:
+    rocketmq:
+      enabled: ${POLICY_SYNC_ROCKETMQ_ENABLED:false}
+      namesrv-addr: ${ROCKETMQ_NAMESRV_ADDR:127.0.0.1:9876}
+      topic: ${POLICY_SYNC_ROCKETMQ_TOPIC:short-link-policy-sync}
+      tag: ${POLICY_SYNC_ROCKETMQ_TAG:*}
+      consumer-group: ${POLICY_SYNC_ROCKETMQ_CONSUMER_GROUP:short-link-policy-sync-consumer}
+      consume-thread-min: ${POLICY_SYNC_ROCKETMQ_CONSUME_THREAD_MIN:2}
+      consume-thread-max: ${POLICY_SYNC_ROCKETMQ_CONSUME_THREAD_MAX:4}
+      consume-batch-max-size: ${POLICY_SYNC_ROCKETMQ_CONSUME_BATCH_MAX_SIZE:16}
+      max-reconsume-times: ${POLICY_SYNC_ROCKETMQ_MAX_RECONSUME_TIMES:5}
+      vip-channel-enabled: ${ROCKETMQ_VIP_CHANNEL_ENABLED:false}
