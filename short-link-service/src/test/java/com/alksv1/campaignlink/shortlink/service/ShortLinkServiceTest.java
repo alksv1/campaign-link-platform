@@ -6,6 +6,7 @@ import com.alksv1.campaignlink.common.contract.shortlink.CreateShortLinkRequest;
 import com.alksv1.campaignlink.common.contract.shortlink.ShortLinkPolicyStatus;
 import com.alksv1.campaignlink.common.contract.shortlink.ShortLinkResponse;
 import com.alksv1.campaignlink.common.contract.shortlink.ShortLinkStatus;
+import com.alksv1.campaignlink.shortlink.event.RouteCacheInvalidationEvent;
 import com.alksv1.campaignlink.shortlink.exception.ShortCodeGenerationException;
 import com.alksv1.campaignlink.shortlink.exception.ShortLinkNotFoundException;
 import com.alksv1.campaignlink.shortlink.mapper.ShortLinkMapper;
@@ -46,8 +47,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyCollection;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE, properties = {
         "spring.datasource.url=jdbc:h2:mem:short_link_service_test;MODE=MySQL",
@@ -203,6 +206,77 @@ class ShortLinkServiceTest {
     }
 
     @Test
+    void ignoresDelayedBlockForLinkCreatedAtNewerCampaignVersion() {
+        var link = shortLinkService.create(new CreateShortLinkRequest(
+                "req-v2", "default", "MARKETING", "camp-v2", "https://example.com", null, null,
+                ShortLinkStatus.ACTIVE, ShortLinkPolicyStatus.NORMAL, 2L
+        ));
+        var result = shortLinkService.batchSyncPolicy(new BatchSyncPolicyRequest(
+                "default", "MARKETING", "camp-v2", 1L, ShortLinkPolicyStatus.BLOCKED, null, null, false
+        ));
+
+        assertThat(result.applied()).isFalse();
+        assertThat(result.affectedCount()).isZero();
+        var stored = shortLinkService.getByShortCode(link.shortCode());
+        assertThat(stored.policyStatus()).isEqualTo(ShortLinkPolicyStatus.NORMAL);
+        assertThat(stored.syncVersion()).isEqualTo(2L);
+        verifyNoInteractions(redisRouteCache, localRouteCache, invalidationBroadcaster);
+    }
+
+    @Test
+    void persistsBlockedPolicyImmediatelyOnCreation() {
+        var link = shortLinkService.create(new CreateShortLinkRequest(
+                "req-draft", "default", "MARKETING", "camp-draft", "https://example.com", null, null,
+                ShortLinkStatus.ACTIVE, ShortLinkPolicyStatus.BLOCKED, 0L
+        ));
+        assertThat(shortLinkService.getByShortCode(link.shortCode()).policyStatus())
+                .isEqualTo(ShortLinkPolicyStatus.BLOCKED);
+    }
+
+    @Test
+    void policyOnlyBlockAndUnblockPreserveShorterLinkWindow() {
+        var start = LocalDateTime.of(2026, 7, 1, 0, 0);
+        var link = shortLinkService.create(new CreateShortLinkRequest(
+                "req-window", "default", "MARKETING", "camp-window", "https://example.com",
+                start.plusHours(1), start.plusDays(1), ShortLinkStatus.ACTIVE
+        ));
+        shortLinkService.batchSyncPolicy(new BatchSyncPolicyRequest(
+                "default", "MARKETING", "camp-window", 1L, ShortLinkPolicyStatus.BLOCKED, start, start.plusDays(10), false
+        ));
+        var blocked = shortLinkService.getByShortCode(link.shortCode());
+        assertThat(blocked.policyStatus()).isEqualTo(ShortLinkPolicyStatus.BLOCKED);
+        assertThat(blocked.validUntil()).isEqualTo(link.validUntil());
+
+        shortLinkService.batchSyncPolicy(new BatchSyncPolicyRequest(
+                "default", "MARKETING", "camp-window", 2L, ShortLinkPolicyStatus.NORMAL, start, start.plusDays(10), false
+        ));
+        var unblocked = shortLinkService.getByShortCode(link.shortCode());
+        assertThat(unblocked.policyStatus()).isEqualTo(ShortLinkPolicyStatus.NORMAL);
+        assertThat(unblocked.validFrom()).isEqualTo(link.validFrom());
+        assertThat(unblocked.validUntil()).isEqualTo(link.validUntil());
+    }
+
+    @Test
+    void updatesBeforeCollectingCodesAtTheAppliedVersionForInvalidation() {
+        var mapper = mock(ShortLinkMapper.class);
+        var events = mock(ApplicationEventPublisher.class);
+        var service = new ShortLinkServiceImpl(mapper, mock(ShortCodeGenerator.class), transactionManager, events);
+        when(mapper.batchSyncPolicy("default", "MARKETING", "camp", 3L, "BLOCKED", null, null, false))
+                .thenReturn(2);
+        var codes = List.of("Existing", "Inserted");
+        when(mapper.findShortCodesBySyncVersion("default", "MARKETING", "camp", 3L)).thenReturn(codes);
+
+        service.batchSyncPolicy(new BatchSyncPolicyRequest(
+                "default", "MARKETING", "camp", 3L, ShortLinkPolicyStatus.BLOCKED, null, null, false
+        ));
+
+        InOrder order = inOrder(mapper, events);
+        order.verify(mapper).batchSyncPolicy("default", "MARKETING", "camp", 3L, "BLOCKED", null, null, false);
+        order.verify(mapper).findShortCodesBySyncVersion("default", "MARKETING", "camp", 3L);
+        order.verify(events).publishEvent(RouteCacheInvalidationEvent.batch(codes, "policy_sync:BLOCKED"));
+    }
+
+    @Test
     void batchSyncPreservesDisabledStatusEnforcesMonotonicVersionAndAvoidsPoolDeadlock() throws Exception {
         ShortLinkResponse link1 = shortLinkService.create(new CreateShortLinkRequest(
                 "req-b1", "default", "MARKETING", "camp-batch", "https://example.com/1", null, null, ShortLinkStatus.ACTIVE
@@ -281,6 +355,9 @@ class ShortLinkServiceTest {
     @Test
     void validatesArgumentsAndGeneratesDeterministicSaltedShortCodes() {
         assertThatThrownBy(() -> shortLinkService.create(null)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> shortLinkService.create(new CreateShortLinkRequest(
+                "bad-version", null, "MARKETING", "camp", "https://example.com", null, null, null, null, -1L
+        ))).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> shortLinkService.getByShortCode("bad")).isInstanceOf(ShortLinkNotFoundException.class);
         assertThatThrownBy(() -> shortLinkService.getByShortCode("NoSuch01")).isInstanceOf(ShortLinkNotFoundException.class);
         assertThatThrownBy(() -> shortLinkService.updateTargetUrl("NoSuch01", "https://example.com/v2"))

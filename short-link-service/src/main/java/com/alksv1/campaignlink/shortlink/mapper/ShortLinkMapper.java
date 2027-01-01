@@ -28,7 +28,7 @@ public interface ShortLinkMapper {
             @Param("status") String status
     );
 
-    List<String> findShortCodesForPolicySync(
+    List<String> findShortCodesBySyncVersion(
             @Param("appId") String appId,
             @Param("bizType") String bizType,
             @Param("bizId") String bizId,

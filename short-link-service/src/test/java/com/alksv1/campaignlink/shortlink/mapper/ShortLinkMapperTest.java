@@ -79,8 +79,7 @@ class ShortLinkMapperTest {
         assertThat(updatedUrl.getTargetUrl()).isEqualTo("https://example.com/v2");
         assertThat(updatedUrl.getUpdatedAt()).isAfter(earlier);
 
-        assertThat(shortLinkMapper.findShortCodesForPolicySync("default", "MARKETING", "camp-sync", 1L))
-                .containsExactlyInAnyOrder("Updt0001", "Updt0002");
+        assertThat(shortLinkMapper.findShortCodesBySyncVersion("default", "MARKETING", "camp-sync", 1L)).isEmpty();
 
         LocalDateTime start = LocalDateTime.of(2026, 6, 1, 0, 0, 0);
         LocalDateTime end = LocalDateTime.of(2026, 6, 30, 23, 59, 59);
@@ -88,6 +87,8 @@ class ShortLinkMapperTest {
                 "default", "MARKETING", "camp-sync", 1L, "BLOCKED", start, end, true
         );
         assertThat(affected).isEqualTo(2);
+        assertThat(shortLinkMapper.findShortCodesBySyncVersion("default", "MARKETING", "camp-sync", 1L))
+                .containsExactlyInAnyOrder("Updt0001", "Updt0002");
 
         ShortLink blocked1 = shortLinkMapper.findByShortCode("Updt0001");
         ShortLink blocked2 = shortLinkMapper.findByShortCode("Updt0002");
@@ -103,7 +104,6 @@ class ShortLinkMapperTest {
         assertThat(untouchedOther.getSyncVersion()).isZero();
 
         // Stale version ignored
-        assertThat(shortLinkMapper.findShortCodesForPolicySync("default", "MARKETING", "camp-sync", 1L)).isEmpty();
         assertThat(shortLinkMapper.batchSyncPolicy(
                 "default", "MARKETING", "camp-sync", 1L, "NORMAL", null, null, false
         )).isZero();
@@ -118,6 +118,7 @@ class ShortLinkMapperTest {
         assertThat(unblocked2.getValidFrom()).isEqualTo(start);
         assertThat(unblocked2.getValidUntil()).isEqualTo(end);
         assertThat(unblocked2.getSyncVersion()).isEqualTo(2L);
+        assertThat(shortLinkMapper.findShortCodesBySyncVersion("default", "MARKETING", "camp-sync", 1L)).isEmpty();
 
         // Updating link own status never touches policy_status
         assertThat(shortLinkMapper.updateStatusByShortCode("Updt0001", "DISABLED")).isEqualTo(1);

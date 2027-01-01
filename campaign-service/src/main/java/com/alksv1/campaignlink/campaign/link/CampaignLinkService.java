@@ -10,7 +10,6 @@ import com.alksv1.campaignlink.common.util.TargetUrlValidator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -60,7 +59,7 @@ public class CampaignLinkService {
         LocalDateTime until = input.validUntil() == null ? before.endTime() : input.validUntil();
         Campaign.validateWindow(from, until);
         var request = new CreateShortLinkRequest(requestId, appId, "MARKETING", Long.toString(campaignId),
-                url, from, until, ShortLinkStatus.ACTIVE);
+                url, from, until, ShortLinkStatus.ACTIVE, before.policy(), before.syncVersion());
         ShortLinkResponse remote = client.create(request);
         // The remote idempotency key is global. Never adopt or disable another campaign's link.
         if (!appId.equals(remote.appId()) || !request.bizType().equals(remote.bizType())
@@ -71,20 +70,16 @@ public class CampaignLinkService {
         CampaignLink saved;
         try {
             saved = transaction.execute(status -> persist(before, channel, remote));
-        } catch (ApiException conflict) {
-            if (!compensate(remote.shortCode()) && conflict.code() == ErrorCode.CAMPAIGN_CONFLICT) {
-                retryClosedPolicy(campaignId);
-            }
-            throw conflict;
-        } catch (DuplicateKeyException duplicate) {
+        } catch (RuntimeException failure) {
+            // A competing retry may have committed the same remote link while this transaction failed.
             CampaignLink winner = replay(campaignId, requestId);
             if (winner != null) {
                 return winner;
             }
-            compensate(remote.shortCode());
-            throw duplicate;
-        } catch (RuntimeException failure) {
-            compensate(remote.shortCode());
+            if (!compensate(remote.shortCode()) && failure instanceof ApiException conflict
+                    && conflict.code() == ErrorCode.CAMPAIGN_CONFLICT) {
+                retryClosedPolicy(campaignId);
+            }
             throw failure;
         }
         bindings.remember(saved);
@@ -100,9 +95,10 @@ public class CampaignLinkService {
         requireOpen(current);
         links.insert(current.id(), channel, remote);
         // A pause and resume can advance the version while leaving the final status unchanged.
-        if (current.status() != before.status() || current.windowChanged(before)
+        boolean windowChanged = current.windowChanged(before);
+        if (current.status() != before.status() || windowChanged
                 || current.policy() != remote.policyStatus() || current.syncVersion() != before.syncVersion()) {
-            campaigns.sync(current);
+            campaigns.sync(current, windowChanged);
         }
         return find(remote.shortCode());
     }
@@ -123,7 +119,7 @@ public class CampaignLinkService {
             transaction.executeWithoutResult(status -> {
                 Campaign current = campaigns.lock(campaignId);
                 if (current.policy() == ShortLinkPolicyStatus.BLOCKED) {
-                    campaigns.sync(current);
+                    campaigns.sync(current, false);
                 }
             });
         } catch (RuntimeException failure) {

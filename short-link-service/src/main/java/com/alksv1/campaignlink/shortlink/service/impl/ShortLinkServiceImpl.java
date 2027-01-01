@@ -3,7 +3,6 @@ package com.alksv1.campaignlink.shortlink.service.impl;
 import com.alksv1.campaignlink.common.contract.shortlink.BatchSyncPolicyRequest;
 import com.alksv1.campaignlink.common.contract.shortlink.BatchSyncPolicyResponse;
 import com.alksv1.campaignlink.common.contract.shortlink.CreateShortLinkRequest;
-import com.alksv1.campaignlink.common.contract.shortlink.ShortLinkPolicyStatus;
 import com.alksv1.campaignlink.common.contract.shortlink.ShortLinkResponse;
 import com.alksv1.campaignlink.common.contract.shortlink.ShortLinkStatus;
 import com.alksv1.campaignlink.common.util.ShortCodeValidator;
@@ -64,6 +63,9 @@ public class ShortLinkServiceImpl implements ShortLinkService {
         String bizId = requireNonBlankTrimmed(request.bizId(), "bizId", 128);
         String normalizedTargetUrl = TargetUrlValidator.normalize(request.targetUrl());
         validateWindow(request.validFrom(), request.validUntil());
+        if (request.syncVersion() < 0) {
+            throw new IllegalArgumentException("syncVersion must be non-negative");
+        }
 
         ShortLink existing = shortLinkMapper.findByRequestId(requestId);
         if (existing != null) {
@@ -81,13 +83,13 @@ public class ShortLinkServiceImpl implements ShortLinkService {
             shortLink.setShortCode(shortCode);
             shortLink.setTargetUrl(normalizedTargetUrl);
             shortLink.setStatus(initialStatus.name());
-            shortLink.setPolicyStatus(ShortLinkPolicyStatus.NORMAL.name());
+            shortLink.setPolicyStatus(request.policyStatus().name());
             shortLink.setValidFrom(request.validFrom());
             shortLink.setValidUntil(request.validUntil());
             shortLink.setAppId(appId);
             shortLink.setBizType(bizType);
             shortLink.setBizId(bizId);
-            shortLink.setSyncVersion(0L);
+            shortLink.setSyncVersion(request.syncVersion());
 
             try {
                 ShortLink saved = attemptTransactionTemplate.execute(status -> {
@@ -180,15 +182,6 @@ public class ShortLinkServiceImpl implements ShortLinkService {
             validateWindow(request.validFrom(), request.validUntil());
         }
 
-        // Pre-fetch affected short codes inside the transaction before updating so AFTER_COMMIT
-        // cache invalidation never acquires a second HikariCP connection.
-        List<String> affectedShortCodes = shortLinkMapper.findShortCodesForPolicySync(
-                appId, bizType, bizId, request.syncVersion()
-        );
-        if (affectedShortCodes == null || affectedShortCodes.isEmpty()) {
-            return new BatchSyncPolicyResponse(0, false);
-        }
-
         int affectedCount = shortLinkMapper.batchSyncPolicy(
                 appId,
                 bizType,
@@ -203,6 +196,10 @@ public class ShortLinkServiceImpl implements ShortLinkService {
             return new BatchSyncPolicyResponse(0, false);
         }
 
+        // Read our writes while the updated rows are locked. A pre-update snapshot can miss concurrent inserts.
+        List<String> affectedShortCodes = shortLinkMapper.findShortCodesBySyncVersion(
+                appId, bizType, bizId, request.syncVersion()
+        );
         eventPublisher.publishEvent(RouteCacheInvalidationEvent.batch(
                 affectedShortCodes,
                 "policy_sync:" + request.policyStatus().name()
