@@ -99,16 +99,23 @@ class RedirectRiskControlEndToEndTest {
         verify(redisRouteCache).evictAll(List.of(shortCode));
         verify(invalidationBroadcaster).publish(List.of(shortCode));
 
-        // Subsequent redirect misses L1/L2, reads BLOCKED from DB -> 410 Gone (CAMPAIGN_BLOCKED) and never cached
+        // Subsequent redirect misses L1/L2, reads BLOCKED from DB, caches BLOCKED in L1 -> 410 Gone (CAMPAIGN_BLOCKED)
         mvc.perform(get("/r/{shortCode}", shortCode))
                 .andExpect(status().isGone())
                 .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
                 .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
                 .andExpect(header().doesNotExist(HttpHeaders.LOCATION))
                 .andExpect(jsonPath("$.code").value("CAMPAIGN_BLOCKED"));
-        assertThat(localRouteCache.lookup(shortCode).status()).isEqualTo(LocalRouteCache.LookupStatus.MISS);
+        LocalRouteCache.LookupResult blockedCached = localRouteCache.lookup(shortCode);
+        assertThat(blockedCached.status()).isEqualTo(LocalRouteCache.LookupStatus.FRESH_HIT);
+        assertThat(blockedCached.snapshot().campaignStatus()).isEqualTo("BLOCKED");
 
-        // Unblock back to ACTIVE -> 302 recovers cleanly
+        // Second request serves 410 directly from L1 without hitting DB again
+        mvc.perform(get("/r/{shortCode}", shortCode))
+                .andExpect(status().isGone())
+                .andExpect(jsonPath("$.code").value("CAMPAIGN_BLOCKED"));
+
+        // Unblock back to ACTIVE -> AFTER_COMMIT evicts cached BLOCKED entry, then 302 recovers cleanly
         mvc.perform(post("/api/campaigns/{id}/unblock", campaignId)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
@@ -117,12 +124,15 @@ class RedirectRiskControlEndToEndTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("ACTIVE"))
                 .andExpect(jsonPath("$.banVersion").value(2));
+        assertThat(localRouteCache.lookup(shortCode).status()).isEqualTo(LocalRouteCache.LookupStatus.MISS);
 
         mvc.perform(get("/r/{shortCode}", shortCode))
                 .andExpect(status().isFound())
                 .andExpect(header().string(HttpHeaders.LOCATION, "https://example.com/landing"))
                 .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"));
-        assertThat(localRouteCache.lookup(shortCode).status()).isEqualTo(LocalRouteCache.LookupStatus.FRESH_HIT);
+        LocalRouteCache.LookupResult activeCached = localRouteCache.lookup(shortCode);
+        assertThat(activeCached.status()).isEqualTo(LocalRouteCache.LookupStatus.FRESH_HIT);
+        assertThat(activeCached.snapshot().campaignStatus()).isEqualTo("ACTIVE");
     }
 
     private long insertCampaign(String name, String status) {

@@ -10,8 +10,6 @@ import com.alksv1.campaignlink.redirect.cache.RouteInvalidationPubSubProperties;
 import com.alksv1.campaignlink.redirect.cache.SingleflightProperties;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
@@ -21,8 +19,6 @@ import org.springframework.data.redis.listener.ChannelTopic;
 import org.springframework.data.redis.listener.RedisMessageListenerContainer;
 import org.springframework.util.backoff.FixedBackOff;
 
-import java.time.Clock;
-import java.time.ZoneId;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -50,14 +46,8 @@ public class RedirectConfig {
 
     private static final Logger log = LoggerFactory.getLogger(RedirectConfig.class);
     private static final long PUBSUB_RECOVERY_INTERVAL_MS = 5_000L;
-    private static final long PUBSUB_REGISTRATION_WAIT_MS = 500L;
+    private static final long PUBSUB_REGISTRATION_WAIT_MS = 2_000L;
     private static final int PUBSUB_LISTENER_QUEUE_CAPACITY = 256;
-
-    @Bean
-    @ConditionalOnMissingBean
-    public Clock systemClock(@Value("${campaign-link.time-zone:Asia/Shanghai}") String timeZone) {
-        return Clock.system(ZoneId.of(timeZone));
-    }
 
     /**
      * L1 逻辑过期后台异步刷新专用有界守护线程池。

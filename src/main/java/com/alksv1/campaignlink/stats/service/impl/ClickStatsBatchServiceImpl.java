@@ -24,7 +24,7 @@ import java.util.TreeMap;
  * <p>采用「单事务去重 + 确定性顺序分块 UPSERT」保证消费/落库幂等与并发安全：
  * <ol>
  *   <li>批次内相同唯一键的桶先合并求和，并按 {@code (campaignId, trackingLinkId, channel, statMinute, deviceType, browserType)}
- *       全局一致升序排列，避免并发批量写入在 MySQL InnoDB 唯一索引/间隙锁上形成循环等待死锁；</li>
+ *       全局一致升序排列，以一致的加锁顺序降低并发批量写入在 MySQL InnoDB 索引上的死锁概率；</li>
  *   <li>与 {@code click_stats_minute} 批量 UPSERT 置于同一事务内先执行 {@code INSERT IGNORE INTO click_batch_dedup}，
  *       返回 {@code 0} 表示重复批次立即跳过，若后续 UPSERT 发生异常则两表同步回滚，保证同一 {@code batchId} 重试可正常成功；</li>
  *   <li>按固定分块大小（默认 {@value #UPSERT_CHUNK_SIZE} 条/SQL）拆分写入，控制单条 SQL 体积与行锁持有时长。</li>
@@ -80,7 +80,7 @@ public class ClickStatsBatchServiceImpl implements ClickStatsBatchService {
             return BatchPersistResult.EMPTY_SKIPPED;
         }
 
-        // 利用 TreeMap 在合并同键计数的同时完成确定性排序，消除并发 UPSERT 的 InnoDB 死锁风险
+        // 利用 TreeMap 合并同键计数并按与 utf8mb4_0900_ai_ci 一致的顺序排序，降低并发批量 UPSERT 的死锁概率
         TreeMap<BucketKey, Long> mergedByKey = new TreeMap<>();
         long totalClicks = 0L;
         for (ClickStatsBucket bucket : batch.buckets()) {

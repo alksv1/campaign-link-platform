@@ -185,23 +185,7 @@ class RedirectServiceCacheTest {
     }
 
     @Test
-    void neverCachesBlockedCampaignSnapshotsInL2OrL1AndReturns410CampaignBlocked() {
-        RouteSnapshot blockedDb = sampleSnapshot("Blk00001", "ACTIVE", "BLOCKED");
-        when(localRouteCache.lookup("Blk00001")).thenReturn(LocalRouteCache.LookupResult.miss());
-        when(redisRouteCache.get("Blk00001")).thenReturn(Optional.empty());
-        when(routeSnapshotMapper.selectByShortCode("Blk00001")).thenReturn(blockedDb);
-
-        assertThatThrownBy(() -> redirectService.resolve("Blk00001"))
-                .isInstanceOf(RedirectUnavailableException.class)
-                .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo("CAMPAIGN_BLOCKED"));
-
-        verify(redisRouteCache, never()).put(any());
-        verify(localRouteCache, never()).put(any());
-        verify(localRouteCache).evict("Blk00001");
-    }
-
-    @Test
-    void evictsStaleActiveL1EntryImmediatelyWhenBackgroundRefreshReadsBlockedFromDatabaseOrL2() {
+    void cachesBlockedCampaignSnapshotInL2AndL1AndServesSubsequent410WithoutQueryingDb() {
         AtomicLong tickerNanos = new AtomicLong(0L);
         LocalRouteCache realL1 = new LocalRouteCache(
                 new L1RouteCacheProperties(true, 100, 30, true, 300, 0, 4, 256),
@@ -222,36 +206,82 @@ class RedirectServiceCacheTest {
                 .clock(FIXED_CLOCK)
                 .build();
 
-        // 1. Stale ACTIVE in real L1, background refresh reads BLOCKED from DB -> evicts L1 immediately
+        RouteSnapshot blockedDb = sampleSnapshot("Blk00001", "ACTIVE", "BLOCKED");
+        when(redisRouteCache.get("Blk00001")).thenReturn(Optional.empty());
+        when(routeSnapshotMapper.selectByShortCode("Blk00001")).thenReturn(blockedDb);
+
+        // 1st call backsources once, caches BLOCKED in L2 and L1, and returns 410 CAMPAIGN_BLOCKED
+        assertThatThrownBy(() -> service.resolve("Blk00001"))
+                .isInstanceOf(RedirectUnavailableException.class)
+                .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo("CAMPAIGN_BLOCKED"));
+
+        verify(redisRouteCache).put(blockedDb);
+        assertThat(realL1.lookup("Blk00001").status()).isEqualTo(LocalRouteCache.LookupStatus.FRESH_HIT);
+        assertThat(realL1.lookup("Blk00001").snapshot().campaignStatus()).isEqualTo("BLOCKED");
+
+        // Subsequent calls hit L1 directly with zero additional Redis or MySQL queries
+        assertThatThrownBy(() -> service.resolve("Blk00001"))
+                .isInstanceOf(RedirectUnavailableException.class)
+                .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo("CAMPAIGN_BLOCKED"));
+        verify(redisRouteCache, times(1)).get("Blk00001");
+        verify(routeSnapshotMapper, times(1)).selectByShortCode("Blk00001");
+    }
+
+    @Test
+    void overwritesStaleActiveL1EntryWithBlockedSnapshotOnBackgroundRefreshSoNextRequestReturns410() {
+        AtomicLong tickerNanos = new AtomicLong(0L);
+        LocalRouteCache realL1 = new LocalRouteCache(
+                new L1RouteCacheProperties(true, 100, 30, true, 300, 0, 4, 256),
+                meterRegistry,
+                tickerNanos::get,
+                max -> 0L
+        );
+        RedirectService service = RedirectServiceTestSupport.builder()
+                .routeSnapshotMapper(routeSnapshotMapper)
+                .localRouteCache(realL1)
+                .routeBloomFilter(routeBloomFilter)
+                .redisRouteCache(redisRouteCache)
+                .routeSingleflight(singleflight)
+                .routeDbBacksourceLimiter(dbBacksourceLimiter)
+                .redisCircuitBreaker(circuitBreaker)
+                .l1RefreshExecutor(Runnable::run)
+                .meterRegistry(meterRegistry)
+                .clock(FIXED_CLOCK)
+                .build();
+
+        // 1. Stale ACTIVE in real L1, background refresh reads BLOCKED from DB -> overwrites L1 and caches in L2
+        RouteSnapshot blockedDb = sampleSnapshot("BlkRef01", "ACTIVE", "BLOCKED");
         realL1.put(sampleSnapshot("BlkRef01", "ACTIVE", "ACTIVE"));
         tickerNanos.addAndGet(Duration.ofSeconds(45).toNanos());
         when(redisRouteCache.get("BlkRef01")).thenReturn(Optional.empty());
-        when(routeSnapshotMapper.selectByShortCode("BlkRef01"))
-                .thenReturn(sampleSnapshot("BlkRef01", "ACTIVE", "BLOCKED"));
+        when(routeSnapshotMapper.selectByShortCode("BlkRef01")).thenReturn(blockedDb);
 
         RedirectTarget staleTarget = service.resolve("BlkRef01");
         assertThat(staleTarget.targetUrl()).isEqualTo("https://example.com/target/BlkRef01");
-        assertThat(realL1.lookup("BlkRef01").status()).isEqualTo(LocalRouteCache.LookupStatus.MISS);
-        assertThat(refreshMetric("evicted")).isEqualTo(1.0);
-        assertThat(refreshMetric("success")).isZero();
+        verify(redisRouteCache).put(blockedDb);
+        assertThat(realL1.lookup("BlkRef01").status()).isEqualTo(LocalRouteCache.LookupStatus.FRESH_HIT);
+        assertThat(realL1.lookup("BlkRef01").snapshot().campaignStatus()).isEqualTo("BLOCKED");
+        assertThat(refreshMetric("success")).isEqualTo(1.0);
 
-        // Subsequent request must NOT serve stale 302 from L1; it returns 410 CAMPAIGN_BLOCKED directly
+        // Subsequent request hits L1 BLOCKED directly -> 410 CAMPAIGN_BLOCKED without querying DB again
         assertThatThrownBy(() -> service.resolve("BlkRef01"))
                 .isInstanceOf(RedirectUnavailableException.class)
                 .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo("CAMPAIGN_BLOCKED"));
-        assertThat(realL1.lookup("BlkRef01").status()).isEqualTo(LocalRouteCache.LookupStatus.MISS);
+        verify(routeSnapshotMapper, times(1)).selectByShortCode("BlkRef01");
 
-        // 2. Stale ACTIVE in real L1, L2 returns BLOCKED -> evicts both L2 and L1 and counts evicted
+        // 2. Stale ACTIVE in real L1, L2 returns BLOCKED -> overwrites L1 with BLOCKED snapshot
+        RouteSnapshot blockedL2 = sampleSnapshot("BlkRef02", "ACTIVE", "BLOCKED");
         realL1.put(sampleSnapshot("BlkRef02", "ACTIVE", "ACTIVE"));
         tickerNanos.addAndGet(Duration.ofSeconds(45).toNanos());
-        when(redisRouteCache.get("BlkRef02"))
-                .thenReturn(Optional.of(sampleSnapshot("BlkRef02", "ACTIVE", "BLOCKED")));
+        when(redisRouteCache.get("BlkRef02")).thenReturn(Optional.of(blockedL2));
 
         service.resolve("BlkRef02");
-        verify(redisRouteCache).evict("BlkRef02");
-        assertThat(realL1.lookup("BlkRef02").status()).isEqualTo(LocalRouteCache.LookupStatus.MISS);
-        assertThat(refreshMetric("evicted")).isEqualTo(2.0);
-        assertThat(refreshMetric("success")).isZero();
+        assertThat(realL1.lookup("BlkRef02").status()).isEqualTo(LocalRouteCache.LookupStatus.FRESH_HIT);
+        assertThat(realL1.lookup("BlkRef02").snapshot().campaignStatus()).isEqualTo("BLOCKED");
+        assertThat(refreshMetric("success")).isEqualTo(2.0);
+        assertThatThrownBy(() -> service.resolve("BlkRef02"))
+                .isInstanceOf(RedirectUnavailableException.class)
+                .satisfies(ex -> assertThat(((RedirectUnavailableException) ex).getCode()).isEqualTo("CAMPAIGN_BLOCKED"));
     }
 
     @Test

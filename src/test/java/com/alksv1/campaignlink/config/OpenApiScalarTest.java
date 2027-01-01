@@ -55,8 +55,7 @@ class OpenApiScalarTest {
                 .andExpect(jsonPath("$.paths['/r/{shortCode}'].get.responses['404']").exists())
                 .andExpect(jsonPath("$.paths['/r/{shortCode}'].get.responses['410']").exists())
                 .andExpect(jsonPath("$.paths['/r/{shortCode}'].get.responses['503']").exists())
-                .andExpect(jsonPath("$.paths['/api/campaigns/{campaignId}/stats'].get").exists())
-                .andExpect(jsonPath("$.paths['/api/hotkeys']").doesNotExist());
+                .andExpect(jsonPath("$.paths['/api/campaigns/{campaignId}/stats'].get").exists());
     }
 
     @Test
@@ -117,7 +116,6 @@ class OpenApiScalarTest {
                 .andExpect(jsonPath("$.components.schemas.ChannelClickStats.description").value("渠道点击统计项"))
                 .andExpect(jsonPath("$.components.schemas.ChannelClickStats.properties.channel.description").isNotEmpty())
                 .andExpect(jsonPath("$.components.schemas.ChannelClickStats.properties.clicks.description").isNotEmpty())
-                .andExpect(jsonPath("$.components.schemas.HotkeysResponse").doesNotExist())
                 .andExpect(jsonPath("$.components.schemas.RedirectTarget").doesNotExist())
                 .andExpect(jsonPath("$.components.schemas.ClickEventRecordCommand").doesNotExist());
     }

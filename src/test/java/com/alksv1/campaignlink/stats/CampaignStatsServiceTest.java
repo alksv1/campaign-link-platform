@@ -138,6 +138,32 @@ class CampaignStatsServiceTest {
     }
 
     @Test
+    void mergesCaseDifferentChannelsAcrossLegacyAndMinuteTablesIntoSingleRow() {
+        Campaign campaign = new Campaign();
+        campaign.setId(35L);
+        when(campaignMapper.selectById(35L)).thenReturn(campaign);
+        when(clickEventMapper.countByCampaignId(35L)).thenReturn(6L);
+        when(clickEventMapper.countGroupByChannel(35L)).thenReturn(List.of(
+                new ChannelClickStats("WeChat", 4L),
+                new ChannelClickStats("DOUYIN", 2L)
+        ));
+        when(clickStatsMinuteMapper.sumTotalClicksByCampaignId(35L)).thenReturn(8L);
+        when(clickStatsMinuteMapper.sumChannelClicksByCampaignId(35L)).thenReturn(List.of(
+                new ChannelClickStats("wechat", 3L),
+                new ChannelClickStats("douyin", 5L)
+        ));
+
+        CampaignStatsResponse response = campaignStatsService.getCampaignStats(35L);
+
+        assertThat(response.campaignId()).isEqualTo(35L);
+        assertThat(response.totalClicks()).isEqualTo(14L);
+        assertThat(response.channelStats()).containsExactly(
+                new ChannelClickStats("DOUYIN", 7L),
+                new ChannelClickStats("WeChat", 7L)
+        );
+    }
+
+    @Test
     void mergesSyncAndAsyncRecordedWhitespacePaddedChannelsIntoSingleRow() {
         long campaignId = 40L;
         Campaign campaign = new Campaign();

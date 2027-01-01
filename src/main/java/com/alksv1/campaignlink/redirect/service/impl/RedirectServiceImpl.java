@@ -146,18 +146,14 @@ public class RedirectServiceImpl implements RedirectService {
                 refreshSkippedCircuitOpenCounter.increment();
                 return;
             }
-            RouteSnapshot refreshed = routeSingleflight.execute(shortCode, () -> loadFromL2OrDatabase(shortCode));
-            if (STATUS_BLOCKED.equals(refreshed.campaignStatus())) {
-                refreshEvictedCounter.increment();
-            } else {
-                refreshSuccessCounter.increment();
-            }
+            routeSingleflight.execute(shortCode, () -> loadFromL2OrDatabase(shortCode));
+            refreshSuccessCounter.increment();
         } catch (TrackingLinkNotFoundException notFoundException) {
             localRouteCache.evict(shortCode);
             refreshEvictedCounter.increment();
         } catch (RouteBacksourceOverloadedException overloadedException) {
             refreshFailedCounter.increment();
-            log.warn(
+            log.debug(
                     "L1 路由缓存后台异步刷新遇 MySQL 回源过载，保留现有陈旧条目: shortCode={}, retryAfterSeconds={}",
                     shortCode,
                     overloadedException.getRetryAfterSeconds()
@@ -174,12 +170,7 @@ public class RedirectServiceImpl implements RedirectService {
         Optional<RouteSnapshot> cached = redisRouteCache.get(shortCode);
         if (cached.isPresent()) {
             RouteSnapshot snapshot = cached.get();
-            if (STATUS_BLOCKED.equals(snapshot.campaignStatus())) {
-                redisRouteCache.evict(shortCode);
-                localRouteCache.evict(shortCode);
-            } else {
-                localRouteCache.put(snapshot);
-            }
+            localRouteCache.put(snapshot);
             return snapshot;
         }
 
@@ -191,12 +182,8 @@ public class RedirectServiceImpl implements RedirectService {
             throw new TrackingLinkNotFoundException(shortCode);
         }
 
-        if (STATUS_BLOCKED.equals(snapshot.campaignStatus())) {
-            localRouteCache.evict(shortCode);
-        } else {
-            redisRouteCache.put(snapshot);
-            localRouteCache.put(snapshot);
-        }
+        redisRouteCache.put(snapshot);
+        localRouteCache.put(snapshot);
         return snapshot;
     }
 

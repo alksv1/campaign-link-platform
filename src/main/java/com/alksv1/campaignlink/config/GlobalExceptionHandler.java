@@ -71,7 +71,7 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(RouteBacksourceOverloadedException.class)
     public ResponseEntity<ProblemDetail> handleRouteBacksourceOverloaded(RouteBacksourceOverloadedException exception) {
-        log.warn(
+        log.debug(
                 "路由回源限流触发快速降级返回 503: shortCode={}, retryAfterSeconds={}",
                 exception.getShortCode(),
                 exception.getRetryAfterSeconds()

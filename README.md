@@ -168,7 +168,7 @@ MYSQL_PASSWORD=campaign_pass ./mvnw spring-boot:run
 ## 架构边界与运行约束
 
 - **布隆过滤器概率与容量边界**：`RouteBloomFilter` 按配置 `expected-insertions` 与 `fpp=0.01` 分配 Redis BitMap，存在约 1% 的假阳性率（假阳性会放行至下游缓存与数据库核验，不会误杀合法短链）；标准布隆过滤器不支持按键删除，且在未完成预热、位图缺失或 Redis 熔断期间以 fail-open 模式放行。
-- **跨实例缓存失效与 Cache-Aside 边界**：写事务提交后先删共享 L2、再删本机 L1，并通过 Redis Pub/Sub（`cl:route:invalidate`）广播给对等实例驱逐 L1（监听容器启动采用 fail-open 策略，Redis 不可达时不阻断应用启动并在后台重连）。为保持读写路径简洁，本服务采用标准 Cache-Aside（不维护重型 L2 Lua 版本号补丁链）：在极窄的并发读回源与写失效交错窗口、或网络分区导致 Pub/Sub 广播丢失时，缓存条目按较短的 L1 逻辑/物理 TTL 与 L2 TTL 最终收敛。
+- **跨实例缓存失效与 Cache-Aside 边界**：写事务提交后按「删 L2 -> 删 L1 -> Redis Pub/Sub（`cl:route:invalidate`）广播」清理缓存；Pub/Sub 监听容器启动采用 fail-open 策略，Redis 不可达时不阻断应用启动并在后台重连。在并发读回源与写失效交错的窄窗口内，或网络分区导致 Pub/Sub 广播丢失时，缓存条目按 L1（默认 30s 逻辑 TTL）与 L2 TTL 最终收敛。
 - **异步点击统计生产者与消费者可靠性边界**：
   - **生产者侧（Best-Effort）**：302 热路径优先保障跳转延迟，当进程遭遇 `SIGKILL`/断电、内存队列满载或进入 `SHEDDING` 过载保护态时，未落盘的点击事件会被主动丢弃；`STATS_ROCKETMQ_ENABLED=false`（直连模式）下遇到瞬时 DB 故障也会丢弃当前批次以维持后台线程运行；
   - **消费者侧（At-Least-Once + 幂等去重）**：RocketMQ 模式下已成功投递至 Broker 的批次由消费者按 `click_batch_dedup` 单事务去重落库；首条消息落库失败返回 `RECONSUME_LATER` 整批重投，批次中间失败时设置 `ackIndex = index - 1` 并返回 `CONSUME_SUCCESS` 仅重投失败位置及后续消息，避免重复累加。

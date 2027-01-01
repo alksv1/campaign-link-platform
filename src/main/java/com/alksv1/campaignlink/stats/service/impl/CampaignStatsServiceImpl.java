@@ -11,8 +11,9 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.Comparator;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 @Service
@@ -21,6 +22,7 @@ public class CampaignStatsServiceImpl implements CampaignStatsService {
     private static final Comparator<ChannelClickStats> CHANNEL_STATS_COMPARATOR = Comparator
             .comparingLong(ChannelClickStats::clicks)
             .reversed()
+            .thenComparing(ChannelClickStats::channel, String.CASE_INSENSITIVE_ORDER)
             .thenComparing(ChannelClickStats::channel);
 
     private final CampaignMapper campaignMapper;
@@ -43,31 +45,44 @@ public class CampaignStatsServiceImpl implements CampaignStatsService {
         if (campaignMapper.selectById(campaignId) == null) {
             throw new CampaignNotFoundException(campaignId);
         }
-        // 兼容历史明细表 click_event 与新分钟级预聚合表 click_stats_minute 双源统计，
-        // 平滑过渡至异步预聚合链路而不破坏既有对外统计接口契约
+        // 合并历史明细表 click_event 与分钟级预聚合表 click_stats_minute 双源统计，
+        // 渠道键按大小写不敏感归并与 MySQL utf8mb4_0900_ai_ci 保持一致。
         long legacyTotalClicks = clickEventMapper.countByCampaignId(campaignId);
         long aggregatedTotalClicks = clickStatsMinuteMapper.sumTotalClicksByCampaignId(campaignId);
         long totalClicks = Math.addExact(legacyTotalClicks, aggregatedTotalClicks);
 
-        Map<String, Long> mergedByChannel = new HashMap<>();
+        Map<String, MergedChannelCount> mergedByChannel = new LinkedHashMap<>();
         mergeChannelStats(mergedByChannel, clickEventMapper.countGroupByChannel(campaignId));
         mergeChannelStats(mergedByChannel, clickStatsMinuteMapper.sumChannelClicksByCampaignId(campaignId));
 
-        List<ChannelClickStats> channelStats = mergedByChannel.entrySet().stream()
-                .map(entry -> new ChannelClickStats(entry.getKey(), entry.getValue()))
+        List<ChannelClickStats> channelStats = mergedByChannel.values().stream()
+                .map(MergedChannelCount::toChannelClickStats)
                 .sorted(CHANNEL_STATS_COMPARATOR)
                 .toList();
         return new CampaignStatsResponse(campaignId, totalClicks, channelStats);
     }
 
-    private static void mergeChannelStats(Map<String, Long> target, List<ChannelClickStats> source) {
+    private static void mergeChannelStats(Map<String, MergedChannelCount> target, List<ChannelClickStats> source) {
         if (source == null || source.isEmpty()) {
             return;
         }
         for (ChannelClickStats item : source) {
-            if (item != null && item.clicks() > 0) {
-                target.merge(item.channel(), item.clicks(), Math::addExact);
+            if (item == null || item.clicks() <= 0 || item.channel() == null) {
+                continue;
             }
+            String normalizedKey = item.channel().toLowerCase(Locale.ROOT);
+            target.compute(normalizedKey, (ignored, existing) -> {
+                if (existing == null) {
+                    return new MergedChannelCount(item.channel(), item.clicks());
+                }
+                return new MergedChannelCount(existing.displayChannel(), Math.addExact(existing.clicks(), item.clicks()));
+            });
+        }
+    }
+
+    private record MergedChannelCount(String displayChannel, long clicks) {
+        ChannelClickStats toChannelClickStats() {
+            return new ChannelClickStats(displayChannel, clicks);
         }
     }
 }

@@ -1,6 +1,5 @@
-package com.alksv1.campaignlink.redirect;
+package com.alksv1.campaignlink.config;
 
-import com.alksv1.campaignlink.redirect.config.RedirectConfig;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 
@@ -9,10 +8,10 @@ import java.time.ZoneId;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-class RedirectConfigTest {
+class TimeConfigTest {
 
     private final ApplicationContextRunner contextRunner = new ApplicationContextRunner()
-            .withUserConfiguration(RedirectConfig.class);
+            .withUserConfiguration(TimeConfig.class);
 
     @Test
     void defaultsToShanghaiTime() {

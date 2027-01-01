@@ -19,7 +19,6 @@ import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
-import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -127,7 +126,7 @@ public class TrackingLinkServiceImpl implements TrackingLinkService {
     }
 
     @Override
-    @Transactional(propagation = Propagation.NOT_SUPPORTED, readOnly = true)
+    @Transactional(readOnly = true)
     public List<String> listShortCodesByCampaignId(long campaignId) {
         return trackingLinkMapper.selectShortCodesByCampaignId(campaignId);
     }

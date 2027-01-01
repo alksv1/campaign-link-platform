@@ -1,27 +1,25 @@
 # CampaignLink Platform 性能压测指南
 
-本目录记录 `campaign-link-platform` 的可复现性能压测方案、固定控制变量、触发方式及跨版本性能演进对照表。
-
-> **架构演进说明**：下文 `v0.1.0`–`v0.5.0` 的历史实验矩阵完整保留各发布里程碑的原始配置与对比基线（含历史版本曾包含的分布式锁、三级降级 `LEVEL_1` 采样、HeavyKeeper `/api/hotkeys` 与风控封禁注册表）。当前分支的精简生产架构已移除上述子系统，[`scripts/bench/run_bench.sh`](../../scripts/bench/run_bench.sh) 与 [`.github/workflows/benchmark.yml`](../../.github/workflows/benchmark.yml) 现对应二态过载保护（`NORMAL`/`SHEDDING`）、Resilience4j 熔断器与 DB + Redis DEL + Pub/Sub 跨实例封禁失效。
+本目录记录 `campaign-link-platform` 的可复现性能压测方案、固定控制变量、触发方式及历史版本性能演进对照表。
 
 ---
 
 ## 一、固定控制变量（Control Variables）
 
-为确保不同版本（`v0.1.0` → `v0.5.0`）以及各版本内部不同策略预设（`cache_profile`）之间的压测结果具备严格可比性，GitHub Actions 压测工作流（[`.github/workflows/benchmark.yml`](../../.github/workflows/benchmark.yml)）与编排文件（[`scripts/bench/docker-compose.bench.yaml`](../../scripts/bench/docker-compose.bench.yaml)）固定了以下实验条件：
+为确保各版本及不同策略预设（`cache_profile`）之间的压测结果具备可比性，GitHub Actions 压测工作流（[`.github/workflows/benchmark.yml`](../../.github/workflows/benchmark.yml)）与编排文件（[`scripts/bench/docker-compose.bench.yaml`](../../scripts/bench/docker-compose.bench.yaml)）固定了以下实验条件：
 
 | 控制项 | 固定配置 | 说明 |
 | --- | --- | --- |
 | 执行环境 | GitHub Actions `ubuntu-latest`（4 vCPU / 16 GB RAM） | 避免本机环境差异影响横向对比 |
 | 应用 JVM | `JAVA_TOOL_OPTIONS="-Xms512m -Xmx512m"` | 固定堆内存大小，消除动态扩容抖动 |
-| 文档与监控端点 | `SPRINGDOC_ENABLED=false`、`SCALAR_ENABLED=false`、`MANAGEMENT_ENDPOINTS_INCLUDE=health,metrics` | 关闭文档端点，仅按需暴露健康与 Micrometer 指标（`v0.1.0` 忽略未知变量并优雅降级为 `N/A`） |
+| 文档与监控端点 | `SPRINGDOC_ENABLED=false`、`SCALAR_ENABLED=false`、`MANAGEMENT_ENDPOINTS_INCLUDE=health,metrics` | 关闭文档端点，仅按需暴露健康与 Micrometer 指标（旧镜像忽略未知变量并优雅降级为 `N/A`） |
 | 数据库 | `mysql:8.4`（`SPRING_FLYWAY_ENABLED=true`） | 每次压测全新初始化并自动执行 Flyway 迁移（`V1`–`V5`） |
-| Redis | `redis:7.4-alpine`，限制 `cpus: "0.5"`、`mem_limit: 256m` | 固定单机热点瓶颈，便于对比多级缓存与热点保护收益 |
-| RocketMQ（可选 `--profile rocketmq`） | `apache/rocketmq:5.3.2`：`rocketmq-namesrv`（`0.5 CPU / 256MB`，JVM `128m`）+ `rocketmq-broker`（`1.0 CPU / 768MB`，JVM `256m`） | 仅在 `STATS_ROCKETMQ_ENABLED=true` 预设（如 `v0.4.0` / `v0.5.0` `default`、`mq-fault-drill`）下启动并预创建 `campaign-link-click-stats` Topic |
+| Redis | `redis:7.4-alpine`，限制 `cpus: "0.5"`、`mem_limit: 256m` | 固定单机热点瓶颈，便于对比多级缓存与韧性保护收益 |
+| RocketMQ（可选 `--profile rocketmq`） | `apache/rocketmq:5.3.2`：`rocketmq-namesrv`（`0.5 CPU / 256MB`，JVM `128m`）+ `rocketmq-broker`（`1.0 CPU / 768MB`，JVM `256m`） | 仅在 `STATS_ROCKETMQ_ENABLED=true` 预设（如 `default`、`mq-fault-drill`）下启动并预创建 `campaign-link-click-stats` Topic |
 | 数据集规模 | 1 个 `ACTIVE` 活动 + 1,000 条 `ACTIVE` 渠道短链（轮换 `douyin` / `wechat` / `weibo` / `xiaohongshu`） | 由 `scripts/bench/seed.py` 自动造数，并在 `seed_meta.json` 的 `hotLinks` 默认记录前 100 条热点短链 ID 与短码（可通过 `--hot-meta-count` 调整，上限为 `--count`） |
 | 热点定义 | 前 `HOT_COUNT=2` 条短码作为爆款热点 | 固定热点集中度 |
 | 压测客户端 | `wrk`，默认 `-t4 -c100`，预热 `10s`，正式采样 `30s` | 带 `--latency` 采集 P50 / P75 / P90 / P99 |
-| 存储与缓存指标 | MySQL `Questions` / `Com_select` / `Com_insert` 增量 ÷ 时长；Redis `total_commands_processed` 增量 ÷ 时长；Actuator Micrometer 缓存、韧性防护、异步统计/MQ 管线、HeavyKeeper 热点探测与风控封禁计数器增量；`GET /api/campaigns/{id}/stats` 增量与 `GET /api/hotkeys` 快照 | 区分 MySQL 读/写负载并量化 L1/L2 命中率、Singleflight 合并、分布式锁、三级降级、RocketMQ 削峰、HeavyKeeper Top-K 精度与风控零泄漏拦截效果 |
+| 存储与缓存指标 | MySQL `Questions` / `Com_select` / `Com_insert` 增量 ÷ 时长；Redis `total_commands_processed` 增量 ÷ 时长；Actuator Micrometer 缓存、韧性防护与异步统计/MQ 管线计数器增量；`GET /api/campaigns/{id}/stats` 增量 | 区分 MySQL 读/写负载并量化 L1/L2 命中率、Singleflight 合并、布隆过滤器、Resilience4j 熔断、二态过载保护与 RocketMQ 削峰效果 |
 
 ---
 
@@ -42,36 +40,36 @@
      - **主模式**（提供 `--meta-file bench-results/seed_meta.json` 时）：严格校验 `hotLinks` 必须完整覆盖 `codes.txt` 前 `HOT_COUNT` 条短码（不完整或不匹配时立即快速失败，避免静默部分失效），随后对前 `HOT_COUNT` 条热点短链发送 `PATCH /api/tracking-links/{id}/status`（请求体 `{"status":"ACTIVE"}`），利用写事务 `AFTER_COMMIT` 监听器同时精确清除 L2 Redis 与本机 L1 Caffeine，且保持短链 `ACTIVE` 状态不引入 `410` 错误；
      - **兜底模式**（未传 `--meta-file` 时）：通过 `redis-cli DEL cl:route:{code...}` 直接删除 L2 Redis 热点键。
 
-5. **`redis-outage`（Experiment 4：Redis 故障演练 / 熔断与陈旧兜底，[`scripts/bench/redis_outage.lua`](../../scripts/bench/redis_outage.lua)）**
+5. **`redis-outage`（Redis 故障演练 / 熔断与陈旧兜底，[`scripts/bench/redis_outage.lua`](../../scripts/bench/redis_outage.lua)）**
    - **混合冷热流量拆分**：默认将前 `HOT_COUNT=50` 条合法短码划为预热热集（占 `HOT_RATIO=80%` 流量），其余长尾合法短码占 `15%` 流量，合成不存在随机短码（`zzMiss` + 6 位 Base62）占 `MISS_RATIO=5%` 流量。
    - **定向预热阶段**：正式采样前在 Redis 健康时，**仅**对前 `HOT_COUNT` 条热点短码发送预热请求，确保热集进入 L1 Caffeine 而长尾冷链在 L1 中保持真正未命中状态。
    - **三阶段故障注入窗口**（仅在正式采样期间注入，推荐 `--duration >= 35`s，若 `--duration` 较短则自动优雅缩放，并注册 `EXIT/INT/TERM` 安全 `trap` 保证异常退出时必然执行 `docker unpause`）：
      1. **Phase 1（健康基线，前 `--fault-delay` 秒，默认 `5s`）**：Redis 正常，熔断器处于 `CLOSED` 态，热链直接 `FRESH_HIT` 返回 `302`；
-     2. **Phase 2（Redis 冻结故障期，`docker pause redis` 持续 `--fault-duration` 秒，默认 `15s`）**：冷链与不存在短码触发 Lettuce `100ms` 命令超时并快速打穿连续失败阈值，推动 `RedisCircuitBreaker` 由 `CLOSED -> OPEN`，后续 Redis 访问以 ~0ms 短路（`short_circuited` / `circuit_open`）；预热热链跨过逻辑 TTL 后以 L1 `STALE_HIT` 持续零等待返回 `302` 且后台刷新因熔断打开被跳过（`skipped_circuit_open`）；L1 未命中的冷链与不存在短码进入 `RouteDbBacksourceLimiter` 有界回源（许可内返回 `302`/`404`，超限时返回受控 `503` 快速降级，与非预期 `5xx`/socket 错误独立统计）；
+     2. **Phase 2（Redis 冻结故障期，`docker pause redis` 持续 `--fault-duration` 秒，默认 `15s`）**：冷链与不存在短码触发 Lettuce `100ms` 命令超时并达到连续失败阈值，推动 `RedisCircuitBreaker` 由 `CLOSED -> OPEN`，后续 Redis 访问直接短路（`short_circuited` / `circuit_open`）；预热热链跨过逻辑 TTL 后以 L1 `STALE_HIT` 继续返回 `302` 且后台刷新因熔断打开被跳过（`skipped_circuit_open`）；L1 未命中的冷链与不存在短码进入 `RouteDbBacksourceLimiter` 有界回源（许可内返回 `302`/`404`，超限时返回受控 `503` 快速降级，与非预期 `5xx`/socket 错误独立统计）；
      3. **Phase 3（故障恢复窗口，`docker unpause redis` 后至采样结束）**：熔断冷却期（`openDuration`）到期后进入 `HALF_OPEN` 有界探测，探测成功后自动恢复 `CLOSED` 态自愈。
 
-6. **`mq-outage`（Experiment 6：RocketMQ Broker 故障演练 / 三级降级与自动自愈，复用 [`scripts/bench/uniform.lua`](../../scripts/bench/uniform.lua)）**
+6. **`mq-outage`（RocketMQ Broker 故障演练 / 二态过载保护与自动自愈，复用 [`scripts/bench/uniform.lua`](../../scripts/bench/uniform.lua)）**
    - **均匀持续流量**：在全部 1,000 条合法短码上持续发送 `GET /r/{shortCode}` 请求，预期状态码全部为 `302`（任何 `404 / 410 / 503 / 5xx / socket` 错误均计入 `Unexpected Errors`）。
    - **三阶段 Broker 故障注入窗口**（要求 `STATS_ROCKETMQ_ENABLED=true`，推荐使用 `mq-fault-drill` 预设与 `--duration 40`、`--fault-delay 5`、`--fault-duration 15`，并注册 `EXIT/INT/TERM` 安全 `trap` 保证异常退出时必然执行 `docker unpause`）：
-     1. **Phase 1（健康基线，前 `--fault-delay` 秒，默认 `5s`）**：RocketMQ Broker 正常，统计链路运行在 `LEVEL_0`，批次正常发送并消费落库；
-     2. **Phase 2（Broker 冻结故障期，`docker pause rocketmq-broker` 持续 `--fault-duration` 秒，默认 `15s`）**：异步生产者发送超时失败达到 `consecutiveFailuresToLevel2`（默认 `3` 次）后立即触发 `StatsDegradationController` 切入 `LEVEL_2` 故障保护，在热路径入口零对象分配短路弃数以保护 302 延迟与队列安全；冷却到期后步降至 `LEVEL_1` 半开探测（跳过 UA 解析、保留 100% 精确 PV 并按确定性步长保留 10% 渠道归因）；
-     3. **Phase 3（故障恢复窗口，`docker unpause rocketmq-broker` 后至采样结束，外加最长 10s 追平窗）**：Broker 解冻后半开探测发送成功，连续失败清零，降级控制器经滞回冷却自动恢复 `LEVEL_0 (0)`，消费者恢复正常幂等落库。
+     1. **Phase 1（健康基线，前 `--fault-delay` 秒，默认 `5s`）**：RocketMQ Broker 正常，统计链路运行在 `NORMAL (0)`，批次正常发送并消费落库；
+     2. **Phase 2（Broker 冻结故障期，`docker pause rocketmq-broker` 持续 `--fault-duration` 秒，默认 `15s`）**：异步生产者发送超时失败达到 `consecutiveFailuresToShed`（默认 `3` 次）后触发 `StatsDegradationController` 切入 `SHEDDING (1)` 过载保护，在入口丢弃统计事件以保护 302 跳转延迟；
+     3. **Phase 3（故障恢复窗口，`docker unpause rocketmq-broker` 后至采样结束，外加最长 10s 追平窗）**：Broker 解冻且冷却到期后探测发送成功，连续失败清零，控制器自动恢复 `NORMAL (0)`，消费者恢复正常幂等落库。
 
 7. **`zipf`（Zipf 长尾偏斜分布，[`scripts/bench/zipf.lua`](../../scripts/bench/zipf.lua)）**
-   - 对全部 1,000 条合法短码预计算精确离散 Zipf（默认 $s=1.2$）累积分布函数（CDF），头部热点高度集中而长尾短码持续被采样，预期状态码全部为 `302`。用于验证 HeavyKeeper 固定内存 Top-K 探测精度、半衰期衰减与四态滞回自动晋升（`COLD / HOT_L1 / COOLING`）。
+   - 对全部 1,000 条合法短码预计算精确离散 Zipf（默认 $s=1.2$）累积分布函数（CDF），头部热点高度集中而长尾短码持续被采样，预期状态码全部为 `302`，用于模拟真实营销活动的长尾流量分布。
 
-8. **`ban-purge`（Experiment 5：在线风控紧急封禁与零泄漏强制清理演练，[`scripts/bench/ban_purge.lua`](../../scripts/bench/ban_purge.lua)）**
-   - 持续高频压测活动 `1` 的前 `HOT_COUNT=2` 条爆款短码；预热期先将其自动晋升至 `HOT_L1`（`120s` 延长逻辑 TTL）；
-   - 正式采样第 `--fault-delay` 秒（`v0.5.0` 官方演练采用 `10s`）在线高并发冲击下实时调用 `POST /api/campaigns/{id}/block`，随后立即发起 100 次串行零泄漏审计探针；
-   - 校验封禁前 `302` 与封禁后 `410` 均正常计数且 `Unexpected Errors == 0`，100 次探针 `100/100` 返回 `410 Gone`（`0` 次 `302` 泄漏），本地封禁闸门 O(1) 短路零穿透后端存储，以及被封短码立即驱逐并抑制在 `COLD` 态。
+8. **`ban-purge`（在线活动封禁与缓存失效演练，[`scripts/bench/ban_purge.lua`](../../scripts/bench/ban_purge.lua)）**
+   - 持续高频压测活动 `1` 的前 `HOT_COUNT=2` 条热点短码；预热期将其载入 L1/L2 路由缓存；
+   - 正式采样第 `--fault-delay` 秒（推荐 `10s`）在线高并发冲击下实时调用 `POST /api/campaigns/{id}/block`，随后立即发起 100 次串行探针校验；
+   - 校验封禁前 `302` 与封禁后 `410` 均正常计数且 `Unexpected Errors == 0`，100 次封禁后探针全部返回 `410 Gone`（`0` 次 `302` 泄漏）。
 
 工作流内置场景预设（`scenario` 输入项）：
 - `baseline`：依次运行 `uniform,hotkey,penetration`
-- `all`：依次运行 `uniform,hotkey,penetration,breakdown`（保持与 `v0.2.0` 完全向后兼容）
-- `zipf`：运行 Zipf（$s=1.2$）偏斜负载压测，观测 HeavyKeeper 探测与滞回自动晋升
-- `redis-outage`：运行 Experiment 4 Redis 故障演练（支持可选输入 `fault_delay_seconds` 默认 `5`、`fault_duration_seconds` 默认 `15`）
-- `ban-purge`：运行 Experiment 5 在线风控封禁与缓存/热点强制清理演练（支持可选输入 `fault_delay_seconds`，推荐 `10`）
-- `mq-outage`：运行 Experiment 6 RocketMQ Broker 故障演练（需配合 `mq-fault-drill` 或 `default` 预设，支持 `fault_delay_seconds` / `fault_duration_seconds`）
+- `all`：依次运行 `uniform,hotkey,penetration,breakdown`
+- `zipf`：运行 Zipf（$s=1.2$）偏斜负载压测
+- `redis-outage`：运行 Redis 故障演练（支持可选输入 `fault_delay_seconds` 默认 `5`、`fault_duration_seconds` 默认 `15`）
+- `ban-purge`：运行在线活动封禁与缓存失效演练（支持可选输入 `fault_delay_seconds`，推荐 `10`）
+- `mq-outage`：运行 RocketMQ Broker 故障演练（需配合 `mq-fault-drill` 或 `default` 预设，支持 `fault_delay_seconds` / `fault_duration_seconds`）
 - 也可单独选择 `uniform`、`hotkey`、`penetration` 或 `breakdown`
 
 ---
@@ -80,54 +78,50 @@
 
 ### 1. `cache_profile` 预设矩阵
 
-[`benchmark.yml`](../../.github/workflows/benchmark.yml) 提供 `cache_profile` 选项，用于在同一镜像上隔离验证 `v0.2.0`（L1/L2/Singleflight/分布式锁）、`v0.3.0`（布隆过滤器、L1 逻辑过期、Redis 熔断与 MySQL 回源限流）、`v0.4.0`（异步点击聚合、三级降级与 RocketMQ 削峰解耦）以及 `v0.5.0`（HeavyKeeper 热点探测/自动晋升与版本化风控紧急封禁）的增量收益（旧版本镜像会忽略未知环境变量，保持向后兼容）：
+[`benchmark.yml`](../../.github/workflows/benchmark.yml) 提供 `cache_profile` 选项，用于在同一镜像上对比多级缓存、韧性保护与异步统计管线的不同组合（历史旧版本镜像会忽略未知环境变量）：
 
 | `cache_profile` | 关键覆盖变量（其余沿用 `docker-compose.bench.yaml` 默认值） | 实验对照目的 |
 | --- | --- | --- |
-| `default` | `L1=true`、`L2=true`、`SF=true`、`LOCK=true`、`BLOOM=true`、`L1_LOGICAL_EXPIRE=true`、`REDIS_CB=true`、`DB_LIMITER=true`、`STATS_ASYNC=true`、`STATS_ROCKETMQ=true`、`STATS_DEGRADATION=true`（`v0.5.0+` 同时默认开启 `HOTKEY_ENABLED=true`、`HOTKEY_PROMOTION_ENABLED=true`、`RISK_BAN_SYNC_ON_STARTUP=true`） | 完整默认配置（全防护 + 异步统计 + RocketMQ + 三级降级 + 热点探测晋升 + 风控封禁闸门全开；旧镜像自动忽略新变量） |
-| `sync-stats` | 缓存/韧性全开，覆盖 `STATS_ASYNC_ENABLED=false`、`STATS_ROCKETMQ_ENABLED=false` | `v0.4.0` 同镜像 A/B 基线：关闭异步统计与 RocketMQ，退回同步 `click_event INSERT` |
-| `async-direct` | 缓存/韧性全开，覆盖 `STATS_ASYNC_ENABLED=true`、`STATS_ROCKETMQ_ENABLED=false` | `v0.4.0` 同镜像 A/B 对照：开启 JVM 异步聚合与三级降级，但关闭 RocketMQ 直连 MySQL 批量 UPSERT |
-| `mq-fault-drill` | `default` 基础上覆盖 `STATS_ASYNC_FLUSH_INTERVAL=500ms`、`STATS_ROCKETMQ_SEND_TIMEOUT=1000ms`、`STATS_DEGRADATION_CONSECUTIVE_FAILURES_TO_LEVEL2=3`、`STATS_DEGRADATION_FAILURE_COOLDOWN=5s`、`STATS_DEGRADATION_RECOVERY_COOLDOWN=3s` | `v0.4.0` Experiment 6（`mq-outage`）确定性故障演练调优：确保单次 40s 压测完整观测 `LEVEL_0 -> LEVEL_2 -> LEVEL_1 (10% 采样探测) -> LEVEL_0` 自愈闭环 |
-| `l2-only` | `CACHE_L1_ENABLED=false`、`CACHE_L2_ENABLED=true`、`SINGLEFLIGHT_ENABLED=false`、`CACHE_LOCK_ENABLED=false` | 纯 L2 Redis 缓存（无 L1、无并发保护），衡量单层 Redis 缓存收益与击穿风险 |
-| `l2-protected` | `CACHE_L1_ENABLED=false`、`CACHE_L2_ENABLED=true`、`SINGLEFLIGHT_ENABLED=true`、`CACHE_LOCK_ENABLED=true` | L2 Redis + Singleflight + 分布式锁（关闭 L1），隔离量化防击穿保护效果 |
-| `l1-l2-unprotected` | `CACHE_L1_ENABLED=true`、`CACHE_L2_ENABLED=true`、`SINGLEFLIGHT_ENABLED=false`、`CACHE_LOCK_ENABLED=false` | L1 + L2 多级缓存但关闭 Singleflight 与分布式锁，对比击穿波次下的并发回源放大 |
-| `mysql-only` | `CACHE_L1_ENABLED=false`、`CACHE_L2_ENABLED=false`、`SINGLEFLIGHT_ENABLED=false`、`CACHE_LOCK_ENABLED=false`、`CACHE_BLOOM_ENABLED=false`（Bloom=OFF）、`CACHE_DB_BACKSOURCE_LIMITER_ENABLED=false`（DB Limiter=OFF） | 关闭全部缓存、布隆过滤器、并发锁与 DB 回源限流开关，复现纯 MySQL 回源基线 |
-| `bloom-off` | 默认全开，仅覆盖 `CACHE_BLOOM_ENABLED=false` | `v0.3.0` A/B 对照：在 `penetration` 场景下隔离量化 Redis BitMap 布隆过滤器防穿透收益 |
-| `logical-expire-off` | 默认全开，仅覆盖 `CACHE_L1_LOGICAL_EXPIRE_ENABLED=false` | `v0.3.0` A/B 对照：在 `uniform -c 300` 场景下隔离量化 L1 逻辑过期与异步刷新对 P99 尾延迟毛刺的平滑效果 |
-| `fault-drill` | 默认全开，叠加 `CACHE_L1_TTL_SECONDS=5`、`CACHE_L1_LOGICAL_TTL_JITTER_SECONDS=0`、`CACHE_L1_STALE_TTL_SECONDS=300`、`CACHE_REDIS_CB_OPEN_DURATION=5s`、`CACHE_DB_BACKSOURCE_LIMITER_MAX_CONCURRENT=10`、`CACHE_DB_BACKSOURCE_LIMITER_ACQUIRE_TIMEOUT=20ms` | `v0.3.0` Experiment 4（`redis-outage`）确定性故障演练调优：确保单次 35s–40s 压测完整观测 `CLOSED -> OPEN -> HALF_OPEN -> CLOSED`、L1 `STALE_HIT` 兜底与回源限流受控 `503` |
+| `default` | `L1=true`、`L2=true`、`SF=true`、`BLOOM=true`、`L1_LOGICAL_EXPIRE=true`、`REDIS_CB=true`、`DB_LIMITER=true`、`STATS_ASYNC=true`、`STATS_ROCKETMQ=true`、`STATS_DEGRADATION=true`、`CACHE_INVALIDATION_PUBSUB_ENABLED=true` | 完整默认配置（L1/L2 + Singleflight + 布隆过滤器 + Resilience4j 熔断 + DB 信号量 + RocketMQ 异步统计 + 二态过载保护 + Pub/Sub 失效） |
+| `sync-stats` | 缓存/韧性全开，覆盖 `STATS_ASYNC_ENABLED=false`、`STATS_ROCKETMQ_ENABLED=false` | 同镜像同步基线：关闭异步统计与 RocketMQ，退回同步 `click_event INSERT` |
+| `async-direct` | 缓存/韧性全开，覆盖 `STATS_ASYNC_ENABLED=true`、`STATS_ROCKETMQ_ENABLED=false` | 同镜像对照：开启 JVM 异步聚合与二态过载保护，但关闭 RocketMQ 直连 MySQL 批量 UPSERT |
+| `mq-fault-drill` | `default` 基础上覆盖 `STATS_ASYNC_FLUSH_INTERVAL=500ms`、`STATS_ROCKETMQ_SEND_TIMEOUT=1000ms`、`STATS_DEGRADATION_CONSECUTIVE_FAILURES_TO_SHED=3`、`STATS_DEGRADATION_FAILURE_COOLDOWN=5s`、`STATS_DEGRADATION_RECOVERY_COOLDOWN=3s` | `mq-outage` 故障演练调优：确保单次 40s 压测完整观测 `NORMAL (0) -> SHEDDING (1) -> NORMAL (0)` 自愈闭环 |
+| `l2-only` | `CACHE_L1_ENABLED=false`、`CACHE_L2_ENABLED=true`、`SINGLEFLIGHT_ENABLED=false` | 纯 L2 Redis 缓存（无 L1、无 Singleflight），衡量单层 Redis 缓存收益与击穿风险 |
+| `l2-protected` | `CACHE_L1_ENABLED=false`、`CACHE_L2_ENABLED=true`、`SINGLEFLIGHT_ENABLED=true` | L2 Redis + Singleflight（关闭 L1），隔离量化防击穿保护效果 |
+| `l1-l2-unprotected` | `CACHE_L1_ENABLED=true`、`CACHE_L2_ENABLED=true`、`SINGLEFLIGHT_ENABLED=false` | L1 + L2 多级缓存但关闭 Singleflight，对比击穿波次下的并发回源放大 |
+| `mysql-only` | `CACHE_L1_ENABLED=false`、`CACHE_L2_ENABLED=false`、`SINGLEFLIGHT_ENABLED=false`、`CACHE_BLOOM_ENABLED=false`、`CACHE_DB_BACKSOURCE_LIMITER_ENABLED=false` | 关闭全部缓存、布隆过滤器、Singleflight 与 DB 回源限流开关，复现纯 MySQL 回源基线 |
+| `bloom-off` | 默认全开，仅覆盖 `CACHE_BLOOM_ENABLED=false` | A/B 对照：在 `penetration` 场景下隔离量化 Redis BitMap 布隆过滤器防穿透收益 |
+| `logical-expire-off` | 默认全开，仅覆盖 `CACHE_L1_LOGICAL_EXPIRE_ENABLED=false` | A/B 对照：在 `uniform -c 300` 场景下隔离量化 L1 逻辑过期与异步刷新对 P99 尾延迟毛刺的平滑效果 |
+| `fault-drill` | 默认全开，叠加 `CACHE_L1_TTL_SECONDS=5`、`CACHE_L1_LOGICAL_TTL_JITTER_SECONDS=0`、`CACHE_L1_STALE_TTL_SECONDS=300`、`CACHE_REDIS_CB_OPEN_DURATION=5s`、`CACHE_DB_BACKSOURCE_LIMITER_MAX_CONCURRENT=10`、`CACHE_DB_BACKSOURCE_LIMITER_ACQUIRE_TIMEOUT=20ms` | `redis-outage` 故障演练调优：确保单次 35s–40s 压测完整观测 `CLOSED -> OPEN -> HALF_OPEN -> CLOSED`、L1 `STALE_HIT` 兜底与回源限流受控 `503` |
 
-### 2. MySQL 读/写拆解、Cache 遥测与 `v0.3.0` / `v0.4.0` / `v0.5.0` 韧性、异步与热点风控遥测
+### 2. 遥测指标与演练诊断表
 
-`run_bench.sh` 在 `summary.md` 中输出五类诊断信息（旧镜像未暴露 `/actuator/metrics` 或缺少新指标/标签时均优雅降级为 `N/A`，绝不中断压测）：
+`run_bench.sh` 在 `summary.md` 中输出四类诊断信息（旧镜像未暴露 `/actuator/metrics` 或缺少部分指标时优雅降级为 `N/A`，不中断压测）：
 
 1. **吞吐、延迟与 MySQL 读/写拆解（`HTTP 503` 与 `MySQL SELECT/s` vs `MySQL INSERT/s`）**
-   - 吞吐主表在 `HTTP 302` / `HTTP 404` 旁独立拆出 **`HTTP 503`**（受控回源限流降级计数），将受控 `503` 与非预期 `5xx`/socket 异常清晰分离；在 `penetration` 与 `redis-outage` 混合场景下，按请求类别拆分 `VALID_302` / `VALID_404` / `VALID_503` 与 `MISSING_404` / `MISSING_302` / `MISSING_503`，仅将 `MISSING_404` 视为预期 `404`（并在 `redis-outage` 中将 `VALID_503`/`MISSING_503` 视为受控限流降级），任何命中合法短链却返回 `404`（`VALID_404`）或不存在短码返回 `302`（`MISSING_302`）均计入 `Unexpected Errors`。
-   - 除总 `Questions`（`MySQL QPS`）外，同时采集 `Com_select` 与 `Com_insert` 增量速率，直观识别路由业务读库放大与 `click_event` 同步写库瓶颈。
-2. **Cache & Coalescing Telemetry（向后兼容 `v0.2.0` 遥测表）**
-   - **L1（Caffeine）**：`campaignlink.cache.l1.requests`（`result:hit` / `stale_hit` / `miss` / `bypass`）及 `L1 Hit Rate`（`v0.3.0+` 按 `(fresh + stale) / (fresh + stale + miss)` 计算；旧 `v0.2.0` 镜像缺少 `stale_hit` 时自动回退为 `fresh / (fresh + miss)`）；
+   - 吞吐主表在 `HTTP 302` / `HTTP 404` 旁独立拆出 **`HTTP 503`**（受控回源限流降级计数），将受控 `503` 与非预期 `5xx`/socket 异常清晰分离；在 `penetration` 与 `redis-outage` 混合场景下，按请求类别拆分 `VALID_302` / `VALID_404` / `VALID_503` 与 `MISSING_404` / `MISSING_302` / `MISSING_503`，任何命中合法短链却返回 `404`（`VALID_404`）或不存在短码返回 `302`（`MISSING_302`）均计入 `Unexpected Errors`。
+   - 除总 `Questions`（`MySQL QPS`）外，同时采集 `Com_select` 与 `Com_insert` 增量速率，识别路由读库放大与同步写库瓶颈。
+2. **Cache & Coalescing Telemetry**
+   - **L1（Caffeine）**：`campaignlink.cache.l1.requests`（`result:hit` / `stale_hit` / `miss` / `bypass`）及 `L1 Hit Rate`（按 `(fresh + stale) / (fresh + stale + miss)` 计算）；
    - **L2（Redis）**：`campaignlink.cache.l2.requests`（`result:hit` / `miss` / `bypass` / `error`）及 `L2 Hit Rate`；
    - **Singleflight**：`campaignlink.cache.singleflight.requests`（`result:leader` / `coalesced` / `bypass`）；
-   - **分布式锁**：`campaignlink.cache.lock.acquire.requests`（`result:acquired` / `contended` / `bypass` / `error`）与 `campaignlink.cache.lock.fallback`；
-   - **Invalidation Waves**：`breakdown` 场景在测量窗口内完成的热点失效波次，区分完整波次与部分成功波次（`full / partial`，存在失败波次时附加 `/ failed`；其他场景显示 `-`）。
-3. **`v0.3.0` Resilience & Protection Telemetry（新增韧性防护汇总表）**
+   - **Invalidation Waves**：`breakdown` 场景在测量窗口内完成的热点失效波次（`full / partial`，存在失败波次时附加 `/ failed`；其他场景显示 `-`）。
+3. **Resilience & Protection Telemetry**
    - **L1 逻辑过期与后台异步刷新**：`campaignlink.cache.l1.requests`（`hit` / `stale_hit` / `miss` / `bypass`）与 `campaignlink.cache.l1.refresh.requests`（`success` / `evicted` / `coalesced` / `skipped_circuit_open` / `rejected_queue_full` / `failed`）；
    - **布隆过滤器**：`campaignlink.cache.bloom.requests`（`passed` / `rejected` / `bypass` / `not_ready` / `circuit_open` / `error`）；
-   - **Redis 熔断器**：
+   - **Resilience4j Redis 熔断器**：
      - 许可决策计数 `campaignlink.cache.redis.circuit_breaker.calls`（`outcome:permitted` / `probe_permitted` / `short_circuited` / `bypass`）；
      - 状态转换计数 `campaignlink.cache.redis.circuit_breaker.transitions`（`from:closed&to:open`、`from:open&to:half_open`、`from:half_open&to:closed`、`from:half_open&to:open`）；
      - 场景结束瞬时状态 Gauge `campaignlink.cache.redis.circuit_breaker.state`（`0=CLOSED`、`1=HALF_OPEN`、`2=OPEN`）；
    - **MySQL 回源并发限流器**：`campaignlink.cache.db_backsource.requests`（`result:acquired` / `rejected` / `interrupted` / `bypass`）；
-   - **Fault Injection Timeline (`redis-outage`)**：运行 `redis-outage` 时额外记录 Redis 容器 ID、生效延迟/冻结/恢复窗口、`docker pause` / `docker unpause` 精确 UTC 时间戳及 `State.Paused` 状态校验结果（`PASSED` / `FAILED`）；若暂停/恢复失败或未完整落在采样窗口内，在保留安全 `unpause` 清理与诊断报告后返回非零退出码。
-4. **`v0.4.0` Async Stats & RocketMQ Pipeline Telemetry（新增异步统计与 MQ 管线汇总表）**
-   - **有界异步聚合与刷盘**：`campaignlink.stats.async.events`（`enqueued` / `dropped_queue_full` / `dropped_degraded` / `dropped_shutdown`）、`campaignlink.stats.async.flushes`（`success` / `failed`）与 `campaignlink.stats.async.queue.size`；
-   - **三级动态降级**：`campaignlink.stats.degradation.transitions`（汇总升级至 `level_1` / `level_2` 与恢复至 `level_0` 次数）、场景结束瞬时水位 Gauge `campaignlink.stats.degradation.level`（`0=LEVEL_0`、`1=LEVEL_1`、`2=LEVEL_2`）以及 `campaignlink.stats.degradation.level1.events`（`channel_mode:sampled` / `unsampled`）；
+   - **Fault Injection Timeline (`redis-outage`)**：运行 `redis-outage` 时记录 Redis 容器 ID、暂停/恢复精确 UTC 时间戳及 `State.Paused` 状态校验结果（`PASSED` / `FAILED`）。
+4. **Async Stats & RocketMQ Pipeline Telemetry（含 `mq-outage` 与 `ban-purge` 演练时间线）**
+   - **有界异步聚合与刷盘**：`campaignlink.stats.async.events`（`enqueued` / `dropped_queue_full` / `dropped_degraded` / `dropped_shutdown` / `dropped_malformed`）、`campaignlink.stats.async.flushes`（`success` / `failed`）与 `campaignlink.stats.async.queue.size`；
+   - **二态过载保护**：`campaignlink.stats.degradation.transitions`（`to:shedding` / `to:normal`）与场景结束瞬时状态 Gauge `campaignlink.stats.degradation.level`（`0=NORMAL`、`1=SHEDDING`）；
    - **RocketMQ 生产与消费**：`campaignlink.stats.mq.produce`（`success` / `failed`）与 `campaignlink.stats.mq.consume`（`applied` / `duplicate` / `empty` / `retry` / `malformed`）；
    - **批次幂等落库与统计接口核对**：`campaignlink.stats.batch.persist`（`applied` / `duplicate` / `empty`）、`campaignlink.stats.batch.clicks.persisted` 与采样前后 `GET /api/campaigns/{id}/stats` 增量（`Campaign Stats Delta`）；
-   - **Fault Injection Timeline (`mq-outage`)**：运行 `mq-outage` 时记录 Broker 容器 ID、暂停/解冻精确 UTC 时间戳，并执行 7 项自动化 `Drill Validation` 校验（`Unexpected Errors == 0`、`mq_produce_failed >= 3`、`degradation_to_level2 >= 1`、`dropped_degraded > 0`、`degradation_level_end == LEVEL_0`、`mq_consume_applied > 0`、`campaign_stats_delta > 0`）。
-5. **`v0.5.0` Hotkey Detection & Risk-Control Telemetry（新增热点探测与风控封禁汇总表）**
-   - **HeavyKeeper 采样与半衰期衰减**：`campaignlink.hotkey.samples`（`enqueued` / `dropped_queue_full` / `skipped_sampling` / `dropped_shutdown`）、`campaignlink.hotkey.decays`、`campaignlink.hotkey.queue.size`、`campaignlink.hotkey.tracked.count` 与 `campaignlink.hotkey.top1.count`；
-   - **滞回状态机与 L1 热点晋升**：`campaignlink.hotkey.transitions`（`cold->hot_l1`、`hot_l1->cooling`、`cooling->hot_l1`、`cooling->cold`）、`campaignlink.hotkey.active.count`、`campaignlink.hotkey.cooling.count`、`campaignlink.hotkey.l1.promotions` 及场景结束瞬时 `GET /api/hotkeys?limit=3` Top-3 快照；
-   - **版本化风控封禁与零泄漏审计（`ban-purge`）**：`campaignlink.risk.ban.operations`（`action:block` / `unblock`）、`campaignlink.risk.redirect.blocked`、`campaignlink.risk.ban.stale_version_rejected`、`campaignlink.risk.ban.active.count`；运行 `ban-purge` 时额外输出 `Risk-Control Ban & Purge Timeline` 并执行自动化 `Drill Validation` 校验（`ban_http_status == 200`、`ban_version >= 1`、`post_ban_probe == 100/100` `410` 且 `0` `302` 泄漏、`wrk_302 > 0`、`wrk_410 > 0`、`Unexpected Errors == 0`、`risk_redirect_blocked > 0`、`banned_codes_still_hot == 0`）。
+   - **Fault Injection Timeline (`mq-outage`)**：记录 Broker 容器 ID、暂停/解冻精确 UTC 时间戳及自动化 `Drill Validation` 校验（`Unexpected Errors == 0`、`mq_produce_failed >= 3`、`degradation_to_shedding >= 1`、`dropped_degraded > 0`、`degradation_level_end == NORMAL`、`mq_consume_applied > 0`、`campaign_stats_delta > 0`）；
+   - **Campaign Block & Purge Timeline (`ban-purge`)**：记录在线 `POST /api/campaigns/{id}/block` 耗时、100 次封禁后串行探针结果及自动化校验（`ban_http_status == 200`、`ban_version >= 1`、`post_ban_probe == 100/100` `410` 且 `0` `302` 泄漏、`wrk_302 > 0`、`wrk_410 > 0`、`Unexpected Errors == 0`）。
 
 ---
 
@@ -142,7 +136,7 @@
    - `cache_profile`：`default` / `sync-stats` / `async-direct` / `mq-fault-drill` / `l2-only` / `l2-protected` / `l1-l2-unprotected` / `mysql-only` / `bloom-off` / `logical-expire-off` / `fault-drill`（默认 `default`）；
    - `connections`（默认 `100`）、`threads`（默认 `4`）、`warmup_seconds`（默认 `10`）、`duration_seconds`（默认 `30`；`redis-outage` / `mq-outage` 推荐 `35`–`40`，`zipf` 长窗档推荐 `60`）、`link_count`（默认 `1000`）；
    - `fault_delay_seconds`（默认 `5`，`redis-outage` / `mq-outage` / `ban-purge` 生效；`ban-purge` 推荐 `10`）、`fault_duration_seconds`（默认 `15`，仅 `redis-outage` / `mq-outage` 生效）；
-3. 运行完成后，在工作流 **Summary** 页面直接查看吞吐延迟表（含 `HTTP 503` 与 MySQL 读写拆解）、**Cache & Coalescing Telemetry**、**`v0.3.0` Resilience & Protection Telemetry**、**`v0.4.0` Async Stats & RocketMQ Pipeline Telemetry**、**`v0.5.0` Hotkey Detection & Auto-Promotion Telemetry** 与故障/风控演练时间线，并可在 **Artifacts** 中下载 `benchmark-results-<image_tag>-<cache_profile>-<scenario>`（保留 30 天）。
+3. 运行完成后，在工作流 **Summary** 页面直接查看吞吐延迟表（含 `HTTP 503` 与 MySQL 读写拆解）、**Cache & Coalescing Telemetry**、**Resilience & Protection Telemetry**、**Async Stats & RocketMQ Pipeline Telemetry** 与故障/封禁演练时间线，并可在 **Artifacts** 中下载 `benchmark-results-<image_tag>-<cache_profile>-<scenario>`（保留 30 天）。
 
 ### 2. 使用 `gh` CLI 触发 `v0.2.0` A/B 对照矩阵
 

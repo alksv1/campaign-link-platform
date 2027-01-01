@@ -11,6 +11,7 @@ import com.alksv1.campaignlink.campaign.exception.CampaignNotFoundException;
 import com.alksv1.campaignlink.campaign.exception.CampaignStateConflictException;
 import com.alksv1.campaignlink.campaign.mapper.CampaignMapper;
 import com.alksv1.campaignlink.campaign.service.impl.CampaignServiceImpl;
+import com.alksv1.campaignlink.trackinglink.mapper.TrackingLinkMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -24,6 +25,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -44,17 +46,20 @@ class CampaignServiceTest {
     private CampaignMapper campaignMapper;
 
     @Mock
+    private TrackingLinkMapper trackingLinkMapper;
+
+    @Mock
     private ApplicationEventPublisher eventPublisher;
 
     private CampaignServiceImpl campaignService;
 
     @BeforeEach
     void setUp() {
-        campaignService = new CampaignServiceImpl(campaignMapper, eventPublisher, FIXED_CLOCK);
+        campaignService = new CampaignServiceImpl(campaignMapper, trackingLinkMapper, eventPublisher, FIXED_CLOCK);
     }
 
     @Test
-    void publishesCampaignUpdatedEventWhenUpdateSucceeds() {
+    void publishesCampaignUpdatedEventWithShortCodesWhenUpdateSucceeds() {
         LocalDateTime now = LocalDateTime.of(2026, 6, 15, 12, 0, 0);
         Campaign persisted = new Campaign();
         persisted.setId(10L);
@@ -65,6 +70,7 @@ class CampaignServiceTest {
 
         when(campaignMapper.updateById(any(Campaign.class))).thenReturn(1);
         when(campaignMapper.selectById(10L)).thenReturn(persisted);
+        when(trackingLinkMapper.selectShortCodesByCampaignId(10L)).thenReturn(List.of("Code0001", "Code0002"));
 
         CampaignResponse response = campaignService.update(
                 10L,
@@ -73,7 +79,7 @@ class CampaignServiceTest {
 
         assertThat(response.id()).isEqualTo(10L);
         assertThat(response.status()).isEqualTo("PAUSED");
-        verify(eventPublisher).publishEvent(new CampaignUpdatedEvent(10L));
+        verify(eventPublisher).publishEvent(new CampaignUpdatedEvent(10L, List.of("Code0001", "Code0002")));
     }
 
     @Test
@@ -86,7 +92,7 @@ class CampaignServiceTest {
                 new CampaignUpdateRequest("不存在活动", "PAUSED", null, null)
         )).isInstanceOf(CampaignNotFoundException.class);
 
-        verifyNoInteractions(eventPublisher);
+        verifyNoInteractions(trackingLinkMapper, eventPublisher);
     }
 
     @Test
@@ -105,11 +111,11 @@ class CampaignServiceTest {
                 .satisfies(ex -> assertThat(((CampaignStateConflictException) ex).getCode())
                         .isEqualTo(CampaignStateConflictException.CODE_CAMPAIGN_BLOCKED));
 
-        verifyNoInteractions(eventPublisher);
+        verifyNoInteractions(trackingLinkMapper, eventPublisher);
     }
 
     @Test
-    void publishesRiskControlEventsOnBlockAndUnblock() {
+    void publishesRiskControlEventsWithShortCodesOnBlockAndUnblock() {
         Campaign blocked = new Campaign();
         blocked.setId(30L);
         blocked.setName("风控活动");
@@ -119,11 +125,12 @@ class CampaignServiceTest {
         blocked.setBlockedAt(FIXED_NOW);
         when(campaignMapper.blockById(30L, "risk-detected", FIXED_NOW)).thenReturn(1);
         when(campaignMapper.selectById(30L)).thenReturn(blocked);
+        when(trackingLinkMapper.selectShortCodesByCampaignId(30L)).thenReturn(List.of("Risk0001"));
 
         CampaignResponse blockResp = campaignService.block(30L, new CampaignBlockRequest(" risk-detected "));
         assertThat(blockResp.status()).isEqualTo("BLOCKED");
         assertThat(blockResp.banVersion()).isEqualTo(1L);
-        verify(eventPublisher).publishEvent(new CampaignRiskControlEvent(30L, true));
+        verify(eventPublisher).publishEvent(new CampaignRiskControlEvent(30L, true, List.of("Risk0001")));
 
         Campaign unblocked = new Campaign();
         unblocked.setId(30L);
@@ -136,7 +143,7 @@ class CampaignServiceTest {
         CampaignResponse unblockResp = campaignService.unblock(30L, new CampaignUnblockRequest(null));
         assertThat(unblockResp.status()).isEqualTo("PAUSED");
         assertThat(unblockResp.banVersion()).isEqualTo(2L);
-        verify(eventPublisher).publishEvent(new CampaignRiskControlEvent(30L, false));
+        verify(eventPublisher).publishEvent(new CampaignRiskControlEvent(30L, false, List.of("Risk0001")));
     }
 
     @ParameterizedTest
@@ -146,12 +153,13 @@ class CampaignServiceTest {
     })
     void writesBlockAndUnblockTimestampsInClockZoneAtMillisecondPrecision(String zone, LocalDateTime expected) {
         Clock clock = Clock.fixed(Instant.parse("2026-06-15T16:00:00.123987Z"), ZoneId.of(zone));
-        CampaignServiceImpl service = new CampaignServiceImpl(campaignMapper, eventPublisher, clock);
+        CampaignServiceImpl service = new CampaignServiceImpl(campaignMapper, trackingLinkMapper, eventPublisher, clock);
         Campaign campaign = new Campaign();
         campaign.setId(30L);
         when(campaignMapper.selectById(30L)).thenReturn(campaign);
         when(campaignMapper.blockById(eq(30L), eq("risk"), any())).thenReturn(1);
         when(campaignMapper.unblockById(eq(30L), eq("PAUSED"), any())).thenReturn(1);
+        when(trackingLinkMapper.selectShortCodesByCampaignId(30L)).thenReturn(List.of());
 
         service.block(30L, new CampaignBlockRequest("risk"));
         service.unblock(30L, new CampaignUnblockRequest(null));

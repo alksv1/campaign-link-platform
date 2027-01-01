@@ -3,7 +3,6 @@ package com.alksv1.campaignlink.redirect.cache;
 import com.alksv1.campaignlink.campaign.event.CampaignRiskControlEvent;
 import com.alksv1.campaignlink.campaign.event.CampaignUpdatedEvent;
 import com.alksv1.campaignlink.trackinglink.event.TrackingLinkStatusUpdatedEvent;
-import com.alksv1.campaignlink.trackinglink.service.TrackingLinkService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -15,26 +14,23 @@ import java.util.Objects;
 
 /**
  * 路由缓存主动失效监听器（{@link TransactionPhase#AFTER_COMMIT}）：
- * 按「删 L2 Redis -> 删本机 L1 Caffeine -> Redis Pub/Sub 广播对等实例 L1 失效」顺序执行，
- * 任一步骤异常均记录告警并继续后续步骤，确保不破坏已提交的写事务响应。
+ * 直接使用领域事件中事务内预查的短码列表，按「删 L2 Redis -> 删本机 L1 Caffeine -> Redis Pub/Sub 广播对等实例 L1 失效」顺序执行，
+ * 不在提交回调中访问数据库，任一步骤异常均记录告警并继续后续步骤，确保不破坏已提交的写事务响应。
  */
 @Component
 public class RouteCacheInvalidationListener {
 
     private static final Logger log = LoggerFactory.getLogger(RouteCacheInvalidationListener.class);
 
-    private final TrackingLinkService trackingLinkService;
     private final RedisRouteCache redisRouteCache;
     private final LocalRouteCache localRouteCache;
     private final RouteCacheInvalidationBroadcaster invalidationBroadcaster;
 
     public RouteCacheInvalidationListener(
-            TrackingLinkService trackingLinkService,
             RedisRouteCache redisRouteCache,
             LocalRouteCache localRouteCache,
             RouteCacheInvalidationBroadcaster invalidationBroadcaster
     ) {
-        this.trackingLinkService = Objects.requireNonNull(trackingLinkService, "trackingLinkService must not be null");
         this.redisRouteCache = Objects.requireNonNull(redisRouteCache, "redisRouteCache must not be null");
         this.localRouteCache = Objects.requireNonNull(localRouteCache, "localRouteCache must not be null");
         this.invalidationBroadcaster = Objects.requireNonNull(
@@ -77,7 +73,7 @@ public class RouteCacheInvalidationListener {
         if (event == null) {
             return;
         }
-        evictCampaignShortCodes(event.campaignId(), "campaign_updated");
+        evictCampaignShortCodes(event.campaignId(), event.shortCodes(), "campaign_updated");
     }
 
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
@@ -85,22 +81,14 @@ public class RouteCacheInvalidationListener {
         if (event == null) {
             return;
         }
-        evictCampaignShortCodes(event.campaignId(), event.blocked() ? "campaign_blocked" : "campaign_unblocked");
+        evictCampaignShortCodes(
+                event.campaignId(),
+                event.shortCodes(),
+                event.blocked() ? "campaign_blocked" : "campaign_unblocked"
+        );
     }
 
-    private void evictCampaignShortCodes(long campaignId, String trigger) {
-        List<String> shortCodes;
-        try {
-            shortCodes = trackingLinkService.listShortCodesByCampaignId(campaignId);
-        } catch (RuntimeException exception) {
-            log.warn(
-                    "活动变更后查询短码列表失败，已跳过路由缓存失效: campaignId={}, trigger={}",
-                    campaignId,
-                    trigger,
-                    exception
-            );
-            return;
-        }
+    private void evictCampaignShortCodes(long campaignId, List<String> shortCodes, String trigger) {
         if (shortCodes == null || shortCodes.isEmpty()) {
             return;
         }

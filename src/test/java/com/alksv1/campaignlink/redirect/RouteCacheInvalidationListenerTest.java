@@ -7,7 +7,6 @@ import com.alksv1.campaignlink.redirect.cache.RedisRouteCache;
 import com.alksv1.campaignlink.redirect.cache.RouteCacheInvalidationBroadcaster;
 import com.alksv1.campaignlink.redirect.cache.RouteCacheInvalidationListener;
 import com.alksv1.campaignlink.trackinglink.event.TrackingLinkStatusUpdatedEvent;
-import com.alksv1.campaignlink.trackinglink.service.TrackingLinkService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -22,13 +21,9 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
-import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
 class RouteCacheInvalidationListenerTest {
-
-    @Mock
-    private TrackingLinkService trackingLinkService;
 
     @Mock
     private RedisRouteCache redisRouteCache;
@@ -44,7 +39,6 @@ class RouteCacheInvalidationListenerTest {
     @BeforeEach
     void setUp() {
         listener = new RouteCacheInvalidationListener(
-                trackingLinkService,
                 redisRouteCache,
                 localRouteCache,
                 invalidationBroadcaster
@@ -59,17 +53,14 @@ class RouteCacheInvalidationListenerTest {
         order.verify(redisRouteCache).evict("AbCd1234");
         order.verify(localRouteCache).evict("AbCd1234");
         order.verify(invalidationBroadcaster).publish(List.of("AbCd1234"));
-        verifyNoInteractions(trackingLinkService);
     }
 
     @Test
     void evictsAllShortCodesFromL2ThenL1ThenBroadcastsWhenCampaignUpdated() {
         List<String> shortCodes = List.of("Code0001", "Code0002");
-        when(trackingLinkService.listShortCodesByCampaignId(42L)).thenReturn(shortCodes);
 
-        listener.onCampaignUpdated(new CampaignUpdatedEvent(42L));
+        listener.onCampaignUpdated(new CampaignUpdatedEvent(42L, shortCodes));
 
-        verify(trackingLinkService).listShortCodesByCampaignId(42L);
         InOrder order = inOrder(redisRouteCache, localRouteCache, invalidationBroadcaster);
         order.verify(redisRouteCache).evictAll(shortCodes);
         order.verify(localRouteCache).evictAll(shortCodes);
@@ -79,20 +70,17 @@ class RouteCacheInvalidationListenerTest {
     @Test
     void evictsAllShortCodesFromL2ThenL1ThenBroadcastsOnCampaignBlockAndUnblock() {
         List<String> shortCodes = List.of("Risk0001", "Risk0002");
-        when(trackingLinkService.listShortCodesByCampaignId(55L)).thenReturn(shortCodes);
 
-        listener.onCampaignRiskControl(new CampaignRiskControlEvent(55L, true));
+        listener.onCampaignRiskControl(new CampaignRiskControlEvent(55L, true, shortCodes));
 
-        InOrder blockOrder = inOrder(trackingLinkService, redisRouteCache, localRouteCache, invalidationBroadcaster);
-        blockOrder.verify(trackingLinkService).listShortCodesByCampaignId(55L);
+        InOrder blockOrder = inOrder(redisRouteCache, localRouteCache, invalidationBroadcaster);
         blockOrder.verify(redisRouteCache).evictAll(shortCodes);
         blockOrder.verify(localRouteCache).evictAll(shortCodes);
         blockOrder.verify(invalidationBroadcaster).publish(shortCodes);
 
-        listener.onCampaignRiskControl(new CampaignRiskControlEvent(55L, false));
+        listener.onCampaignRiskControl(new CampaignRiskControlEvent(55L, false, shortCodes));
 
-        InOrder unblockOrder = inOrder(trackingLinkService, redisRouteCache, localRouteCache, invalidationBroadcaster);
-        unblockOrder.verify(trackingLinkService).listShortCodesByCampaignId(55L);
+        InOrder unblockOrder = inOrder(redisRouteCache, localRouteCache, invalidationBroadcaster);
         unblockOrder.verify(redisRouteCache).evictAll(shortCodes);
         unblockOrder.verify(localRouteCache).evictAll(shortCodes);
         unblockOrder.verify(invalidationBroadcaster).publish(shortCodes);
@@ -100,11 +88,9 @@ class RouteCacheInvalidationListenerTest {
 
     @Test
     void skipsEvictAllWhenCampaignHasNoTrackingLinks() {
-        when(trackingLinkService.listShortCodesByCampaignId(43L)).thenReturn(List.of());
+        listener.onCampaignUpdated(new CampaignUpdatedEvent(43L, List.of()));
+        listener.onCampaignRiskControl(new CampaignRiskControlEvent(43L, true, null));
 
-        listener.onCampaignUpdated(new CampaignUpdatedEvent(43L));
-
-        verify(trackingLinkService).listShortCodesByCampaignId(43L);
         verifyNoInteractions(redisRouteCache, localRouteCache, invalidationBroadcaster);
     }
 
@@ -116,15 +102,9 @@ class RouteCacheInvalidationListenerTest {
                 .doesNotThrowAnyException();
         verify(localRouteCache).evict("ErrCode1");
 
-        when(trackingLinkService.listShortCodesByCampaignId(99L))
-                .thenThrow(new RuntimeException("db read timeout"));
-        assertThatCode(() -> listener.onCampaignUpdated(new CampaignUpdatedEvent(99L)))
-                .doesNotThrowAnyException();
-
         List<String> codes = List.of("ErrCode2");
-        when(trackingLinkService.listShortCodesByCampaignId(100L)).thenReturn(codes);
         doThrow(new RuntimeException("redis batch failure")).when(redisRouteCache).evictAll(codes);
-        assertThatCode(() -> listener.onCampaignUpdated(new CampaignUpdatedEvent(100L)))
+        assertThatCode(() -> listener.onCampaignUpdated(new CampaignUpdatedEvent(100L, codes)))
                 .doesNotThrowAnyException();
         verify(localRouteCache).evictAll(codes);
         verify(invalidationBroadcaster).publish(codes);
@@ -136,6 +116,6 @@ class RouteCacheInvalidationListenerTest {
         listener.onCampaignUpdated(null);
         listener.onCampaignRiskControl(null);
 
-        verifyNoInteractions(trackingLinkService, redisRouteCache, localRouteCache, invalidationBroadcaster);
+        verifyNoInteractions(redisRouteCache, localRouteCache, invalidationBroadcaster);
     }
 }
